@@ -1,0 +1,12 @@
+# Named allocations. Weights are in percent and must sum to 100.
+# Fund keys must exist under `funds` in config/settings.yaml.
+# Quote portfolio names: YAML reads 60_40 as the integer 6040.
+
+"100_voo":
+  VOO: 100
+
+"100_qqq":
+  QQQ: 100
+
+"100_tqqq":
+  TQQQ: 100

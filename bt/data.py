@@ -1,0 +1,345 @@
+"""Download, cache and splice daily total-return series.
+
+Pipeline:
+    raw source (Yahoo price / Ken French returns / FRED rate)
+      -> parquet cache in data/cache/
+      -> daily total returns per source (`source_returns`)
+      -> fund series spliced from its proxy chain (`build_fund`), with boundaries recorded
+
+Returns are the internal currency. Splicing uses proxy returns for every date
+before the next link's first return, and the price index is rebuilt and scaled
+so it matches the real fund's actual price from its launch date onward.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import pandas as pd
+
+from bt.config import cache_dir, load_settings
+
+log = logging.getLogger(__name__)
+
+TRADING_DAYS = 252
+FF_MISSING = -99.99
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Boundary:
+    """Where one link of a proxy chain hands over to the next."""
+
+    proxy: str
+    real: str
+    proxy_end: pd.Timestamp  # last date whose return comes from `proxy`
+    real_start: pd.Timestamp  # first date whose return comes from `real`
+
+
+@dataclass
+class SplicedSeries:
+    name: str
+    returns: pd.Series  # daily total returns, decimal
+    price: pd.Series  # price index rebuilt from returns; equals the real price from launch onward
+    boundaries: list[Boundary] = field(default_factory=list)  # oldest first
+    segments: list[tuple[str, pd.Timestamp, pd.Timestamp]] = field(default_factory=list)  # oldest first
+
+    @property
+    def start(self) -> pd.Timestamp:
+        return self.returns.index[0]
+
+    @property
+    def end(self) -> pd.Timestamp:
+        return self.returns.index[-1]
+
+    def source_on(self, date) -> str:
+        date = pd.Timestamp(date)
+        for src, start, end in self.segments:
+            if start <= date <= end:
+                return src
+        raise KeyError(f"{self.name}: no data on {date.date()}")
+
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
+def _cache_file(key: str, directory: Path) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", key)
+    return directory / f"{safe}.parquet"
+
+
+def _read_series(path: Path) -> pd.Series:
+    df = pd.read_parquet(path)
+    s = df.iloc[:, 0]
+    s.index = pd.DatetimeIndex(s.index)
+    return s
+
+
+def _write_series(s: pd.Series, path: Path) -> None:
+    # temp file + atomic replace: avoids half-written files and OneDrive lock races
+    tmp = path.with_suffix(".tmp")
+    s.rename("value").to_frame().to_parquet(tmp)
+    os.replace(tmp, path)
+
+
+def cached(
+    key: str,
+    fetch: Callable[[], pd.Series],
+    *,
+    refresh: bool = False,
+    max_age_hours: float | None = None,
+    directory: Path | None = None,
+) -> pd.Series:
+    """Return the cached series for `key`, re-fetching when stale or when `refresh` is set.
+
+    If the fetch fails and a cached copy exists, the stale copy is returned with a warning.
+    """
+    settings = load_settings()
+    directory = directory or cache_dir(settings)
+    max_age_hours = settings["cache"]["max_age_hours"] if max_age_hours is None else max_age_hours
+    path = _cache_file(key, directory)
+
+    if path.exists() and not refresh:
+        age_h = (time.time() - path.stat().st_mtime) / 3600
+        if age_h < max_age_hours:
+            return _read_series(path)
+
+    try:
+        s = fetch()
+    except Exception as exc:  # network errors, rate limits, schema changes
+        if path.exists():
+            log.warning("fetch failed for %s (%s); using stale cache", key, exc)
+            return _read_series(path)
+        raise
+    if s is None or len(s) == 0:
+        raise RuntimeError(f"fetch returned no data for {key}")
+    s = s.sort_index()
+    _write_series(s, path)
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Raw fetchers (network)
+# ---------------------------------------------------------------------------
+def _fetch_yahoo(ticker: str) -> pd.Series:
+    import yfinance as yf
+
+    df = yf.download(ticker, period="max", auto_adjust=True, progress=False, actions=False, threads=False)
+    if df is None or df.empty:
+        raise RuntimeError(f"yfinance returned no data for {ticker}")
+    close = df["Close"]
+    if isinstance(close, pd.DataFrame):  # MultiIndex columns (field, ticker)
+        close = close.iloc[:, 0]
+    idx = pd.DatetimeIndex(close.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    close = pd.Series(close.to_numpy(dtype=float), index=idx.normalize().as_unit("ns"), name=ticker)
+    close = close[~close.index.duplicated(keep="last")].dropna()
+    return close[close > 0]
+
+
+def ff_to_decimal(df: pd.DataFrame) -> pd.DataFrame:
+    """Ken French tables are in percent with -99.99 for missing values."""
+    out = df.astype(float).where(df.astype(float) > FF_MISSING + 1e-9) / 100.0
+    if isinstance(out.index, pd.PeriodIndex):
+        out.index = out.index.to_timestamp()
+    out.index = pd.DatetimeIndex(out.index).as_unit("ns")
+    return out
+
+
+def _fetch_fama_french(dataset: str, column: str) -> pd.Series:
+    import pandas_datareader.data as web
+
+    tables = web.DataReader(dataset, "famafrench", start="1900-01-01")
+    df = ff_to_decimal(tables[0])  # table 0 = value-weighted returns
+    return df[column].dropna().rename(f"{dataset}:{column}")
+
+
+def _fetch_fred(series_id: str) -> pd.Series:
+    import pandas_datareader.data as web
+
+    df = web.DataReader(series_id, "fred", start="1950-01-01")
+    s = df[series_id].astype(float) / 100.0  # annualized percent -> decimal
+    s.index = pd.DatetimeIndex(s.index).as_unit("ns")
+    return s.dropna().rename(series_id)
+
+
+# ---------------------------------------------------------------------------
+# Cached loaders
+# ---------------------------------------------------------------------------
+def load_yahoo(ticker: str, refresh: bool = False) -> pd.Series:
+    """Daily adjusted close (dividends reinvested for funds; price-only for ^ indexes)."""
+    return cached(f"yahoo_{ticker}", lambda: _fetch_yahoo(ticker), refresh=refresh)
+
+
+def load_fama_french(dataset: str, column: str, refresh: bool = False) -> pd.Series:
+    """Daily returns, decimal."""
+    return cached(f"ff_{dataset}_{column}", lambda: _fetch_fama_french(dataset, column), refresh=refresh)
+
+
+def load_fred(series_id: str, refresh: bool = False) -> pd.Series:
+    """FRED rate series as an annual decimal (gaps not filled)."""
+    return cached(f"fred_{series_id}", lambda: _fetch_fred(series_id), refresh=refresh)
+
+
+def load_borrow_rate(settings: dict | None = None, refresh: bool = False) -> pd.Series:
+    settings = settings or load_settings()
+    return load_fred(settings["letf"]["borrow_rate"]["fred_series"], refresh=refresh)
+
+
+# ---------------------------------------------------------------------------
+# Returns per source
+# ---------------------------------------------------------------------------
+def price_to_returns(price: pd.Series, dividend_yield: float = 0.0) -> pd.Series:
+    """Daily simple returns; optionally add `dividend_yield / 252` per trading day (price-only indexes)."""
+    r = price.dropna().pct_change().iloc[1:]
+    if dividend_yield:
+        r = r + dividend_yield / TRADING_DAYS
+    return r
+
+
+def _warn_outliers(name: str, r: pd.Series, limit: float = 0.5) -> None:
+    bad = r[r.abs() > limit]
+    if len(bad):
+        log.warning("%s: %d daily returns beyond ±%.0f%% (first on %s)", name, len(bad), limit * 100, bad.index[0].date())
+
+
+def source_returns(
+    key: str,
+    settings: dict | None = None,
+    refresh: bool = False,
+    *,
+    include_dividends: bool = True,
+) -> pd.Series:
+    """Daily total returns (decimal) for a source defined under `sources` in settings.yaml."""
+    settings = settings or load_settings()
+    src = settings["sources"][key]
+    kind = src["type"]
+    if kind == "yahoo":
+        r = price_to_returns(load_yahoo(src["ticker"], refresh))
+    elif kind == "yahoo_index":
+        dy = src.get("dividend_yield", 0.0) if include_dividends else 0.0
+        r = price_to_returns(load_yahoo(src["ticker"], refresh), dy)
+    elif kind == "fama_french":
+        r = load_fama_french(src["dataset"], src["column"], refresh)
+    elif kind == "letf":
+        from bt.letf import simulate_fund  # local import: letf depends on this module
+
+        r = simulate_fund(src["fund"], settings, refresh)
+    else:
+        raise ValueError(f"unknown source type {kind!r} for {key}")
+    r = r.rename(key)
+    if kind != "letf":
+        _warn_outliers(key, r)
+    return r
+
+
+def source_price(key: str, settings: dict | None = None, refresh: bool = False) -> pd.Series | None:
+    """Actual price series for Yahoo fund sources (used to anchor the spliced price index)."""
+    settings = settings or load_settings()
+    src = settings["sources"][key]
+    if src["type"] == "yahoo":
+        return load_yahoo(src["ticker"], refresh)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Splicing
+# ---------------------------------------------------------------------------
+def splice(name: str, links: list[tuple[str, pd.Series]], anchor_price: pd.Series | None = None) -> SplicedSeries:
+    """Splice daily return series, newest/real first, then proxies in fallback order.
+
+    For each proxy, only its returns dated *before* the current spliced series' first
+    return are used. If `anchor_price` is given (the real fund's price), the rebuilt
+    price index is scaled to equal it on their first common date, so it matches the
+    real fund from launch onward.
+    """
+    if not links:
+        raise ValueError("splice needs at least one link")
+    head_name, head = links[0]
+    spliced = head.dropna().astype(float)
+    if spliced.empty:
+        raise ValueError(f"{name}: first link {head_name} has no data")
+    covering = head_name
+    segments = [(head_name, spliced.index[0], spliced.index[-1])]
+    boundaries: list[Boundary] = []
+
+    for proxy_name, proxy in links[1:]:
+        proxy = proxy.dropna().astype(float)
+        fill = proxy[proxy.index < spliced.index[0]]
+        if fill.empty:
+            log.info("%s: proxy %s adds no history before %s", name, proxy_name, spliced.index[0].date())
+            continue
+        boundaries.insert(0, Boundary(proxy_name, covering, fill.index[-1], spliced.index[0]))
+        segments.insert(0, (proxy_name, fill.index[0], fill.index[-1]))
+        spliced = pd.concat([fill, spliced])
+        covering = proxy_name
+
+    spliced = spliced.rename(name)
+    levels = (1.0 + spliced).cumprod()
+    if anchor_price is not None and len(anchor_price.dropna()):
+        common = levels.index.intersection(anchor_price.dropna().index)
+        if len(common) == 0:
+            raise ValueError(f"{name}: anchor price shares no dates with spliced returns")
+        d = common[0]
+        levels = levels * (anchor_price.loc[d] / levels.loc[d])
+    else:
+        levels = levels * 100.0
+    return SplicedSeries(name=name, returns=spliced, price=levels.rename(name), boundaries=boundaries, segments=segments)
+
+
+def fund_chain(fund: str, settings: dict | None = None) -> list[str]:
+    settings = settings or load_settings()
+    chain = list(settings["funds"][fund]["chain"])
+    if not settings.get("use_sp500tr", True):
+        chain = [c for c in chain if c != "SP500TR"]
+    return chain
+
+
+def build_fund(fund: str, settings: dict | None = None, refresh: bool = False) -> SplicedSeries:
+    settings = settings or load_settings()
+    chain = fund_chain(fund, settings)
+    links = [(key, source_returns(key, settings, refresh)) for key in chain]
+    return splice(fund, links, anchor_price=source_price(chain[0], settings, refresh))
+
+
+def build_universe(settings: dict | None = None, refresh: bool = False) -> dict[str, SplicedSeries]:
+    settings = settings or load_settings()
+    return {fund: build_fund(fund, settings, refresh) for fund in settings["funds"]}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def _main() -> None:
+    ap = argparse.ArgumentParser(description="Download/refresh cached data and print a summary.")
+    ap.add_argument("--refresh", action="store_true", help="re-download everything, ignoring cache age")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+    settings = load_settings()
+    print(f"{'source':24s} {'first':>10s} {'last':>10s} {'rows':>7s}")
+    for key in settings["sources"]:
+        if settings["sources"][key]["type"] == "letf":
+            continue
+        r = source_returns(key, settings, refresh=args.refresh)
+        print(f"{key:24s} {r.index[0].date()!s:>10s} {r.index[-1].date()!s:>10s} {len(r):7d}")
+    rate = load_borrow_rate(settings, refresh=args.refresh)
+    print(f"{'borrow rate (FRED)':24s} {rate.index[0].date()!s:>10s} {rate.index[-1].date()!s:>10s} {len(rate):7d}")
+
+    print("\nSpliced funds:")
+    for fund, s in build_universe(settings).items():
+        chain = " <- ".join(f"{src} [{a.date()}..{b.date()}]" for src, a, b in reversed(s.segments))
+        print(f"  {fund:5s} {s.start.date()} -> {s.end.date()}  {chain}")
+
+
+if __name__ == "__main__":
+    _main()

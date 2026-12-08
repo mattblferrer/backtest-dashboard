@@ -1,0 +1,96 @@
+# All modelling assumptions live here. Change them here, not in code.
+# Rates and yields are annual decimals (0.03 = 3%).
+
+# ---------------------------------------------------------------------------
+# Raw data sources. Each fund below is spliced from a chain of these.
+#   type: yahoo        -> daily adjusted close (dividends reinvested) from yfinance
+#   type: yahoo_index  -> price-only index; `dividend_yield` is added back as yield/252 per trading day
+#   type: fama_french  -> daily portfolio returns from the Ken French data library (percent, converted to decimal)
+#   type: letf         -> simulated leveraged series (see `letf` section)
+# ---------------------------------------------------------------------------
+sources:
+  VOO:   {type: yahoo, ticker: VOO}
+  SPY:   {type: yahoo, ticker: SPY}
+  SP500TR: {type: yahoo, ticker: "^SP500TR"}            # S&P 500 total return index, from 1988 (decision D9)
+  GSPC:  {type: yahoo_index, ticker: "^GSPC", dividend_yield: 0.03}
+  QQQ:   {type: yahoo, ticker: QQQ}
+  QQQM:  {type: yahoo, ticker: QQQM}
+  NDX:   {type: yahoo_index, ticker: "^NDX", dividend_yield: 0.007}
+  TQQQ:  {type: yahoo, ticker: TQQQ}
+  TQQQ_SIM: {type: letf, fund: TQQQ}
+  AVUV:  {type: yahoo, ticker: AVUV}
+  AVDV:  {type: yahoo, ticker: AVDV}
+  VYMI:  {type: yahoo, ticker: VYMI}
+  FF_US_SMALL_VALUE:
+    type: fama_french
+    dataset: 6_Portfolios_2x3_daily                       # from 1926-07
+    column: SMALL HiBM
+  FF_DEVXUS_SMALL_VALUE:
+    type: fama_french
+    dataset: Developed_ex_US_6_Portfolios_ME_BE-ME_daily  # from 1990-07, USD
+    column: SMALL HiBM
+  FF_DEVXUS_BIG_VALUE:
+    type: fama_french
+    dataset: Developed_ex_US_6_Portfolios_ME_BE-ME_daily
+    column: BIG HiBM
+
+# ---------------------------------------------------------------------------
+# Funds used in portfolios. `chain` runs from the real fund backward through
+# its proxies; earlier links fill dates before later links' first data.
+# ---------------------------------------------------------------------------
+funds:
+  VOO:  {chain: [VOO, SPY, SP500TR, GSPC], leverage: 1}
+  QQQ:  {chain: [QQQ, NDX], leverage: 1}
+  QQQM: {chain: [QQQM, QQQ, NDX], leverage: 1}
+  TQQQ: {chain: [TQQQ, TQQQ_SIM], leverage: 3}
+  AVUV: {chain: [AVUV, FF_US_SMALL_VALUE], leverage: 1}
+  AVDV: {chain: [AVDV, FF_DEVXUS_SMALL_VALUE], leverage: 1}
+  VYMI: {chain: [VYMI, FF_DEVXUS_BIG_VALUE], leverage: 1}   # decision D10
+
+# Set to false to follow the spec literally (VOO -> SPY -> ^GSPC + yield, skipping ^SP500TR).
+use_sp500tr: true
+
+# ---------------------------------------------------------------------------
+# Leveraged ETF simulation:
+#   r = L * r_index - expense_ratio/252 - (L - 1) * (borrow_rate + borrow_spread)/252
+# ---------------------------------------------------------------------------
+letf:
+  TQQQ:
+    underlying: NDX          # a source key (price index + dividend_yield -> total return)
+    underlying_dividends: true  # false = lever the price-only index return
+    leverage: 3
+    expense_ratio: 0.0084    # check current ProShares figure; historically ~0.95% -> ~0.84%
+    borrow_spread: 0.0032    # calibrated 2026-12-08 to zero TQQQ's 2010-2026 tracking difference (was +0.87%/yr at 0)
+  borrow_rate:
+    fred_series: DTB3        # 3-month T-bill, daily, annualized percent
+    fallback: 0.03           # used where DTB3 is missing
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
+cache:
+  dir: data/cache
+  max_age_hours: 24
+
+# ---------------------------------------------------------------------------
+# Crash periods for the rolling-window overlap check (approx. peak to trough).
+# ---------------------------------------------------------------------------
+crashes:
+  "2000-02 dot-com": {start: 2000-03-24, end: 2002-10-09}
+  "2008-09 GFC":     {start: 2007-10-09, end: 2009-03-09}
+  "2020 COVID":      {start: 2020-02-19, end: 2020-03-23}
+  "2022 bear":       {start: 2022-01-03, end: 2022-12-28}
+
+# ---------------------------------------------------------------------------
+# UI / run defaults (placeholders; real values are set in the UI)
+# ---------------------------------------------------------------------------
+defaults:
+  initial: 1000
+  monthly: 100
+  yearly_step: 10
+  window_years: [20, 30]
+  percentiles: [5, 25, 50, 75, 95]
+  rules:
+    calendar: {freq: yearly}          # monthly | quarterly | yearly
+    band: {abs_band: 0.05, rel_band: null}
+    hybrid: {k: 1.5}

@@ -1,0 +1,53 @@
+"""Shared offline fixtures. No test here touches the network."""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="session")
+def settings() -> dict:
+    return yaml.safe_load((ROOT / "config" / "settings.yaml").read_text())
+
+
+@pytest.fixture(scope="session")
+def portfolios() -> dict:
+    return yaml.safe_load((ROOT / "config" / "portfolios.yaml").read_text())
+
+
+@pytest.fixture
+def business_days() -> pd.DatetimeIndex:
+    """About 10 years of weekday dates."""
+    return pd.bdate_range("2000-01-03", "2009-12-31")
+
+
+@pytest.fixture
+def synthetic_prices(business_days) -> pd.DataFrame:
+    """Deterministic daily prices for 4 fake assets (geometric random walk, fixed seed).
+
+    Each asset gets a different drift and volatility; AAA is low-vol, DDD is high-vol like a 3x fund.
+    """
+    rng = np.random.default_rng(42)
+    n = len(business_days)
+    params = {  # annual drift, annual vol
+        "AAA": (0.05, 0.05),
+        "BBB": (0.08, 0.16),
+        "CCC": (0.10, 0.22),
+        "DDD": (0.20, 0.60),
+    }
+    cols = {}
+    for name, (mu, sigma) in params.items():
+        daily = rng.normal(mu / 252, sigma / np.sqrt(252), n)
+        cols[name] = 100.0 * np.cumprod(1.0 + daily)
+    return pd.DataFrame(cols, index=business_days)
+
+
+@pytest.fixture
+def constant_return_prices(business_days) -> pd.Series:
+    """One asset growing at exactly 0.03% per trading day, starting at 100."""
+    r = 0.0003
+    return pd.Series(100.0 * (1.0 + r) ** np.arange(len(business_days)), index=business_days, name="CONST")

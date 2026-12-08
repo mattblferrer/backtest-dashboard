@@ -1,0 +1,12 @@
+[project]
+name = "backtest-dashboard"
+version = "0.1.0"
+description = "Personal ETF/LETF backtesting dashboard with custom contribution schedules and rebalancing rules."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not network'"
+markers = [
+    "network: test downloads real data (yfinance, Ken French, FRED); run with `pytest -m network`",
+]

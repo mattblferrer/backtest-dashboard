@@ -1,0 +1,266 @@
+# Implementation Plan: Backtest Dashboard
+
+A checklist to build what `docs/SPEC.md` describes. Work top to bottom. Each phase ends with a **gate**: run the tests, review the summary, and only then continue.
+
+Legend: `[ ]` to do · `[x]` done · **Gate** = stop and review
+
+---
+
+## Decisions (confirm or change before Phase 2)
+
+The spec leaves these open. The plan uses the recommended default unless you change it here.
+
+| # | Question | Recommended default |
+|---|----------|---------------------|
+| D1 | When do contributions arrive? | The initial lump sum and the first monthly contribution are invested together on the start date. After that, one contribution arrives at each month-end, after that month's returns. The final month-end is valuation only, so there are exactly 12 contributions per year. *(Confirmed in Phase 2.)* |
+| D2 | How does `buy_only` "fill gaps in order"? | Water-filling: raise the fund with the lowest `weight / target` ratio up to the next-lowest, then both together, and so on until the cash runs out. Any cash left after every fund reaches target is split by target weight. |
+| D3 | When does `hybrid` check for `k × target`? | On weights after market moves and before the contribution. Excess is sold down to exactly target, and the proceeds join the contribution in the `buy_only` water-fill. |
+| D4 | What does `band` rebalance to? | A full rebalance to target, triggered when any fund breaches an absolute band (±pp) or a relative band (±% of target). Both are configurable; absolute 5pp is the default. |
+| D5 | What is max drawdown measured on? | The time-weighted unit index (NAV per unit), so contributions don't hide losses. Value-based drawdown is also shown in the single-run tab. |
+| D6 | How is the contribution step counted? | Monthly amount in year *y* (0-indexed) = `monthly + y × step`. Steps happen on each anniversary of the start date. |
+| D7 | Which windows count for a variant? | Only start dates where all of its funds (spliced) have data for the full window. Each variant has its own window count, and the UI shows it. |
+| D8 | Are dollars nominal or real? | Nominal. CPI adjustment is a possible later add-on, not in scope. |
+| D9 | How is the S&P 500 total return built before SPY? | Chain VOO → SPY → `^SP500TR` (from 1988) → `^GSPC` + config dividend yield. This is a small extension of the spec. Set `use_sp500tr: false` to follow the spec literally. |
+| D10 | What proxy does VYMI use? | Ken French Developed ex-US **big-value** (`BIG HiBM`). Swappable in config. |
+| D11 | When does `calendar` rebalance? | On start-date anniversaries (every 1, 3 or 12 steps), not on calendar quarter or year ends, so every rolling start date is treated the same. *(Added in Phase 2.)* |
+
+---
+
+## Phase 0: Project setup
+
+- [x] Create `.gitignore` (`.venv/`, `__pycache__/`, `data/cache/`, `.pytest_cache/`, `*.parquet`, `.streamlit/secrets.toml`)
+- [x] Create `requirements.txt` with versions pinned after the first install:
+  `pandas>=2.2, numpy, scipy, pyarrow, pyyaml, yfinance, pandas-datareader, setuptools, streamlit, plotly, pytest`. Optional: `numba`, `okama`
+- [x] Create the venv (outside OneDrive sync, or excluded from it) and install the packages
+- [x] Smoke-test the imports, especially `import pandas_datareader` on Python 3.12 (the distutils issue). If it fails, note it and plan to download the CSVs directly in Phase 1.
+- [x] Create the folders: `bt/` (with `__init__.py`), `config/`, `data/cache/` (with `.gitkeep`), `tests/`
+- [x] Add `pytest.ini` or a `pyproject.toml` `[tool.pytest.ini_options]` section that registers the `network` marker and skips it by default (`addopts = -m "not network"`)
+- [x] Write `config/portfolios.yaml` with the six portfolios from the spec (weights in percent)
+- [x] Write `config/settings.yaml` with these sections:
+  - `tickers`: real funds and index tickers
+  - `proxies`: a chain per fund (for example `QQQM: [QQQ, ^NDX]`) with a per-link `dividend_yield` for price-only indexes
+  - `fama_french`: dataset name and column for each FF proxy
+  - `letf`: `TQQQ: {leverage: 3, expense_ratio: 0.0084, underlying: ^NDX, borrow_spread: 0.0}`, `borrow_rate_series: DTB3`, `borrow_rate_fallback: 0.03`
+  - `cache`: `max_age_hours: 24`
+  - `crashes`: named date ranges for 2000–02, 2008–09, 2020 and 2022
+  - `defaults`: initial 1000, monthly 100, step 10, window years [20, 30], hybrid k 1.5, band settings
+- [x] Add `tests/conftest.py` with synthetic fixtures: a deterministic daily price frame for 3 or 4 fake assets (geometric random walk with a fixed seed) and a constant-return asset
+- [ ] Initial commit (only if you want one)
+
+---
+
+**Phase 0 notes (2026-12-08):**
+- Python 3.14.7 is the only interpreter installed; it satisfies "3.12+". Venv: `~/.venvs/backtest-dashboard` (outside OneDrive).
+- Installed: pandas 3.1.2, numpy 2.5.5, pandas-datareader 0.11.1 (imports fine on 3.14, so no CSV fallback is needed), numba 0.68.1. Versions are pinned in `requirements.txt`.
+- Ken French names confirmed: `6_Portfolios_2x3_daily` (from 1926-07) and `Developed_ex_US_6_Portfolios_ME_BE-ME_daily` (from 1990-07). Columns: `SMALL HiBM`, `BIG HiBM`.
+- Pytest config is in `pyproject.toml`. `tests/test_config.py` validates both YAML files (6 tests passing).
+
+## Phase 1: Data layer, LETF simulation, TQQQ validation
+
+### 1a. Downloads and cache (`bt/data.py`)
+- [x] `load_yahoo(tickers) -> DataFrame`: daily adjusted close (`auto_adjust=True`), one column per ticker, flattened MultiIndex
+- [x] `load_fama_french(dataset, column) -> Series`: daily returns. FF returns are in **percent**, so divide by 100. Check dataset and column names with `get_available_datasets()`.
+  - US small value: `6_Portfolios_2x3_daily` → `SMALL HiBM`
+  - Dev ex-US small value: `Developed_ex_US_6_Portfolios_ME_BE-ME_daily` → `SMALL HiBM`
+  - Dev ex-US big value (VYMI proxy): same dataset → `BIG HiBM`
+- [x] `load_fred(series_id) -> Series`: DTB3 in annualized percent. Forward-fill gaps, then convert to a decimal.
+- [x] Parquet cache: one file per source series in `data/cache/`. Refresh when the file is older than `max_age_hours` or `--refresh` is passed. Write to a temp file, then rename (avoids OneDrive locks).
+- [x] If a download fails but a cache file exists, use the cache and log a warning
+- [x] CLI: `python -m bt.data --refresh` downloads everything and prints each series' first date, last date and row count
+
+### 1b. Splicing (`bt/data.py`)
+- [x] Convert every price series to daily returns, and convert price-only indexes to total return by adding `dividend_yield / 252` on each trading day
+- [x] `splice(chain) -> SplicedSeries`: walk the chain from the real fund backward. For each date before a link's first valid date, use the next proxy's return. Rebuild a price index scaled so it equals the real fund's first actual price on its launch date.
+- [x] `SplicedSeries` holds `returns`, `price`, and `boundaries: list[(date, from_source, to_source)]`
+- [x] Align calendars: FF and Yahoo trading days differ slightly. Use the union of dates and treat a missing date as a 0% return for that series. Never forward-fill returns.
+- [x] `build_universe() -> dict[str, SplicedSeries]` covering VOO, QQQ, QQQM, TQQQ, AVUV, AVDV and VYMI
+- [x] Tests (offline, synthetic):
+  - [x] Splice continuity: the spliced price equals the real price on and after launch
+  - [x] Returns before the boundary equal the proxy's returns
+  - [x] Boundaries are recorded in the right order
+  - [x] Converting percent to decimal and adding the dividend yield are both correct
+
+### 1c. LETF simulation (`bt/letf.py`)
+- [x] `simulate_letf(index_returns, L, expense_ratio, borrow_rate_annual, borrow_spread) -> Series`, implementing
+  `r = L·r_idx − ER/252 − (L−1)·(borrow + spread)/252`
+- [x] Borrow rate: DTB3 aligned to index dates (forward-filled). Use the config constant where DTB3 is missing.
+- [x] TQQQ chain: actual TQQQ from launch (~Feb 2010), simulated 3x ^NDX total return before that (^NDX starts ~Oct 1985)
+- [x] Tests:
+  - [x] L = 1 with zero costs reproduces the index exactly
+  - [x] Zero index return gives a return equal to the cost drag only
+  - [x] Known two-day example checked by hand (volatility decay)
+
+### 1d. Validation
+- [x] `validate_tqqq()`: over the window from TQQQ's launch to today, compute
+  - simulated CAGR, actual CAGR, **annualized tracking difference** (sim − actual)
+  - annualized tracking error (standard deviation of daily return differences × √252)
+  - the worst rolling 1-year gap
+- [x] Plotly figure: sim vs. actual on a log scale, plus the cumulative ratio sim/actual
+- [x] CLI: `python -m bt.letf --validate` prints the report and saves `data/cache/tqqq_validation.html`
+- [x] If |tracking difference| > ~1%/yr, try adjusting `borrow_spread` and record the chosen value and the reason in `settings.yaml` (not needed: TD = +0.87%/yr; spread left at 0 pending review)
+- [x] Mark the network test `test_tqqq_tracking_within_tolerance` with `@pytest.mark.network`
+
+**Phase 1 notes (2026-12-08):**
+- Added `bt/config.py` (YAML loaders and the cache dir) and an `underlying_dividends` flag under `letf.TQQQ` in settings.
+- TQQQ validation from 2010-02-12 to 2026-12-07 (16.8 yrs), ER 0.84%, DTB3 + 0 spread, ^NDX + 0.7% yield:
+  simulated CAGR 38.92% vs. actual 38.04% → **TD +0.87%/yr**, TE 3.55%/yr, rolling 1y gap −3.8% .. +13.7%.
+- A borrow spread of +0.32% gives TD = 0 over the full period. A constant spread can't remove the swing between rate regimes:
+  2010–15 −1.7%, 2016–19 −0.6%, 2020–21 +1.1%, 2022–26 +1.4% (with the +0.32% spread).
+- Using the price-only index instead of the total-return index is equivalent to a constant offset (TD −2.01%/yr, zeroed by a −0.73% spread), so `underlying_dividends` and `borrow_spread` are effectively one knob.
+- The largest daily gaps are on extreme days (March 2020, May 2010) and reverse within days, which fits closing-price/NAV timing rather than bad data.
+- Tests: 28 offline and 3 network, all passing.
+- **Decision (Gate 1): `borrow_spread` set to 0.0032.** Re-validated: TD −0.01%/yr.
+
+**Gate 1 (hard stop):** run `pytest`, then report the tracking-difference result (number, plot, and any spread tuning). Wait for go-ahead.
+
+---
+
+## Phase 2: Engine with `none` and `calendar`
+
+### 2a. Monthly inputs
+- [x] `to_monthly(spliced) -> (monthly_returns, daily_returns_by_month)`: month-end total returns using `resample("ME")`. Keep the daily returns so intra-month drawdowns can be computed later.
+- [x] `ContributionSchedule(initial, monthly, step)` with `amounts(n_months) -> array` (per D6) and `total(n_months)` in closed form:
+  `initial + 12·(Y·m + s·Y(Y−1)/2)` for whole years (handle partial final years)
+
+### 2b. Engine (`bt/engine.py`)
+- [x] Design the engine around a **batch axis** from the start: state arrays are `(n_runs, n_assets)` so Phase 4 can run every start date in one pass
+- [x] `simulate(returns[n_runs, n_months, n_assets], targets[n_assets], schedule, rule) -> RunResult`
+- [x] Monthly loop (per D1): grow holdings by the month's returns → add the contribution → `rule.apply(holdings, targets, cash)` → apply trades → assert invariants (debug mode)
+- [x] Track the unit index (time-weighted return): units are issued at the current NAV when a contribution arrives
+- [x] `RunResult` fields: `value[n_runs, n_months+1]`, `weights[n_runs, n_months+1, n_assets]`, `contributed[...]`, `unit_nav[...]`, `effective_leverage[...]`, `trades` (optional, single-run only)
+- [x] Daily path for a single run: holdings fixed within the month × daily price relatives give the daily value used for intra-month drawdown
+
+### 2c. Rules (`bt/rules.py`)
+- [x] `Rule` base class: `apply(holdings, targets, cash) -> trades`, all arrays batched. Trades sum to `cash` per run.
+- [x] `NoRebalance`: `trades = cash × targets`
+- [x] `Calendar(freq: monthly|quarterly|yearly)`: on rebalance months, `trades = (total + cash) × targets − holdings`. Otherwise it behaves like `NoRebalance`. The rule needs the month index, so pass a `step` context object.
+
+### 2d. Metrics (`bt/metrics.py`)
+- [x] `cagr(unit_nav)`, `max_drawdown(series)` (on the unit index, per D5), `irr(cashflows)` (vectorized Newton on the monthly rate, bracketed fallback with `scipy.optimize.brentq`, annualized), `final_multiple = value / contributed`, `peak_effective_leverage`
+
+### 2e. Tests
+- [x] Weights sum to 1 after every step (randomized inputs, both rules)
+- [x] Total contributed equals the closed-form schedule sum
+- [x] One asset, no contributions: final value equals initial × the asset's total return
+- [x] `none` never sells
+- [x] `calendar` monthly gives exactly the target weights after each rebalance
+- [x] IRR: a constant 1%/month asset with contributions gives IRR = 1.01¹² − 1
+- [x] Max drawdown on a known synthetic path
+
+**Phase 2 notes (2026-12-08):**
+- `bt/engine.py`: `ContributionSchedule`, `MarketData` / `prepare_market` / `load_market` (monthly returns from month-end levels; an incomplete final month and partial first months are dropped; daily table on the union calendar), batched `simulate`, `run_single`, and `daily_path` (daily value/NAV with holdings fixed within each month).
+- `bt/rules.py`: `Rule` base, `StepContext`, `NoRebalance`, `Calendar`, `make_rule`. `apply` takes an extra `ctx` argument (the step number) that calendar rules need.
+- `bt/metrics.py`: `cagr`, `max_drawdown`, `irr` (vectorized Newton with a brentq fallback), `summarize`.
+- Bug fixed: unquoted digit-underscore names (like `60_40`) in YAML parsed as integers. Portfolio names are now quoted, with a test.
+- Smoke run on real data, 1996-12 start, 20 yrs: S&P 500 daily max drawdown −55.2% and Nasdaq −83.0%, both matching history. A batch of 197 start dates × 240 months runs in about 11 ms.
+- Rolling metrics use **monthly** NAV drawdown, which understates daily drawdown by about 2–5pp. Single runs show the daily figure. Phase 4 should decide whether rolling needs daily drawdowns too.
+- Tests: 88 offline and 5 network, all passing.
+
+**Gate 2:** run `pytest`, summarize, wait for go-ahead.
+
+---
+
+## Phase 3: `band`, `buy_only`, `hybrid`
+
+- [ ] `Band(abs_band=None, rel_band=None)`: trigger if any `|w − t| > abs_band` or `|w − t|/t > rel_band`, then rebalance fully (D4). Otherwise route the contribution as `NoRebalance` does.
+- [ ] `BuyOnly`: water-filling (D2), vectorized over the batch:
+  - [ ] Compute each fund's dollar gap to target on `total + cash`
+  - [ ] Sort by `w/t` ratio and find the fill level that exhausts the cash (cumulative-sum trick, no Python loop over funds per run)
+  - [ ] Split any leftover cash by target weight
+- [ ] `Hybrid(k=1.5)`: sell `max(0, holdings − target × total)` for funds with `w > k·t` (D3), add the proceeds to cash, then run `BuyOnly` on the rest
+- [ ] Rule factory: `make_rule(name, **params)` used by the UI and the rolling runner
+- [ ] Tests:
+  - [ ] `buy_only` never produces a negative trade (randomized, many seeds)
+  - [ ] `buy_only` with enough cash to reach target lands exactly on target
+  - [ ] `buy_only` with limited cash funds the most underweight fund first
+  - [ ] `hybrid` sells only funds above `k × target`, and with `k = ∞` it equals `buy_only`
+  - [ ] `band` with a band of 0 equals monthly `calendar`, and with a huge band it equals `none`
+  - [ ] Weights sum to 1 for every rule
+  - [ ] Unlevered sanity check: yearly-rebalanced 60/40 VOO/QQQ through the engine matches a separate pandas-only calculation within 1e-6 (optional: compare with okama within a looser tolerance, network-marked)
+
+**Gate 3:** run `pytest`, summarize, wait for go-ahead.
+
+---
+
+## Phase 4: Rolling windows (`bt/rolling.py`)
+
+- [ ] `valid_start_dates(variant, window_years)`: month-ends where every fund in the variant has spliced data for the full window (D7)
+- [ ] Build a `(n_starts, n_months, n_assets)` returns tensor with stride tricks (`numpy.lib.stride_tricks.sliding_window_view`) instead of copying per start
+- [ ] `run_rolling(variants, rules, window_years, schedule) -> DataFrame` with one row per (variant, rule, start_date) and columns for final value, final/contributed, IRR, max drawdown and peak effective leverage
+- [ ] `percentile_table(df, q=[5, 25, 50, 75, 95])`: rows are variant × rule, columns are metric × percentile
+- [ ] `crash_overlap(start_dates, window_years, crashes)`: number of windows, plus how many windows contain each crash period
+- [ ] Timing harness: `python -m bt.rolling --bench` covering about 600 starts × 6 variants × 5 rules. **Target: under 30 s.** Print the time spent in each stage.
+- [ ] Tests:
+  - [ ] Rolling results for one start date match a single `simulate()` call
+  - [ ] Window count matches the expected number of valid month-ends
+  - [ ] Percentiles are monotonic (p5 ≤ p25 ≤ … ≤ p95)
+  - [ ] Crash-overlap counts are correct on a synthetic calendar
+
+> Reality check: because data history varies, Nasdaq-based variants get roughly 254 20-year windows and roughly 134 30-year windows (^NDX begins in 1985). Variants that use the Developed ex-US FF proxy (from 1990) get even fewer. These windows overlap heavily, so the UI has to make that clear.
+
+**Gate 4:** run `pytest` and the benchmark, summarize, wait for go-ahead.
+
+---
+
+## Phase 5: Streamlit UI (`app.py`)
+
+- [ ] Data loading wrapped in `@st.cache_data` (keyed on settings plus the cache file modification time), with LETF parameters as cache keys so changes recompute
+- [ ] **Sidebar**
+  - [ ] Portfolio multi-select (from the YAML)
+  - [ ] Rule multi-select, plus parameters: calendar frequency, band abs/rel, hybrid k
+  - [ ] Contribution schedule: initial, monthly, yearly step
+  - [ ] Single-run start date and horizon in years, plus the rolling window length (20/30)
+  - [ ] LETF assumptions: expense ratio, borrow spread, borrow-rate fallback
+- [ ] **Tab 1: Single run**
+  - [ ] Value chart with a log-scale toggle and a total-contributed line
+  - [ ] Drawdown chart (unit index, from the daily path)
+  - [ ] Weights-over-time stacked area chart for the selected portfolio and rule
+  - [ ] Summary metrics row: final value, contributed, multiple, IRR, max DD
+- [ ] **Tab 2: Rolling**
+  - [ ] Percentile table with variants as rows
+  - [ ] Box or fan chart of final value / contributed
+  - [ ] Scatter: median outcome (x) vs. 5th-percentile outcome (y), one point per variant × rule
+  - [ ] Overlap warning: window count per variant and the number of windows containing each crash
+- [ ] **Tab 3: Leverage drift**
+  - [ ] Effective leverage over time, one line per rule, for a chosen portfolio and start date
+  - [ ] Distribution of peak effective leverage across rolling windows, per rule
+  - [ ] TQQQ weight over time vs. its target, which shows how far `buy_only` drifts
+- [ ] **Tab 4: Data check**
+  - [ ] Each spliced series with vertical lines and labels at its proxy boundaries
+  - [ ] TQQQ sim vs. actual chart and the tracking-difference numbers from Phase 1
+- [ ] Footer: "Historical simulation, not a forecast or advice."
+- [ ] Manual check: `streamlit run app.py` loads with no errors, each tab renders with the default selections, and changing an input triggers a recompute
+
+**Gate 5:** run `pytest`, take screenshots or do a walkthrough, summarize, wait for go-ahead.
+
+---
+
+## Phase 6: Performance pass and README
+
+- [ ] Profile the rolling run (`cProfile` / `line_profiler`) and fix the top hot spots
+- [ ] If it still takes over 30 s, use `numba.njit` for the inner monthly loop and the `buy_only` water-fill
+- [ ] Cache rolling results in `st.cache_data`, keyed on all inputs
+- [ ] Remove debug-mode invariant checks from hot paths, or put them behind a flag
+- [ ] README: what the tool is, setup in PowerShell, run instructions, how to add a portfolio or swap a proxy, the list of assumptions and limitations (proxies, constant dividend yields, no taxes or costs, nominal dollars, overlapping windows)
+- [ ] Final: full `pytest`, `pytest -m network`, benchmark time, and `streamlit run app.py` all succeed
+
+**Gate 6:** final summary.
+
+---
+
+## Reference: data availability (approximate, check against the downloaded data)
+
+| Fund | Real data from | Proxy chain | Proxy history from |
+|------|---------------|-------------|--------------------|
+| VOO | ~Sep 2010 | SPY (~Jan 1993) → ^SP500TR (1988) → ^GSPC + yield | 1927+ |
+| QQQ | ~Mar 1999 | ^NDX + yield | ~Oct 1985 |
+| QQQM | ~Oct 2020 | QQQ → ^NDX + yield | ~Oct 1985 |
+| TQQQ | ~Feb 2010 | 3x simulated ^NDX TR | ~Oct 1985 |
+| AVUV | ~Sep 2019 | FF US small value | 1926 |
+| AVDV | ~Sep 2019 | FF Dev ex-US small value | ~Jul 1990 |
+| VYMI | ~Feb 2016 | FF Dev ex-US big value | ~Jul 1990 |
+| Borrow rate | n/a | FRED DTB3, then the config constant | 1954 |
+
+## Out of scope (for now)
+
+Taxes, transaction costs, bid/ask spreads, inflation adjustment, withdrawals, intra-month contribution timing, and forecasting or Monte Carlo.

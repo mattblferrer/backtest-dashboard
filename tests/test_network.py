@@ -1,0 +1,67 @@
+"""Tests against real downloaded data. Run with `pytest -m network`."""
+import numpy as np
+import pytest
+
+from bt.config import load_settings
+from bt.data import build_universe, fund_chain, source_price
+from bt.letf import validate_fund
+
+pytestmark = pytest.mark.network
+
+
+@pytest.fixture(scope="module")
+def universe():
+    return build_universe()
+
+
+def test_tqqq_tracking_within_tolerance():
+    rep = validate_fund("TQQQ")
+    assert rep.years > 15
+    assert abs(rep.tracking_difference) < 0.01, rep.summary()
+
+
+def test_every_fund_builds_and_matches_its_real_price(universe):
+    settings = load_settings()
+    for fund, s in universe.items():
+        real = source_price(fund_chain(fund, settings)[0], settings)
+        common = real.index.intersection(s.price.index)
+        np.testing.assert_allclose(s.price.reindex(common), real.reindex(common), rtol=1e-8, err_msg=fund)
+        assert s.returns.index.is_unique and s.returns.index.is_monotonic_increasing, fund
+
+
+def test_proxies_extend_history(universe):
+    assert universe["VOO"].start.year <= 1930
+    assert universe["QQQM"].start.year == 1985
+    assert universe["TQQQ"].start.year == 1985
+    assert universe["AVDV"].start.year == 1990
+    assert universe["VOO"].boundaries[-1].real == "VOO"
+    assert [b.proxy for b in universe["QQQM"].boundaries] == ["NDX", "QQQ"]
+
+
+def test_engine_runs_every_portfolio_on_real_data():
+    from bt.config import load_portfolios
+    from bt.engine import ContributionSchedule, load_market, run_single
+    from bt.metrics import summarize
+    from bt.rules import make_rule
+
+    market = load_market()
+    sched = ContributionSchedule(1_000, 100, 10)
+    for name, weights in load_portfolios().items():
+        funds = list(weights)
+        start = market.valid_starts(funds, 240)[0]
+        for rule in [make_rule("none"), make_rule("calendar", freq="yearly")]:
+            res = run_single(market, weights, start, 20, sched, rule)
+            s = summarize(res, sched).iloc[0]
+            assert s.contributed == sched.total(240)
+            assert -1 < s.max_drawdown <= 0 and -0.5 < s.irr < 0.6, (name, rule)
+
+
+def test_sp500_1997_2016_drawdown_is_historical():
+    from bt.engine import ContributionSchedule, daily_path, load_market, run_single
+    from bt.metrics import max_drawdown
+    from bt.rules import make_rule
+
+    market = load_market()
+    res = run_single(market, {"VOO": 100}, "1996-12-31", 20, ContributionSchedule(10_000, 0, 0), make_rule("none"))
+    dd = max_drawdown(daily_path(market, res)["nav"].to_numpy())
+    assert -0.57 < dd < -0.53  # S&P 500 TR peak-to-trough 2007-2009 is about -55%

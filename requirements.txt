@@ -1,0 +1,24 @@
+# Core
+pandas==3.1.2
+numpy==2.5.5
+scipy==1.18.1
+pyarrow==26.0.1
+PyYAML==6.0.4
+
+# Data sources
+yfinance==1.8.0
+pandas-datareader==0.11.1
+setuptools==84.2.1
+
+# UI
+streamlit==1.68.0
+plotly==7.2.0
+
+# Tests
+pytest==9.2.0
+
+# Performance (optional, used in Phase 6 if vectorized numpy isn't fast enough)
+numba==0.68.1
+
+# Optional independent cross-check of unlevered results (not installed by default)
+# okama

@@ -1,0 +1,80 @@
+"""Performance metrics. All functions accept batched arrays (runs along axis 0, time along the last axis)."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import brentq
+
+from bt.engine import ContributionSchedule, RunResult
+
+
+def cagr(nav: np.ndarray, n_months: int | None = None) -> np.ndarray:
+    """Annualized time-weighted return from a unit-value path (first point = start)."""
+    nav = np.asarray(nav, dtype=float)
+    n = nav.shape[-1] - 1 if n_months is None else n_months
+    return (nav[..., -1] / nav[..., 0]) ** (12.0 / n) - 1.0
+
+
+def max_drawdown(x: np.ndarray) -> np.ndarray:
+    """Largest peak-to-trough fall along the last axis, as a negative fraction (e.g. -0.35)."""
+    x = np.asarray(x, dtype=float)
+    peak = np.maximum.accumulate(x, axis=-1)
+    return (x / peak - 1.0).min(axis=-1)
+
+
+def drawdown_series(x: pd.Series) -> pd.Series:
+    return x / x.cummax() - 1.0
+
+
+def irr(cashflows: np.ndarray, periods_per_year: int = 12, tol: float = 1e-12, max_iter: int = 100) -> np.ndarray:
+    """Annualized money-weighted return for each row of periodic cash flows.
+
+    Vectorized Newton iteration on the per-period rate; rows that don't converge
+    fall back to a bracketed root search.
+    """
+    cf = np.atleast_2d(np.asarray(cashflows, dtype=float))
+    t = np.arange(cf.shape[1], dtype=float)
+    r = np.full(cf.shape[0], 0.005)
+    converged = np.zeros(cf.shape[0], dtype=bool)
+    for _ in range(max_iter):
+        disc = (1.0 + r)[:, None] ** -t
+        npv = (cf * disc).sum(axis=1)
+        dnpv = (-t * cf * disc).sum(axis=1) / (1.0 + r)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            step = np.where(converged, 0.0, npv / dnpv)
+        step = np.nan_to_num(step, nan=0.0, posinf=0.0, neginf=0.0)
+        r = np.clip(r - step, -0.99, 10.0)
+        converged |= np.abs(step) < tol
+        if converged.all():
+            break
+
+    def npv_at(rate, row):
+        return float((row * (1.0 + rate) ** -t).sum())
+
+    for i in np.flatnonzero(~converged | ~np.isfinite(r)):
+        try:
+            r[i] = brentq(npv_at, -0.99, 10.0, args=(cf[i],), xtol=1e-14)
+        except ValueError:
+            r[i] = np.nan
+    return (1.0 + r) ** periods_per_year - 1.0
+
+
+def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame:
+    """One row per run: final value, contributed, multiple, IRR, TWR CAGR, max drawdown, peak leverage."""
+    n = result.n_months
+    final = result.value[:, -1]
+    contributed = result.contributed[-1]
+    df = pd.DataFrame(
+        {
+            "final_value": final,
+            "contributed": contributed,
+            "multiple": final / contributed,
+            "irr": irr(schedule.cashflows(final, n)),
+            "twr_cagr": cagr(result.nav),
+            "max_drawdown": max_drawdown(result.nav),
+            "peak_leverage": result.effective_leverage.max(axis=1),
+        }
+    )
+    if result.starts is not None:
+        df.index = pd.Index(result.starts, name="start")
+    return df
