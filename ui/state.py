@@ -1,0 +1,312 @@
+"""Shared state, cached computation and widgets for the dashboard pages.
+
+Pages import this module; it owns everything that more than one page needs:
+the session's working copy of the portfolios, inputs that persist across pages,
+and the cached simulation calls. No finance logic lives here.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from bt import charts, glossary
+from bt import portfolios as pf
+from bt.config import cache_dir, load_portfolios, load_settings
+from bt.data import build_fund
+from bt.engine import ContributionSchedule, daily_path, load_market, month_end_label, run_single
+from bt.letf import actual_returns, simulate_fund, tracking_report
+from bt.metrics import max_drawdown, summarize
+from bt.rolling import crash_overlap, run_rolling
+from bt.rules import make_rule
+
+SETTINGS = load_settings()
+FUND_ORDER = list(SETTINGS["funds"])
+FUND_LABELS = {f: spec.get("label", f) for f, spec in SETTINGS["funds"].items()}
+LEVERAGE = {f: float(spec.get("leverage", 1)) for f, spec in SETTINGS["funds"].items()}
+DEFAULTS = SETTINGS["defaults"]
+CSS = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
+
+_RD = DEFAULTS["rules"]
+_TQ = SETTINGS["letf"]["TQQQ"]
+FREQS = ["monthly", "quarterly", "yearly"]
+
+# Inputs that several pages share. They live in session state under these keys and are
+# re-assigned at the top of every run, so switching pages never resets them.
+PERSISTED = {
+    "plan_initial": int(DEFAULTS["initial"]),
+    "plan_monthly": int(DEFAULTS["monthly"]),
+    "plan_step": int(DEFAULTS["yearly_step"]),
+    "rules": list(charts.RULE_KINDS),
+    "cal_freq": _RD["calendar"]["freq"],
+    "band_abs": float((_RD["band"]["abs_band"] or 0) * 100),
+    "band_rel": float((_RD["band"]["rel_band"] or 0) * 100),
+    "hybrid_k": float(_RD["hybrid"]["k"]),
+    "start": dt.date(1996, 12, 31),
+    "horizon": 20,
+    "window_years": int(DEFAULTS["window_years"][0]),
+    "letf_er": round(_TQ["expense_ratio"] * 100, 4),
+    "letf_spread": round(_TQ["borrow_spread"] * 100, 4),
+    "letf_fallback": round(SETTINGS["letf"]["borrow_rate"]["fallback"] * 100, 4),
+}
+
+
+def init_state() -> None:
+    for key, default in PERSISTED.items():
+        st.session_state[key] = st.session_state.get(key, default)
+    if "portfolios" not in st.session_state:
+        st.session_state["portfolios"] = copy.deepcopy(load_portfolios())
+
+
+# ---------------------------------------------------------------------------
+# Portfolios (session working copy)
+# ---------------------------------------------------------------------------
+def portfolios() -> dict[str, dict[str, float]]:
+    return st.session_state["portfolios"]
+
+
+def runnable() -> dict[str, dict[str, float]]:
+    """Portfolios whose weights are complete and valid."""
+    return {n: w for n, w in portfolios().items() if not pf.problems(w, FUND_ORDER)}
+
+
+def variant_order() -> list[str]:
+    return list(portfolios())
+
+
+def is_leveraged(weights: dict[str, float]) -> bool:
+    return any(LEVERAGE.get(f, 1.0) > 1 for f in weights)
+
+
+def broken_portfolios_note() -> None:
+    broken = [n for n, w in portfolios().items() if pf.problems(w, FUND_ORDER)]
+    if broken:
+        st.warning(
+            f"Left out until fixed on the Portfolios page: {', '.join(broken)} "
+            f"(weights don't add up to 100% or a fund is missing).",
+            icon=":material/edit_note:",
+        )
+
+
+def weights_key(weights: dict[str, float]) -> tuple:
+    return tuple((f, float(w)) for f, w in weights.items())
+
+
+# ---------------------------------------------------------------------------
+# Inputs read by several pages
+# ---------------------------------------------------------------------------
+def letf_key() -> tuple[float, float, float]:
+    s = st.session_state
+    return (s["letf_er"] / 100, s["letf_spread"] / 100, s["letf_fallback"] / 100)
+
+
+def schedule() -> tuple[float, float, float]:
+    s = st.session_state
+    return (float(s["plan_initial"]), float(s["plan_monthly"]), float(s["plan_step"]))
+
+
+def rule_specs() -> tuple:
+    s = st.session_state
+    band_abs, band_rel = s["band_abs"], s["band_rel"]
+    if not band_abs and not band_rel:
+        band_abs = 5.0
+    params = {
+        "calendar": {"freq": s["cal_freq"]},
+        "band": {"abs_band": band_abs / 100 if band_abs else None, "rel_band": band_rel / 100 if band_rel else None},
+        "hybrid": {"k": s["hybrid_k"]},
+    }
+    kinds = [k for k in charts.RULE_KINDS if k in s["rules"]]
+    return tuple((k, tuple(sorted(params.get(k, {}).items()))) for k in kinds)
+
+
+def build_rule(spec: tuple):
+    kind, params = spec
+    return make_rule(kind, **dict(params))
+
+
+def rule_name(spec: tuple) -> str:
+    return repr(build_rule(spec))
+
+
+# ---------------------------------------------------------------------------
+# Cached computation
+# ---------------------------------------------------------------------------
+def letf_settings(er: float, spread: float, fallback: float) -> dict:
+    s = copy.deepcopy(SETTINGS)
+    s["letf"]["TQQQ"]["expense_ratio"] = er
+    s["letf"]["TQQQ"]["borrow_spread"] = spread
+    s["letf"]["borrow_rate"]["fallback"] = fallback
+    return s
+
+
+def data_stamp() -> float:
+    """Latest cache-file modification time: part of every cache key so refreshed data recomputes."""
+    files = list(cache_dir(SETTINGS).glob("*.parquet"))
+    return max((f.stat().st_mtime for f in files), default=0.0)
+
+
+@st.cache_resource(show_spinner="Loading and splicing price data…", max_entries=4)
+def get_market(letf: tuple, stamp: float):
+    return load_market(letf_settings(*letf))
+
+
+def market():
+    return get_market(letf_key(), data_stamp())
+
+
+@st.cache_resource(show_spinner=False, max_entries=8)
+def get_spliced(fund: str, letf: tuple, stamp: float):
+    return build_fund(fund, letf_settings(*letf))
+
+
+@st.cache_data(show_spinner="Checking the TQQQ simulation…", max_entries=4)
+def get_tracking(letf: tuple, stamp: float):
+    s = letf_settings(*letf)
+    sim = simulate_fund("TQQQ", s)
+    act = actual_returns("TQQQ", s)
+    return tracking_report(sim[sim.index >= act.index[0]], act)
+
+
+@st.cache_data(show_spinner="Running every start date…", max_entries=8)
+def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple):
+    mkt = get_market(letf, stamp)
+    weights = {name: dict(w) for name, w in ports}
+    res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched))
+    overlap = crash_overlap(mkt, weights, years, SETTINGS["crashes"])
+    return res, overlap
+
+
+@st.cache_data(show_spinner="Simulating…", max_entries=64)
+def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple):
+    mkt = get_market(letf, stamp)
+    plan = ContributionSchedule(*sched)
+    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec))
+    frame = res.frame()
+    path = daily_path(mkt, res)
+    summary = summarize(res, plan).iloc[0].to_dict()
+    summary["max_drawdown_monthly"] = summary["max_drawdown"]
+    nav = path["nav"]
+    summary["max_drawdown"] = float(max_drawdown(nav.to_numpy()))
+    summary["trough"] = (nav / nav.cummax() - 1).idxmin()
+    return frame, path, summary
+
+
+def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int):
+    return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
+                       specs, int(years), schedule())
+
+
+def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple):
+    """Run every selected rule for one portfolio; None (with a warning shown) if the start is invalid."""
+    mkt = market()
+    valid = mkt.valid_starts(list(weights), horizon * 12)
+    if start not in valid:
+        if len(valid):
+            st.warning(
+                f"**{variant}** can't start in {start:%b %Y} for {horizon} years: its funds' history "
+                f"(including proxies) allows start months from {valid[0]:%b %Y} to {valid[-1]:%b %Y}.",
+                icon=":material/event_busy:",
+            )
+        else:
+            st.warning(f"There isn't enough history for a {horizon}-year run of **{variant}**.")
+        return None
+    frames, paths, sums = {}, {}, {}
+    for spec in specs:
+        name = rule_name(spec)
+        frames[name], paths[name], sums[name] = get_single(
+            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule()
+        )
+    return frames, paths, sums
+
+
+def dedupe_single_fund(results: pd.DataFrame) -> pd.DataFrame:
+    """Single-fund portfolios give identical results under every rule: keep one row, labelled 'any rule'."""
+    ports = portfolios()
+    single = [v for v in results["variant"].unique() if len(ports.get(v, {})) == 1]
+    if not single:
+        return results
+    keep = ~results["variant"].isin(single) | (results["rule"] == results["rule"].iloc[0])
+    out = results[keep].copy()
+    out.loc[out["variant"].isin(single), "rule"] = charts.ANY_RULE
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Widgets shared by pages
+# ---------------------------------------------------------------------------
+def page_header(title: str, subtitle: str) -> None:
+    st.title(title)
+    st.markdown(f'<p class="ep-subtitle">{subtitle}</p>', unsafe_allow_html=True)
+
+
+def plan_sidebar() -> None:
+    sb = st.sidebar
+    sb.subheader("Your plan")
+    sb.number_input("Initial lump sum ($)", 0, 10_000_000, step=1000, key="plan_initial",
+                    help="Invested on the start date, together with the first monthly contribution.")
+    sb.number_input("Monthly contribution ($)", 0, 1_000_000, step=50, key="plan_monthly",
+                    help="Added at every month-end after the start; the final month-end is valuation only.")
+    sb.number_input("Yearly raise to the monthly amount ($)", 0, 100_000, step=25, key="plan_step",
+                    help="The monthly amount grows by this much on each anniversary of the start date.")
+
+
+def choose(label: str, options: list[str], key: str, default: str | None = None, **kw) -> str:
+    """Selectbox whose remembered choice survives portfolios being renamed or deleted."""
+    if st.session_state.get(key) not in options:
+        st.session_state[key] = default if default in options else options[0]
+    return st.selectbox(label, options, key=key, **kw)
+
+
+def start_horizon(col_start, col_horizon) -> tuple[pd.Timestamp, int]:
+    col_start.date_input("Start month", min_value=dt.date(1926, 8, 1), max_value=dt.date.today(), key="start",
+                         format="YYYY/MM/DD", help="Any day works: the run starts at that month's end.")
+    col_horizon.slider("Horizon (years)", 1, 60, key="horizon", help="How long you keep contributing and holding.")
+    return month_end_label([st.session_state["start"]])[0], int(st.session_state["horizon"])
+
+
+def window_picker(container=st) -> int:
+    container.segmented_control(
+        "Window length", DEFAULTS["window_years"], key="window_years", required=True,
+        format_func=lambda n: f"{n} years", help=glossary.TERMS["window"].help,
+    )
+    return int(st.session_state["window_years"])
+
+
+def rule_picker() -> tuple:
+    """Rule toggles, a popover with each rule's settings, and a one-line hint per selected rule."""
+    c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
+    c1.pills("Rebalancing rules", charts.RULE_KINDS, selection_mode="multi", key="rules",
+             format_func=charts.RULE_LABELS.get,
+             help="How the portfolio steers back toward its target mix. Each rule is run side by side.")
+    with c2.popover("Rule settings", icon=":material/tune:", width="stretch"):
+        st.selectbox("Calendar: how often", FREQS, key="cal_freq",
+                     help="Counted from the start date, so every start is treated the same.")
+        st.number_input("Band: drift in points (±pp)", 0.0, 50.0, step=1.0, key="band_abs",
+                        help="Rebalance when a fund's weight is this many percentage points off target. 0 = off.")
+        st.number_input("Band: drift relative to target (±%)", 0.0, 500.0, step=5.0, key="band_rel",
+                        help="Rebalance when a fund is this far off target in relative terms "
+                             "(25 means a 20% target can drift to 15–25%). 0 = off.")
+        st.slider("Hybrid: sell above k × target", 1.0, 3.0, step=0.05, key="hybrid_k",
+                  help="Buy-only, except a fund is sold back to target once its weight passes k times its target.")
+        if not st.session_state["band_abs"] and not st.session_state["band_rel"]:
+            st.caption("Both band limits are off, so the band rule uses ±5 points.")
+    specs = rule_specs()
+    if specs:
+        lines = [f"**{charts.rule_label(rule_name(s))}**: {glossary.rule_hint_from_name(rule_name(s))}" for s in specs]
+        st.caption("  \n".join(lines))
+    return specs
+
+
+def takeaway(text: str) -> None:
+    st.html(charts.takeaway_html(text))
+
+
+def mix_summary(weights: dict[str, float]) -> None:
+    st.html(charts.mix_bar_html(weights, FUND_ORDER, FUND_LABELS))
+    lev = pf.effective_leverage(weights, LEVERAGE)
+    t = glossary.TERMS["effective_leverage"]
+    st.html(f'<p class="ep-meta">{charts.term_html(t.label, t.help)} '
+            f'<span class="ep-num ep-big">{lev:.2f}×</span></p>')

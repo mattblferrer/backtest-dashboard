@@ -5,20 +5,25 @@ categorical palette regardless of what's selected, so filtering never repaints.
 """
 from __future__ import annotations
 
+from html import escape
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
 from bt.data import SplicedSeries
+from bt.glossary import METRICS, RULE_NAMES
 
-# Categorical palette, fixed order (validated: adjacent-pair CVD-safe in light mode).
-SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+# Categorical palette ("Engineering paper"), fixed order. Every color has at least 3:1
+# contrast on both the paper surface (#F6F9F9) and the blueprint dark surface (#10242C),
+# so charts need no separate light/dark colors.
+SERIES = ["#2E86AB", "#CC6A1F", "#3A925A", "#8A6ACD", "#D0607F", "#9E7C16", "#238F88", "#D2513F"]
 NEUTRAL = "#8c8c8c"  # mid-gray: legible on light and dark surfaces
-GRID = "rgba(128,128,128,0.22)"
-AXIS = "rgba(128,128,128,0.55)"
+GRID = "rgba(46,134,171,0.20)"  # drafting-blue gridlines
+AXIS = "rgba(46,134,171,0.50)"
 
 RULE_KINDS = ["none", "calendar", "band", "buy_only", "hybrid"]
-RULE_LABELS = {"none": "None", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}
+RULE_LABELS = RULE_NAMES
 SYMBOLS = ["circle", "square", "diamond", "triangle-up", "x", "star", "hexagon", "cross"]
 
 
@@ -77,6 +82,8 @@ def _layout(fig: go.Figure, title: str, ytitle: str = "", *, height: int = 420, 
         margin=dict(l=10, r=10, t=60, b=10),
         hovermode="x unified" if unified else "closest",
         legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, title=None),
+        paper_bgcolor="rgba(0,0,0,0)",  # transparent: the page's graph-paper texture shows through
+        plot_bgcolor="rgba(0,0,0,0)",
     )
     fig.update_xaxes(showgrid=False, showline=True, linecolor=AXIS)
     fig.update_yaxes(title=ytitle, gridcolor=GRID, zeroline=False)
@@ -168,11 +175,11 @@ def weights_area(frame: pd.DataFrame, funds: list[str], fund_order: list[str], r
 def leverage_chart(frames: dict[str, pd.DataFrame], target: float) -> go.Figure:
     fig = go.Figure()
     for rule, f in frames.items():
-        fig.add_trace(_line(f.index, f["effective_leverage"], rule_label(rule), rule_color(rule), hover="%{y:.2f}x"))
+        fig.add_trace(_line(f.index, f["effective_leverage"], rule_label(rule), rule_color(rule), hover="%{y:.2f}×"))
     fig.add_hline(y=target, line=dict(color=NEUTRAL, width=1, dash="dash"),
-                  annotation_text=f"target {target:.2f}x", annotation_position="bottom right")
+                  annotation_text=f"target {target:.2f}×", annotation_position="bottom right")
     _layout(fig, "Effective leverage (Σ weight × leverage)", "Leverage", height=380)
-    fig.update_yaxes(ticksuffix="x")
+    fig.update_yaxes(ticksuffix="×")
     return fig
 
 
@@ -200,7 +207,7 @@ def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = Tr
             go.Box(
                 x=sub["variant"], y=sub["multiple"], name=rule_label(rule), marker_color=rule_color(rule),
                 line=dict(width=1.5), boxpoints=False, whiskerwidth=0.4,
-                hovertemplate="%{y:.2f}x<extra>" + rule_label(rule) + "</extra>",
+                hovertemplate="%{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
     _layout(fig, "Final value ÷ total contributed across all windows (box = p25-p75, whiskers = 1.5 IQR)",
@@ -208,9 +215,9 @@ def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = Tr
     fig.update_layout(boxmode="group", boxgap=0.25, boxgroupgap=0.1)
     fig.update_xaxes(categoryorder="array", categoryarray=variants)
     if log:
-        _set_log_axis(fig, [results["multiple"]], lambda v: f"{v:g}x")
+        _set_log_axis(fig, [results["multiple"]], lambda v: f"{v:g}×")
     else:
-        fig.update_yaxes(ticksuffix="x")
+        fig.update_yaxes(ticksuffix="×")
     return fig
 
 
@@ -230,7 +237,7 @@ def median_vs_p5_scatter(results: pd.DataFrame, variant_order: list[str], metric
                     symbol=[SYMBOLS[variant_order.index(v) % len(SYMBOLS)] if v in variant_order else "circle" for v in sub["variant"]],
                 ),
                 customdata=sub[["variant"]],
-                hovertemplate="%{customdata[0]}<br>median %{x:.2f}x<br>5th pct %{y:.2f}x<extra>" + rule_label(rule) + "</extra>",
+                hovertemplate="%{customdata[0]}<br>median %{x:.2f}×<br>5th pct %{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
     # second legend: which symbol is which portfolio
@@ -250,9 +257,9 @@ def median_vs_p5_scatter(results: pd.DataFrame, variant_order: list[str], metric
         span = (hi - lo) or abs(hi) or 1.0
         return [lo - span * frac, hi + span * frac * 1.6]  # extra headroom for the labels above points
 
-    fig.update_xaxes(title="Median (final ÷ contributed)", ticksuffix="x", showgrid=True, gridcolor=GRID,
+    fig.update_xaxes(title="Median (final ÷ contributed)", ticksuffix="×", showgrid=True, gridcolor=GRID,
                      range=padded(pts["p50"].min(), pts["p50"].max()))
-    fig.update_yaxes(ticksuffix="x", range=padded(pts["p5"].min(), pts["p5"].max()))
+    fig.update_yaxes(ticksuffix="×", range=padded(pts["p5"].min(), pts["p5"].max()))
     return fig
 
 
@@ -264,13 +271,13 @@ def peak_leverage_box(results: pd.DataFrame, variant: str) -> go.Figure:
         fig.add_trace(
             go.Box(
                 y=r["peak_leverage"], name=rule_label(rule), marker_color=rule_color(rule), boxpoints=False,
-                line=dict(width=1.5), hovertemplate="%{y:.2f}x<extra>" + rule_label(rule) + "</extra>",
+                line=dict(width=1.5), hovertemplate="%{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
     _layout(fig, f"Peak effective leverage across rolling windows - {variant}", "Peak leverage",
             height=360, unified=False)
     fig.update_layout(showlegend=False)
-    fig.update_yaxes(ticksuffix="x")
+    fig.update_yaxes(ticksuffix="×")
     return fig
 
 
@@ -334,10 +341,68 @@ def fmt_money(x: float) -> str:
 FORMATTERS = {
     "final_value": fmt_money,
     "contributed": fmt_money,
-    "multiple": lambda x: f"{x:.2f}x",
+    "multiple": lambda x: f"{x:.2f}×",
     "irr": lambda x: f"{x:.1%}",
     "twr_cagr": lambda x: f"{x:.1%}",
     "max_drawdown": lambda x: f"{x:.0%}",
     "max_drawdown_monthly": lambda x: f"{x:.0%}",
-    "peak_leverage": lambda x: f"{x:.2f}x",
+    "peak_leverage": lambda x: f"{x:.2f}×",
 }
+
+
+# ---------------------------------------------------------------------------
+# HTML pieces (styled by ui/style.css; colors are palette slots or derived from
+# the page's text color, so they work in light and dark themes)
+# ---------------------------------------------------------------------------
+def term_html(label: str, help_text: str, *, align: str = "left") -> str:
+    """A technical term with a dotted underline; its plain-language help shows on hover or focus."""
+    return (f'<span class="ep-term ep-tip-{align}" tabindex="0" data-tip="{escape(help_text, quote=True)}">'
+            f"{escape(label)}</span>")
+
+
+def mix_bar_html(weights: dict[str, float], fund_order: list[str], labels: dict[str, str]) -> str:
+    """Stacked bar of a portfolio's target mix with a legend; each fund's description on hover."""
+    total = sum(weights.values()) or 1.0
+    segs, keys = [], []
+    for f, w in weights.items():
+        pct = 100.0 * w / total
+        color = slot_color(f, fund_order)
+        tip = escape(f"{f}: {labels.get(f, '')} ({w:g}%)", quote=True)
+        segs.append(f'<div class="ep-seg" style="flex:{pct:.6f};background:{color}" title="{tip}"></div>')
+        keys.append(f'<span class="ep-key" title="{escape(labels.get(f, ""), quote=True)}">'
+                    f'<span class="ep-dot" style="background:{color}"></span>{escape(f)} '
+                    f'<span class="ep-num">{w:g}%</span></span>')
+    alt = escape(", ".join(f"{f} {w:g}%" for f, w in weights.items()), quote=True)
+    return (f'<div class="ep-mix"><div class="ep-bar" role="img" aria-label="{alt}">{"".join(segs)}</div>'
+            f'<div class="ep-keys">{"".join(keys)}</div></div>')
+
+
+def results_table_html(rows: list[dict], metrics: list[str]) -> str:
+    """Rule-by-rule results: name, plain hint and color swatch, then large tabular numerals.
+
+    rows: dicts with "name", "hint", "color" and one value per metric key.
+    Column headers keep the technical term; the plain explanation is the hover tip.
+    """
+    head = ['<th class="ep-rule-col" scope="col">Rule</th>']
+    for i, m in enumerate(metrics):
+        t = METRICS[m]
+        head.append(f'<th scope="col">{term_html(t.label, t.help, align="right" if i >= len(metrics) - 2 else "center")}</th>')
+    body = []
+    for r in rows:
+        cells = [
+            f'<th scope="row" class="ep-rule-col"><span class="ep-rule-cell">'
+            f'<span class="ep-swatch" style="background:{r["color"]}"></span>'
+            f'<span><span class="ep-rule-name">{escape(r["name"])}</span>'
+            f'<span class="ep-hint">{escape(r["hint"])}</span></span></span></th>'
+        ]
+        for m in metrics:
+            v = r[m]
+            cls = "ep-num ep-loss" if m.startswith("max_drawdown") and v < 0 else "ep-num"
+            cells.append(f'<td class="{cls}">{FORMATTERS[m](v)}</td>')
+        body.append(f"<tr>{''.join(cells)}</tr>")
+    return (f'<div class="ep-table-wrap"><table class="ep-results"><thead><tr>{"".join(head)}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
+def takeaway_html(text: str) -> str:
+    return f'<p class="ep-takeaway">{escape(text)}</p>'

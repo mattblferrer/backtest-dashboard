@@ -101,33 +101,58 @@ def test_rolling_all_variants_and_rules_within_budget():
 
 
 def test_streamlit_app_runs_without_errors():
-    """Headless run of app.py: every tab renders, and changing inputs re-runs cleanly."""
+    """Headless run of app.py: every page renders, inputs persist across pages, edits flow through."""
     import datetime as dt
 
     from streamlit.testing.v1 import AppTest
 
     from bt.config import ROOT
 
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
-    assert not at.exception, [e.value for e in at.exception]
-    assert len(at.tabs) == 4
+    ok(at, "default page")
+    assert at.title[0].value == "What if I'd started in…?"
     assert any("Historical simulation, not a forecast or advice." in c.value for c in at.caption)
+    assert len(at.get("plotly_chart")) == 3
 
-    # tabs are lazy (only the open one computes): visit each one
-    charts_per_tab = {"Single run": len(at.get("plotly_chart"))}
-    for label in ["Rolling", "Leverage drift", "Data check"]:
-        at.session_state["main_tab"] = label
-        at.run()
-        assert not at.exception, (label, [e.value for e in at.exception])
-        charts_per_tab[label] = len(at.get("plotly_chart"))
-    assert all(n >= 2 for n in charts_per_tab.values()), charts_per_tab
+    pages = {
+        "ui/page_start_dates.py": "How do all start dates compare?",
+        "ui/page_leverage.py": "Leverage creep",
+        "ui/page_data.py": "Data and assumptions",
+        "ui/page_portfolios.py": "Portfolios",
+    }
+    for path, title in pages.items():
+        at.switch_page(path).run()
+        ok(at, path)
+        assert at.title[0].value == title
+        if path != "ui/page_portfolios.py":
+            assert len(at.get("plotly_chart")) >= 2, path
 
-    at.session_state["main_tab"] = "Rolling"
-    at.sidebar.radio[0].set_value(30).run()  # 30-year windows
-    at.sidebar.slider[0].set_value(1.25).run()  # hybrid k
-    assert not at.exception, [e.value for e in at.exception]
+    # shared inputs survive page switches
+    at.switch_page("ui/page_what_if.py").run()
+    at.slider(key="horizon").set_value(25).run()
+    at.slider(key="hybrid_k").set_value(1.25).run()
+    at.switch_page("ui/page_leverage.py").run()
+    ok(at, "leverage after edits")
+    assert at.slider(key="horizon").value == 25 and at.slider(key="hybrid_k").value == 1.25
 
-    at.session_state["main_tab"] = "Single run"
-    at.sidebar.date_input[0].set_value(dt.date(1980, 1, 1)).run()  # before most funds exist
-    assert not at.exception
+    at.switch_page("ui/page_start_dates.py").run()
+    at.get("segmented_control")[0].set_value(30).run()  # 30-year windows
+    ok(at, "30-year windows")
+
+    # an unfinished edit on the Portfolios page leaves that portfolio out elsewhere
+    at.switch_page("ui/page_portfolios.py").run()
+    at.selectbox(key="builder_sel").set_value("100_tqqq").run()
+    at.number_input(key="w::100_tqqq::TQQQ").set_value(25.0).run()
+    at.switch_page("ui/page_start_dates.py").run()
+    ok(at, "with a broken portfolio")
+    assert any("100_tqqq" in w.value and "Portfolios page" in w.value for w in at.warning)
+    assert "100_tqqq" not in at.session_state["roll_variants"]
+
+    at.switch_page("ui/page_what_if.py").run()
+    at.selectbox(key="single_variant").set_value("100_qqq").run()  # Nasdaq data starts in 1985
+    at.date_input(key="start").set_value(dt.date(1980, 1, 1)).run()  # before most funds exist
+    ok(at, "invalid start")
     assert any("can't start" in w.value for w in at.warning)

@@ -1,0 +1,38 @@
+# "Engineering paper" theme: drafting-blue on cool paper (light) and blueprint (dark).
+# Barlow for text, Barlow Semi Condensed for headings and numbers (ui/style.css).
+# Chart colors live in bt/charts.py (SERIES) and pass contrast on both surfaces.
+
+[theme]
+font = "Barlow:https://fonts.googleapis.com/css2?family=Barlow:ital,wght@0,400;0,500;0,600;1,400&display=swap"
+headingFont = "'Barlow Semi Condensed':https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600&display=swap"
+headingFontWeights = 600
+baseRadius = "0.25rem"
+showWidgetBorder = true
+showSidebarBorder = true
+chartCategoricalColors = ["#2E86AB", "#CC6A1F", "#3A925A", "#8A6ACD", "#D0607F", "#9E7C16", "#238F88", "#D2513F"]
+
+[theme.light]
+primaryColor = "#0B6E8F"
+backgroundColor = "#F6F9F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1B2A31"
+borderColor = "#C9D6D9"
+linkColor = "#0B6E8F"
+dataframeHeaderBackgroundColor = "#E6EEEF"
+
+[theme.light.sidebar]
+backgroundColor = "#E6EEEF"
+secondaryBackgroundColor = "#FFFFFF"
+
+[theme.dark]
+primaryColor = "#2B7EA1"
+backgroundColor = "#10242C"
+secondaryBackgroundColor = "#183440"
+textColor = "#DCE7EA"
+borderColor = "#2E4D59"
+linkColor = "#7CC4DE"
+dataframeHeaderBackgroundColor = "#183440"
+
+[theme.dark.sidebar]
+backgroundColor = "#0C1D24"
+secondaryBackgroundColor = "#183440"

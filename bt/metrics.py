@@ -56,16 +56,22 @@ def irr(
             break
 
     def npv_at(rate, row):
-        return float((row * (1.0 + rate) ** -t).sum())
+        with np.errstate(over="ignore", invalid="ignore"):
+            return float((row * (1.0 + rate) ** -t).sum())
 
     stragglers = np.flatnonzero(~converged | ~np.isfinite(r))
     if len(stragglers):
         from scipy.optimize import brentq  # lazy: rarely needed, and scipy import costs ~2 s
     for i in stragglers:
-        try:
-            r[i] = brentq(npv_at, -0.99, 10.0, args=(cf[i],), xtol=1e-14)
-        except ValueError:
-            r[i] = np.nan
+        # Bracket from -50%/month first: at -99%/month, (1 + r)**-t overflows over long
+        # horizons, so near-total losses (e.g. 3x funds through 2000-02) would come back NaN.
+        r[i] = np.nan
+        for lo, hi in ((-0.5, 10.0), (-0.99, -0.5)):
+            try:
+                r[i] = brentq(npv_at, lo, hi, args=(cf[i],), xtol=1e-14)
+                break
+            except ValueError:
+                continue
     return (1.0 + r) ** periods_per_year - 1.0
 
 

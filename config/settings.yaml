@@ -37,15 +37,16 @@ sources:
 # ---------------------------------------------------------------------------
 # Funds used in portfolios. `chain` runs from the real fund backward through
 # its proxies; earlier links fill dates before later links' first data.
+# `label` is the plain-English description shown in the UI.
 # ---------------------------------------------------------------------------
 funds:
-  VOO:  {chain: [VOO, SPY, SP500TR, GSPC], leverage: 1}
-  QQQ:  {chain: [QQQ, NDX], leverage: 1}
-  QQQM: {chain: [QQQM, QQQ, NDX], leverage: 1}
-  TQQQ: {chain: [TQQQ, TQQQ_SIM], leverage: 3}
-  AVUV: {chain: [AVUV, FF_US_SMALL_VALUE], leverage: 1}
-  AVDV: {chain: [AVDV, FF_DEVXUS_SMALL_VALUE], leverage: 1}
-  VYMI: {chain: [VYMI, FF_DEVXUS_BIG_VALUE], leverage: 1}   # decision D10
+  VOO:  {chain: [VOO, SPY, SP500TR, GSPC], leverage: 1, label: "S&P 500: US large companies"}
+  QQQ:  {chain: [QQQ, NDX], leverage: 1, label: "Nasdaq-100: US tech-heavy large companies"}
+  QQQM: {chain: [QQQM, QQQ, NDX], leverage: 1, label: "Nasdaq-100 (lower-fee share class of QQQ)"}
+  TQQQ: {chain: [TQQQ, TQQQ_SIM], leverage: 3, label: "3× daily Nasdaq-100 (leveraged)"}
+  AVUV: {chain: [AVUV, FF_US_SMALL_VALUE], leverage: 1, label: "US small-cap value"}
+  AVDV: {chain: [AVDV, FF_DEVXUS_SMALL_VALUE], leverage: 1, label: "International developed small-cap value"}
+  VYMI: {chain: [VYMI, FF_DEVXUS_BIG_VALUE], leverage: 1, label: "International developed high dividend"}   # decision D10
 
 # Set to false to follow the spec literally (VOO -> SPY -> ^GSPC + yield, skipping ^SP500TR).
 use_sp500tr: true

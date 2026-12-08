@@ -90,3 +90,37 @@ def test_spliced_chart_marks_boundaries(synthetic_prices):
     assert [t.name for t in fig.data] == ["P1 (proxy)", "REAL"]
     assert len(fig.layout.shapes) == 1 and len(fig.layout.annotations) == 1
     assert np.isclose(fig.data[1].y[-1], real.iloc[-1])
+
+
+def _contrast(a: str, b: str) -> float:
+    def lum(h):
+        c = [int(h.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        c = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    hi, lo = sorted([lum(a), lum(b)], reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+@pytest.mark.parametrize("surface", ["#F6F9F9", "#10242C"])  # chart surfaces: paper (light), blueprint (dark)
+def test_palette_is_legible_on_light_and_dark_surfaces(surface):
+    for color in charts.SERIES + [charts.NEUTRAL]:
+        assert _contrast(color, surface) >= 3.0, (color, surface)  # WCAG non-text minimum
+
+
+def test_results_table_html_escapes_and_explains():
+    rows = [dict(name="<b>None</b>", hint="Never rebalance.", color=charts.SERIES[0], final_value=1_009_167.0,
+                 multiple=2.82, irr=0.111, max_drawdown=-0.87)]
+    html = charts.results_table_html(rows, ["final_value", "multiple", "irr", "max_drawdown"])
+    assert "&lt;b&gt;None&lt;/b&gt;" in html and "<b>None" not in html
+    assert "$1.01M" in html and "2.82×" in html and "11.1%" in html
+    assert 'class="ep-num ep-loss">-87%' in html
+    assert 'data-tip="Your annual return, counting when each dollar went in (money-weighted)."' in html
+    assert html.count('tabindex="0"') == 4  # every column term is keyboard-focusable
+
+
+def test_mix_bar_html_uses_fixed_fund_colors():
+    order = ["VOO", "QQQ", "TQQQ"]
+    html = charts.mix_bar_html({"TQQQ": 15, "VOO": 85}, order, {"VOO": "S&P 500", "TQQQ": "3× Nasdaq"})
+    assert f"background:{charts.SERIES[2]}" in html  # TQQQ keeps its slot, whatever the mix order
+    assert 'aria-label="TQQQ 15%, VOO 85%"' in html
+    assert "flex:85.000000" in html

@@ -10,9 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = ROOT / "config"
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _load(name: str) -> dict:
     return yaml.safe_load((CONFIG_DIR / name).read_text(encoding="utf-8"))
+
+
+def reload_config() -> None:
+    """Forget cached YAML, e.g. after the UI saves portfolios.yaml."""
+    _load.cache_clear()
 
 
 def load_settings() -> dict:

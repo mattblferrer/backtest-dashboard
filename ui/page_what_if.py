@@ -1,0 +1,66 @@
+"""What if I'd started in…? One portfolio, one start month, every selected rule."""
+import streamlit as st
+
+from bt import charts, glossary, narrative
+from bt.portfolios import effective_leverage
+from ui import state as S
+
+S.page_header("What if I'd started in…?", "One portfolio, one start month, every rebalancing rule side by side.")
+S.broken_portfolios_note()
+ports = S.runnable()
+if not ports:
+    st.info("No portfolio is ready to run. Fix one on the Portfolios page.")
+    st.stop()
+
+c1, c2, c3 = st.columns([1.2, 1, 1.6])
+with c1:
+    variant = S.choose("Portfolio", list(ports), key="single_variant")
+start, horizon = S.start_horizon(c2, c3)
+specs = S.rule_picker()
+if not specs:
+    st.info("Pick at least one rebalancing rule above.")
+    st.stop()
+
+weights = ports[variant]
+single_fund = len(weights) == 1
+if single_fund:  # every rule gives the same result: run one, label it "any rule"
+    specs = specs[:1]
+out = S.single_runs(variant, weights, start, horizon, specs)
+if not out:
+    st.stop()
+frames, paths, sums = out
+if single_fund:
+    frames, paths, sums = ({charts.ANY_RULE: next(iter(d.values()))} for d in (frames, paths, sums))
+end = next(iter(frames.values())).index[-1]
+target_lev = effective_leverage(weights, S.LEVERAGE)
+
+left, right = st.columns([3, 2], gap="large")
+with left:
+    S.takeaway(narrative.single_run(variant, start, end, sums, target_lev))
+with right:
+    st.html(f'<p class="ep-meta">{variant} target mix</p>')
+    S.mix_summary(weights)
+
+
+
+def hint(rule: str) -> str:
+    if rule == charts.ANY_RULE:
+        return "A single fund is always at its target weight, so every rule gives the same result."
+    return glossary.rule_hint_from_name(rule)
+
+
+rows = [dict(name=charts.rule_label(r), hint=hint(r), color=charts.rule_color(r), **sums[r]) for r in sums]
+st.html(charts.results_table_html(rows, ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"]))
+contributed = next(iter(sums.values()))["contributed"]
+st.caption(
+    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(contributed)} in total, in nominal dollars, "
+    "with no taxes or trading costs. Hover a column name for what it means."
+)
+
+_, c2 = st.columns([4, 1])
+log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)
+st.plotly_chart(charts.value_chart(frames, log=log_scale), width="stretch")
+st.plotly_chart(charts.drawdown_chart(paths), width="stretch")
+wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label,
+                             default=list(frames)[0], required=True, key="weights_rule")
+st.plotly_chart(charts.weights_area(frames[wrule], list(weights), S.FUND_ORDER, wrule), width="stretch")

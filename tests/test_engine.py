@@ -231,3 +231,14 @@ def test_irr_guess_does_not_change_answer():
     a = irr(cf)
     b = irr(cf, guess=(res.nav[:, -1] / res.nav[:, 0]) ** (1 / 240) - 1)
     np.testing.assert_allclose(a, b, atol=1e-10)
+
+
+def test_irr_near_total_loss_is_finite():
+    # 100% TQQQ from 1989-09, 20 years: the fund nearly vanished in 2000-02 and the unit index
+    # ends at 0.44. Newton doesn't converge from the TWR guess, and the bracketed fallback used
+    # to overflow at -99%/month over 240 months and return NaN.
+    cf = SCHED.cashflows(np.array([20_539.866]), 240)
+    r = irr(cf, guess=-0.00340625)
+    assert r[0] == pytest.approx(-0.1171, abs=1e-4)
+    disc = (1 + r[0]) ** (-np.arange(241) / 12)
+    assert (cf[0] * disc).sum() == pytest.approx(0, abs=1e-6)

@@ -1,0 +1,48 @@
+"""Plain-language help text: every term the UI labels has an explanation."""
+import pytest
+
+from bt import charts, glossary
+from bt.config import load_settings
+from bt.rules import Band, BuyOnly, Calendar, Hybrid, NoRebalance
+
+
+def test_every_formatted_metric_has_help():
+    for key in charts.FORMATTERS:
+        term = glossary.METRICS[key]
+        assert term.label and len(term.help) > 20, key
+
+
+def test_terms_have_help():
+    for key, term in glossary.TERMS.items():
+        assert term.label and term.help.endswith("."), key
+
+
+@pytest.mark.parametrize(
+    "rule,fragment",
+    [
+        (NoRebalance(), "Never rebalance"),
+        (Calendar("quarterly"), "every quarter"),
+        (Calendar("yearly"), "anniversary"),
+        (Band(0.05), "±5 points"),
+        (Band(None, 0.25), "±25% of its target"),
+        (Band(0.05, 0.25), "±5 points or ±25% of its target"),
+        (BuyOnly(), "Never sell"),
+        (Hybrid(1.25), "1.25× its target"),
+    ],
+)
+def test_rule_hints_follow_parameters(rule, fragment):
+    assert fragment in glossary.rule_hint_from_name(repr(rule))
+
+
+def test_rule_names_cover_rule_kinds():
+    assert list(glossary.RULE_NAMES) == charts.RULE_KINDS
+
+
+def test_unknown_rule_raises():
+    with pytest.raises(ValueError):
+        glossary.rule_hint_from_name("momentum")
+
+
+def test_every_fund_has_a_plain_label():
+    for fund, spec in load_settings()["funds"].items():
+        assert spec.get("label"), fund

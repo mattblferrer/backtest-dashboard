@@ -16,20 +16,13 @@ import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
 from bt.engine import ContributionSchedule, MarketData, RunResult, month_end_label, normalize_targets, simulate
+from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
 from bt.rules import Rule, make_rule
 
 PERCENTILES = (5, 25, 50, 75, 95)
 METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
-METRIC_LABELS = {
-    "final_value": "Final value",
-    "multiple": "Final / contributed",
-    "irr": "IRR (money-weighted)",
-    "twr_cagr": "TWR CAGR",
-    "max_drawdown": "Max drawdown (daily)",
-    "max_drawdown_monthly": "Max drawdown (month-end)",
-    "peak_leverage": "Peak effective leverage",
-}
+METRIC_LABELS = {key: term.label for key, term in GLOSSARY_METRICS.items()}
 
 
 # ---------------------------------------------------------------------------

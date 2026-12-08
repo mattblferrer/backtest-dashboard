@@ -37,8 +37,14 @@ python -m bt.letf --validate      # TQQQ sim vs. actual report
 ## Layout
 
 ```
-app.py                  Streamlit UI only; no finance logic here
-bt/charts.py            Plotly figure builders + table formatters (no Streamlit imports)
+app.py                  Streamlit entry: CSS, init_state, sidebar "Your plan", st.navigation
+ui/state.py             shared session state, cached computation, cross-page widgets
+ui/page_*.py            one file per page (Portfolios, What if…, start dates, Leverage creep, Data)
+ui/style.css            "Engineering paper" CSS; .streamlit/config.toml holds the theme
+bt/charts.py            Plotly figure builders + table/HTML formatters (no Streamlit imports)
+bt/glossary.py          plain-language help for metrics, terms, rules (no Streamlit)
+bt/narrative.py         auto-written takeaways (no Streamlit)
+bt/portfolios.py        portfolio validation, effective leverage, YAML save (no Streamlit)
 config/portfolios.yaml  named allocations (weights in percent, must sum to 100)
 config/settings.yaml    tickers, proxy chains, dividend-yield fallbacks, LETF costs, crash windows, defaults
 bt/data.py              download, parquet cache, proxy splicing (+ splice boundaries)
@@ -68,17 +74,19 @@ tests/                  pytest; offline by default, synthetic fixtures
 
 ## Performance notes
 
-- Rolling: all 6 portfolios × 5 rules × 20- and 30-yr windows take about 3.7 s (`python -m bt.rolling --bench`). Keep new code batched over runs; avoid per-start-date Python loops.
+- Rolling: the 3 example portfolios × 5 rules × 20- and 30-yr windows take about 3.2 s (`python -m bt.rolling --bench`); about 2 s of that is the lazy scipy import for `100_tqqq`'s IRR fallback. Keep new code batched over runs; avoid per-start-date Python loops.
 - `intramonth_max_drawdown` chunk size is tuned for CPU cache (40k elements). Bigger is slower.
 - Don't import scipy at module level (about 2 s at app start); import it inside the rare fallbacks that need it.
-- App tabs are lazy (`tab.open`): put expensive work inside `if tab_x.open:` blocks.
+- The app is multipage (`st.navigation`): only the open page runs. Inputs shared across pages are listed in `ui.state.PERSISTED` and re-assigned every run so page switches don't reset them; widgets for them pass `key=` only (no `value=`).
+- `ui/style.css` is read once at import: restart `streamlit run` after editing it.
 
 ## Testing
 
 - Unit tests must run offline using synthetic price fixtures. Anything that hits yfinance / Ken French / FRED is marked `@pytest.mark.network`.
 - Every rule gets property-style tests (weights sum to 1, sign constraints on trades) over randomized inputs.
-- The network suite runs `app.py` headless via `streamlit.testing.v1.AppTest`; run it after UI changes.
-- Charts: each rule, portfolio and fund keeps a fixed color (`bt/charts.py`), with no explicit light/dark colors (Streamlit's theme supplies the surface and text), log axes labelled 1-2-5, and no dual y-axes.
+- The network suite runs `app.py` headless via `streamlit.testing.v1.AppTest` (every page, cross-page state); run it after UI changes. `tests/test_ui.py` tests the Portfolios page offline through a small harness script and redirects saves to a temp file.
+- UI copy: technical terms stay as labels; their explanations come from `bt/glossary.py` and show on hover. Takeaways come from `bt/narrative.py`, built only from computed numbers.
+- Charts: each rule, portfolio and fund keeps a fixed color (`bt/charts.py`), with no explicit light/dark colors (Streamlit's theme supplies the surface and text; plot backgrounds are transparent so the graph-paper CSS shows), log axes labelled 1-2-5, and no dual y-axes. Every `SERIES` color must keep ≥3:1 contrast on both #F6F9F9 and #10242C (tested). Custom HTML/CSS derives colors from `currentColor`, because Streamlit exposes no theme CSS variables.
 
 ## Windows / environment gotchas
 

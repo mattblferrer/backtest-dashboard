@@ -28,16 +28,21 @@ streamlit run app.py
 
 The first launch downloads price data (Yahoo Finance, Ken French data library, FRED) into `data/cache/` and takes a little longer. After that, cached data is reused and refreshed once it is more than 24 hours old. If a download fails, the last cached copy is used.
 
-The first page load takes a few seconds. Each tab computes only when you open it, and results are cached, so changing inputs afterwards is quick.
+The first page load takes a few seconds. Each page computes only when you open it, and results are cached, so changing inputs afterwards is quick.
 
-### The tabs
+### The pages
 
-| Tab | Shows |
+The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise), which every page uses. Each page has its own controls at the top, opens with a one-paragraph takeaway written from the results, and keeps technical terms (IRR, TWR CAGR, max drawdown…) as labels: hover or tab to one for a plain-language explanation.
+
+| Page | Shows |
 |---|---|
-| **Single run** | One portfolio from a chosen start month: value (with contributions), daily drawdown, and weights over time for each selected rule. |
-| **Rolling** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and an overlap warning showing how few of the windows are truly independent. |
-| **Leverage drift** | Effective leverage (Σ weight × leverage) over time for each rule, how far TQQQ drifts from its target, and peak leverage across rolling windows. |
-| **Data check** | Each fund's spliced history with proxy hand-over points marked, and simulated vs. actual TQQQ with the tracking difference. |
+| **Portfolios** | Edit one portfolio at a time: each fund with a plain description and a weight, the mix as a bar, effective leverage, and a check that weights add up to 100% (with a one-click rescale). New, Duplicate, Rename and Delete. Edits apply to every page at once; **Save to portfolios.yaml** keeps them. |
+| **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. |
+| **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
+| **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged fund drifts from its target, and peak leverage across rolling windows. |
+| **Data and assumptions** | The leveraged-ETF cost inputs, simulated vs. actual TQQQ, and each fund's spliced history with proxy hand-over points marked. |
+
+The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark mode, Barlow type) is set in `.streamlit/config.toml` and `ui/style.css`. Switch light/dark in Streamlit's Settings menu.
 
 ## Command-line tools
 
@@ -51,13 +56,13 @@ pytest -m network                 # tests on real downloaded data, including a h
 
 ## Changing things
 
-**Add or edit a portfolio**: `config/portfolios.yaml`. Weights are in percent and must sum to 100. Quote the name (`"60_40":`), because YAML reads unquoted names like `60_40` as the number 6040.
+**Add or edit a portfolio**: on the **Portfolios** page, or directly in `config/portfolios.yaml`. Weights are in percent and must sum to 100. Quote the name (`"60_40":`), because YAML reads unquoted names like `60_40` as the number 6040 (the page's Save does this for you).
 
 **Add a fund or swap a proxy**: `config/settings.yaml`.
 - `sources` defines raw series: a Yahoo fund (`type: yahoo`), a price-only index plus an assumed dividend yield (`yahoo_index`), a Ken French portfolio (`fama_french`), or a simulated leveraged fund (`letf`).
-- `funds` lists each fund's `chain`, from the real fund back through its proxies, and its leverage factor. Earlier dates are filled from the next link in the chain.
+- `funds` lists each fund's `chain`, from the real fund back through its proxies, its leverage factor, and a `label` (the plain description the UI shows). Earlier dates are filled from the next link in the chain.
 
-**Leveraged ETF assumptions**: `letf` in `config/settings.yaml`, or live in the sidebar. The simulated daily return is
+**Leveraged ETF assumptions**: `letf` in `config/settings.yaml`, or live on the **Data and assumptions** page. The simulated daily return is
 
 ```
 L × index return − expense ratio / 252 − (L − 1) × (3-month T-bill + borrow spread) / 252
@@ -88,7 +93,7 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
   - AVUV / AVDV / VYMI: Ken French small-value, developed ex-US small-value and developed ex-US large-value portfolios.
 
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
-- **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The Rolling tab shows the counts.
+- **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
 - **No taxes, trading costs or bid/ask spreads.** Rebalancing is free, which flatters frequent rebalancing.
 - **Nominal dollars.** No inflation adjustment.
 - **Monthly decisions.** Rebalancing and contributions happen at month-ends. Drawdowns are still measured on daily data.
@@ -97,8 +102,12 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 ## Project layout
 
 ```
-app.py                  Streamlit UI (wiring and layout only)
-config/portfolios.yaml  named allocations
+app.py                  Streamlit entry point: theme CSS, sidebar ("Your plan"), page navigation
+ui/state.py             shared session state, cached computation, widgets used by several pages
+ui/page_*.py            one file per page
+ui/style.css            "Engineering paper" details (numerals, hover terms, graph-paper charts)
+.streamlit/config.toml  theme: colors (light and dark), fonts
+config/portfolios.yaml  named allocations (also saved from the Portfolios page)
 config/settings.yaml    data sources, proxy chains, LETF costs, crash dates, defaults
 bt/data.py              downloads, parquet cache, proxy splicing
 bt/letf.py              leveraged ETF simulation and validation
@@ -106,7 +115,10 @@ bt/engine.py            monthly portfolio engine (batched over start dates)
 bt/rules.py             rebalancing rules
 bt/rolling.py           rolling-window runner, percentiles, crash overlap
 bt/metrics.py           CAGR, IRR, drawdown
-bt/charts.py            Plotly figures and table formatting
+bt/charts.py            Plotly figures, table formatting, HTML results table and mix bar
+bt/glossary.py          plain-language help for every metric, term and rule
+bt/narrative.py         auto-written takeaways for each page
+bt/portfolios.py        portfolio validation, effective leverage, YAML save
 docs/SPEC.md            original spec
 docs/IMPLEMENTATION_PLAN.md   build checklist with results and decisions per phase
 tests/                  pytest (offline by default; `-m network` for real data)

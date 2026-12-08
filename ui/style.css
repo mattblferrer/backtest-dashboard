@@ -1,0 +1,181 @@
+/* "Engineering paper" details on top of the Streamlit theme (.streamlit/config.toml).
+   Colors come from the page's text color (currentColor) or fixed palette slots that
+   pass contrast on both the paper (light) and blueprint (dark) surfaces. */
+
+/* Numbers: condensed, tabular, lining. */
+.ep-num,
+.ep-results td,
+[data-testid="stMetricValue"] {
+  font-family: "Barlow Semi Condensed", "Barlow", sans-serif;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.ep-subtitle {
+  margin: -0.5rem 0 0.5rem;
+  font-size: 1.05rem;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+  max-width: 46rem;
+}
+
+.ep-takeaway {
+  margin: 0.25rem 0 0.5rem;
+  max-width: 44rem;
+  font-size: 1.2rem;
+  line-height: 1.55;
+}
+
+.ep-meta {
+  margin: 0.35rem 0 0;
+  font-size: 0.9rem;
+  color: color-mix(in srgb, currentColor 78%, transparent);
+}
+.ep-big {
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: currentColor;
+}
+
+/* Technical terms: dotted underline; the plain-language explanation shows on hover or keyboard focus. */
+.ep-term {
+  position: relative;
+  border-bottom: 1px dotted currentColor;
+  cursor: help;
+}
+.ep-term:focus-visible {
+  outline: 2px solid #2E86AB;
+  outline-offset: 2px;
+}
+.ep-term:hover::after,
+.ep-term:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: 17rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #2E86AB;
+  border-radius: 0.2rem;
+  background: #1B2A31;
+  color: #EEF4F5;
+  font: 400 0.82rem/1.4 "Barlow", sans-serif;
+  text-align: left;
+  white-space: normal;
+}
+.ep-tip-right:hover::after,
+.ep-tip-right:focus-visible::after {
+  left: auto;
+  right: 0;
+}
+.ep-tip-center:hover::after,
+.ep-tip-center:focus-visible::after {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Target mix bar. */
+.ep-bar {
+  display: flex;
+  gap: 2px;
+  height: 18px;
+}
+.ep-seg {
+  min-width: 3px;
+}
+.ep-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 1rem;
+  margin-top: 0.4rem;
+  font-size: 0.85rem;
+  color: color-mix(in srgb, currentColor 80%, transparent);
+}
+.ep-key {
+  cursor: help;
+}
+.ep-dot {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.35rem;
+}
+
+/* Results table: rule names with plain hints, then large condensed numerals. */
+.ep-results {
+  width: 100%;
+  border-collapse: collapse;
+}
+.ep-results thead th {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 2px solid currentColor;
+  font-size: 0.88rem;
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
+}
+.ep-results th.ep-rule-col {
+  padding-left: 0;
+  text-align: left;
+}
+.ep-results tbody tr {
+  border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+.ep-results tbody th {
+  padding: 0.6rem 0.75rem 0.6rem 0;
+  font-weight: 400;
+}
+.ep-rule-cell {
+  display: flex;
+  gap: 0.65rem;
+  align-items: flex-start;
+}
+.ep-swatch {
+  flex: none;
+  width: 14px;
+  height: 3px;
+  margin-top: 0.7em;
+}
+.ep-rule-name {
+  display: block;
+  font-weight: 600;
+}
+.ep-hint {
+  display: block;
+  max-width: 24rem;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+}
+.ep-results td {
+  padding: 0.55rem 0.75rem;
+  font-size: 1.55rem;
+  text-align: right;
+  white-space: nowrap;
+}
+.ep-loss {
+  color: #D2513F;
+}
+@media (max-width: 900px) {
+  .ep-table-wrap {
+    overflow-x: auto;
+  }
+  .ep-results td {
+    font-size: 1.25rem;
+  }
+}
+
+/* Selected pills and segments: body-colored text (the primary color stays on the border and tint),
+   because the dark theme's primary is too dim to read as text on the blueprint surface. */
+[data-testid="stButtonGroup"] button[data-selected="true"] {
+  color: inherit !important; /* beats Streamlit's [data-selected]:is([data-hovered]) rules too */
+}
+
+/* Charts sit on graph paper: a faint 16px grid behind the transparent plot. */
+[data-testid="stPlotlyChart"] {
+  background-image:
+    linear-gradient(color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, currentColor 6%, transparent) 1px, transparent 1px);
+  background-size: 16px 16px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}

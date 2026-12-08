@@ -295,6 +295,36 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 ---
 
+## Phase 7: UI redesign ("Engineering paper")
+
+Chosen with the user from three HTML mockups: pages by question, a portfolio builder, technical terms kept as labels with plain-language hover help, auto-written takeaways, and the "Engineering paper" look.
+
+- [x] **Navigation:** `st.navigation` with one page per question (Portfolios · What if I'd started in…? · How do all start dates compare? · Leverage creep · Data and assumptions). The sidebar keeps only "Your plan"; each page has its own controls.
+- [x] **Portfolio builder** (`ui/page_portfolios.py`): one portfolio at a time with fund descriptions, weights, mix bar, effective leverage and a 100% check (with rescale); New, Duplicate, Rename, Delete; Save to `config/portfolios.yaml` (validated, atomic) or Discard.
+- [x] **Explanations:** `bt/glossary.py` (metric, term and rule help, shown on hover/focus and as `help=` on inputs), one-line hints for every selected rule, fund `label`s in `settings.yaml`.
+- [x] **Takeaways:** `bt/narrative.py` writes one paragraph per page from the computed numbers.
+- [x] **Theme:** `.streamlit/config.toml` (light "paper" and dark "blueprint", Barlow / Barlow Semi Condensed), `ui/style.css` (condensed tabular numerals, dotted-underline terms, graph-paper chart backgrounds), and a new `SERIES` palette with ≥3:1 contrast on both surfaces.
+- [x] Tests: glossary, narrative, portfolio helpers, HTML builders, palette contrast, an offline headless test of the builder, and the network `AppTest` rewritten for pages.
+
+**Phase 7 decisions (defaults chosen where the brief was silent):**
+- Builder edits apply to every page immediately (session copy) and reach the file only on **Save**. Portfolios that don't add up to 100% are left out of the results pages, with a warning naming them.
+- Rule settings (calendar frequency, bands, hybrid k) sit in a "Rule settings" popover next to the rule pills and are shared by every page; the start month, horizon and window length are shared too.
+- The LETF cost inputs moved from the sidebar to the Data and assumptions page (they still apply everywhere).
+- The results table drops the Contributed column (it's identical for every rule); the amount is in the caption and the takeaway. A single-fund portfolio shows one "Any rule (single fund)" row.
+- The app opens on "What if I'd started in…?" with the first portfolio selected; the builder also opens on it.
+- Portfolio display names and notes were not added (not chosen); names stay as in the YAML.
+- `config/portfolios.yaml` ships only example portfolios (`100_voo`, `100_qqq`, `100_tqqq`), and the contribution defaults are generic (1000 / 100 / +10). Build your own mixes on the Portfolios page.
+- Dark mode is a blueprint variant of the same theme (not in the mockup). Selected pills use body-colored text because the dark primary is too dim as text.
+
+**Phase 7 notes (2026-12-08):**
+- Checked in the browser at 1440 px in light and dark mode: What if…, Portfolios and start-dates pages, hover help on table headers.
+- Tests: `pytest` 336 passed (was 296), `pytest -m network` 8 passed, including the headless app run across all pages.
+- Bug fixed: IRR came back NaN for near-total losses (`100_tqqq` starting 1988-90 lost ~99.97% in 2000-02). The bracketed fallback overflowed at -99%/month; it now brackets from -50%/month first. Regression test added.
+
+**Gate 7:** run `pytest` and `pytest -m network`, walk through the pages, summarize, wait for go-ahead.
+
+---
+
 ## Reference: data availability (approximate, check against the downloaded data)
 
 | Fund | Real data from | Proxy chain | Proxy history from |
