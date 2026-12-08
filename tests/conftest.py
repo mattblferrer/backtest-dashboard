@@ -6,6 +6,9 @@ import pandas as pd
 import pytest
 import yaml
 
+from bt.data import price_to_returns, splice
+from bt.engine import prepare_market
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -51,3 +54,20 @@ def constant_return_prices(business_days) -> pd.Series:
     """One asset growing at exactly 0.03% per trading day, starting at 100."""
     r = 0.0003
     return pd.Series(100.0 * (1.0 + r) ** np.arange(len(business_days)), index=business_days, name="CONST")
+
+
+@pytest.fixture
+def market(synthetic_prices):
+    """Synthetic MarketData: AAA/BBB from 2000, 3x DDD from mid-June 2003, data cut mid-Dec 2009."""
+    universe = {}
+    for name in ["AAA", "BBB", "DDD"]:
+        p = synthetic_prices[name]
+        if name == "DDD":
+            p = p["2003-06-17":]  # starts mid-month
+        p = p.drop(p.index[::37])  # sparse missing days: calendars differ between funds
+        universe[name] = splice(name, [(name, price_to_returns(p))], anchor_price=p)
+    # cut the data mid-month so the last month is incomplete
+    for s in universe.values():
+        s.returns = s.returns[:"2009-12-15"]
+        s.price = s.price[:"2009-12-15"]
+    return prepare_market(universe, {"DDD": 3})

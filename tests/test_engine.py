@@ -3,8 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bt.data import price_to_returns, splice
-from bt.engine import ContributionSchedule, daily_path, normalize_targets, prepare_market, run_single, simulate
+from bt.engine import ContributionSchedule, daily_path, normalize_targets, run_single, simulate
 from bt.metrics import cagr, irr, max_drawdown, summarize
 from bt.rules import Calendar, NoRebalance, StepContext, make_rule
 
@@ -174,20 +173,7 @@ def test_drawdown_on_nav_is_not_masked_by_contributions():
 # ---------------------------------------------------------------------------
 # Market data + daily path (synthetic spliced series)
 # ---------------------------------------------------------------------------
-@pytest.fixture
-def market(synthetic_prices):
-    universe = {}
-    for name in ["AAA", "BBB", "DDD"]:
-        p = synthetic_prices[name]
-        if name == "DDD":
-            p = p["2003-06-17":]  # starts mid-month
-        p = p.drop(p.index[::37])  # sparse missing days: calendars differ between funds
-        universe[name] = splice(name, [(name, price_to_returns(p))], anchor_price=p)
-    # cut the data mid-month so the last month is incomplete
-    for s in universe.values():
-        s.returns = s.returns[:"2009-12-15"]
-        s.price = s.price[:"2009-12-15"]
-    return prepare_market(universe, {"DDD": 3})
+# `market` fixture lives in conftest.py
 
 
 def test_market_monthly_matches_daily_compounding(market):

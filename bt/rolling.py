@@ -1,0 +1,262 @@
+"""Rolling-window runner: every valid monthly start date x portfolio variant x rule.
+
+For each window the engine runs once per rule over a batch of all start dates.
+Max drawdown is measured **daily** (exactly): within each month the holdings are fixed,
+so the daily NAV is the start-of-month holdings times each fund's within-month growth.
+The month-end-only drawdown is kept too (`max_drawdown_monthly`).
+"""
+from __future__ import annotations
+
+import argparse
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+
+from bt.engine import ContributionSchedule, MarketData, RunResult, month_end_label, normalize_targets, simulate
+from bt.metrics import summarize
+from bt.rules import Rule, make_rule
+
+PERCENTILES = (5, 25, 50, 75, 95)
+METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
+METRIC_LABELS = {
+    "final_value": "Final value",
+    "multiple": "Final / contributed",
+    "irr": "IRR (money-weighted)",
+    "twr_cagr": "TWR CAGR",
+    "max_drawdown": "Max drawdown (daily)",
+    "max_drawdown_monthly": "Max drawdown (month-end)",
+    "peak_leverage": "Peak effective leverage",
+}
+
+
+# ---------------------------------------------------------------------------
+# Windows
+# ---------------------------------------------------------------------------
+def window_tensor(
+    market: MarketData, funds: list[str], n_months: int, starts: pd.DatetimeIndex | None = None
+) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
+    """Return (starts, start positions, returns tensor of shape (n_starts, n_months, k)).
+
+    Uses a strided view so the windows aren't built one at a time.
+    """
+    if starts is None:
+        starts = market.valid_starts(funds, n_months)
+    pos = market.monthly.index.get_indexer(starts)
+    if (pos < 0).any():
+        raise ValueError("some start dates are not month-end labels in the data")
+    arr = market.monthly[funds].to_numpy()
+    if len(starts) == 0:
+        return starts, pos, np.empty((0, n_months, len(funds)))
+    view = sliding_window_view(arr[1:], n_months, axis=0)  # view[i] = months i+1 .. i+n_months
+    R = view[pos].transpose(0, 2, 1)
+    if np.isnan(R).any():
+        raise ValueError("windows contain missing months")
+    return starts, pos, np.ascontiguousarray(R)
+
+
+def intramonth_growth(market: MarketData, funds: list[str]) -> np.ndarray:
+    """(n_months_total, max_days, k): cumulative growth of each fund within each calendar month.
+
+    Days past a month's last trading day repeat the final value (no effect on min/max).
+    """
+    d = market.daily[funds]
+    d = d[d.index <= market.monthly.index[-1]].fillna(0.0)
+    labels = month_end_label(d.index)
+    mpos = market.monthly.index.get_indexer(labels)
+    keep = mpos >= 0
+    d, labels, mpos = d[keep], labels[keep], mpos[keep]
+    growth = (1.0 + d).groupby(labels).cumprod().to_numpy()
+    day = pd.Series(1, index=d.index).groupby(labels).cumcount().to_numpy()
+
+    n_days = int(day.max()) + 1 if len(day) else 1
+    G = np.full((len(market.monthly.index), n_days, len(funds)), np.nan)
+    G[mpos, day] = growth
+    G[:, 0][np.isnan(G[:, 0])] = 1.0  # months with no daily data
+    for j in range(1, n_days):  # pad short months with their last value
+        gap = np.isnan(G[:, j])
+        G[:, j][gap] = G[:, j - 1][gap]
+    return G
+
+
+def intramonth_max_drawdown(result: RunResult, G: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    """Exact daily max drawdown of the unit NAV for each run (negative fraction)."""
+    n_runs, n = result.value.shape[0], result.n_months
+    peak = np.ones(n_runs)
+    mdd = np.zeros(n_runs)
+    for t in range(1, n + 1):
+        g = G[pos + t]  # (n_runs, days, k): month t of each run
+        nav = np.einsum("rk,rdk->rd", result.holdings[:, t - 1], g) / result.units[:, t - 1, None]
+        running = np.maximum(peak[:, None], np.maximum.accumulate(nav, axis=1))
+        mdd = np.minimum(mdd, (nav / running - 1.0).min(axis=1))
+        peak = running[:, -1]
+    return mdd
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+@dataclass
+class RollingTimings:
+    windows: float = 0.0
+    simulate: float = 0.0
+    metrics: float = 0.0
+    drawdown: float = 0.0
+    runs: int = 0
+    batches: int = 0
+
+    def total(self) -> float:
+        return self.windows + self.simulate + self.metrics + self.drawdown
+
+
+def run_rolling(
+    market: MarketData,
+    portfolios: dict[str, dict[str, float]],
+    rules: list[Rule],
+    window_years: int,
+    schedule: ContributionSchedule,
+    *,
+    daily_drawdown: bool = True,
+    timings: RollingTimings | None = None,
+) -> pd.DataFrame:
+    """One row per (variant, rule, start date) with outcome metrics for that window."""
+    n = int(window_years * 12)
+    timings = timings if timings is not None else RollingTimings()
+    all_funds = sorted({f for w in portfolios.values() for f in w})
+    G_all = intramonth_growth(market, all_funds) if daily_drawdown else None
+    frames = []
+    for variant, weights in portfolios.items():
+        t0 = time.perf_counter()
+        funds, targets = normalize_targets(weights)
+        starts, pos, R = window_tensor(market, funds, n)
+        timings.windows += time.perf_counter() - t0
+        if len(starts) == 0:
+            continue
+        lev = market.leverage[funds].to_numpy()
+        G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
+        ends = market.monthly.index[pos + n]
+        for rule in rules:
+            t0 = time.perf_counter()
+            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False)
+            res.starts = starts
+            t1 = time.perf_counter()
+            df = summarize(res, schedule).reset_index()
+            df["max_drawdown_monthly"] = df["max_drawdown"]
+            t2 = time.perf_counter()
+            if daily_drawdown:
+                df["max_drawdown"] = intramonth_max_drawdown(res, G, pos)
+            t3 = time.perf_counter()
+            df.insert(0, "variant", variant)
+            df.insert(1, "rule", repr(rule))
+            df.insert(3, "end", ends)
+            frames.append(df)
+            timings.simulate += t1 - t0
+            timings.metrics += t2 - t1
+            timings.drawdown += t3 - t2
+            timings.runs += len(starts)
+            timings.batches += 1
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Summaries
+# ---------------------------------------------------------------------------
+def percentile_table(
+    results: pd.DataFrame, metrics: list[str] = METRICS, q: tuple[int, ...] = PERCENTILES
+) -> pd.DataFrame:
+    """Rows: variant x rule. Columns: (metric, pXX) plus the window count.
+
+    Note: for drawdown, p5 is the *worst* 5% (most negative).
+    """
+    g = results.groupby(["variant", "rule"], sort=False)
+    tab = g[metrics].quantile([p / 100 for p in q]).unstack()
+    tab.columns = pd.MultiIndex.from_tuples([(m, f"p{round(p * 100)}") for m, p in tab.columns])
+    tab = tab[[(m, f"p{p}") for m in metrics for p in q]]
+    tab.insert(0, ("windows", "n"), g.size())
+    return tab
+
+
+def crash_overlap(
+    market: MarketData,
+    portfolios: dict[str, dict[str, float]],
+    window_years: int,
+    crashes: dict[str, dict],
+) -> pd.DataFrame:
+    """Per variant: window count, date range, ~independent windows, and how many windows touch each crash."""
+    n = int(window_years * 12)
+    rows = {}
+    for variant, weights in portfolios.items():
+        starts = market.valid_starts(list(weights), n)
+        row = {"windows": len(starts)}
+        if len(starts):
+            ends = starts + pd.offsets.MonthEnd(n)
+            row["first_start"] = starts[0].date()
+            row["last_start"] = starts[-1].date()
+            span_months = (len(starts) - 1) + n
+            row["independent_windows"] = span_months // n
+            for label, c in crashes.items():
+                cs, ce = pd.Timestamp(c["start"]), pd.Timestamp(c["end"])
+                row[label] = int(((starts < ce) & (ends > cs)).sum())
+        rows[variant] = row
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def default_rules(settings: dict) -> list[Rule]:
+    d = settings["defaults"]["rules"]
+    return [
+        make_rule("none"),
+        make_rule("calendar", **d["calendar"]),
+        make_rule("band", **d["band"]),
+        make_rule("buy_only"),
+        make_rule("hybrid", **d["hybrid"]),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# CLI benchmark
+# ---------------------------------------------------------------------------
+def _main() -> None:
+    ap = argparse.ArgumentParser(description="Rolling-window runner benchmark / summary.")
+    ap.add_argument("--bench", action="store_true", help="time all portfolios x default rules x window lengths")
+    ap.add_argument("--no-daily-dd", action="store_true", help="skip the exact daily drawdown")
+    args = ap.parse_args()
+    if not args.bench:
+        ap.print_help()
+        return
+
+    from bt.config import load_portfolios, load_settings
+    from bt.engine import load_market
+
+    settings = load_settings()
+    t0 = time.perf_counter()
+    market = load_market(settings)
+    t_load = time.perf_counter() - t0
+    portfolios = load_portfolios()
+    rules = default_rules(settings)
+    d = settings["defaults"]
+    sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"])
+    print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules")
+
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 50)
+    for years in d["window_years"]:
+        tm = RollingTimings()
+        t0 = time.perf_counter()
+        res = run_rolling(market, portfolios, rules, years, sched, daily_drawdown=not args.no_daily_dd, timings=tm)
+        wall = time.perf_counter() - t0
+        print(
+            f"\n{years}-yr windows: {tm.runs:,} runs in {tm.batches} batches, {wall:.2f}s wall "
+            f"(windows {tm.windows:.2f}s, simulate {tm.simulate:.2f}s, metrics {tm.metrics:.2f}s, "
+            f"daily drawdown {tm.drawdown:.2f}s)"
+        )
+        print(crash_overlap(market, portfolios, years, settings["crashes"]).to_string())
+        tab = percentile_table(res, ["multiple", "irr", "max_drawdown", "peak_leverage"], (5, 50, 95))
+        print(tab.round(3).to_string())
+
+
+if __name__ == "__main__":
+    _main()

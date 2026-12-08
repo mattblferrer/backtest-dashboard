@@ -191,19 +191,35 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 ## Phase 4: Rolling windows (`bt/rolling.py`)
 
-- [ ] `valid_start_dates(variant, window_years)`: month-ends where every fund in the variant has spliced data for the full window (D7)
-- [ ] Build a `(n_starts, n_months, n_assets)` returns tensor with stride tricks (`numpy.lib.stride_tricks.sliding_window_view`) instead of copying per start
-- [ ] `run_rolling(variants, rules, window_years, schedule) -> DataFrame` with one row per (variant, rule, start_date) and columns for final value, final/contributed, IRR, max drawdown and peak effective leverage
-- [ ] `percentile_table(df, q=[5, 25, 50, 75, 95])`: rows are variant × rule, columns are metric × percentile
-- [ ] `crash_overlap(start_dates, window_years, crashes)`: number of windows, plus how many windows contain each crash period
-- [ ] Timing harness: `python -m bt.rolling --bench` covering about 600 starts × 6 variants × 5 rules. **Target: under 30 s.** Print the time spent in each stage.
-- [ ] Tests:
-  - [ ] Rolling results for one start date match a single `simulate()` call
-  - [ ] Window count matches the expected number of valid month-ends
-  - [ ] Percentiles are monotonic (p5 ≤ p25 ≤ … ≤ p95)
-  - [ ] Crash-overlap counts are correct on a synthetic calendar
+- [x] `valid_start_dates(variant, window_years)`: month-ends where every fund in the variant has spliced data for the full window (D7)
+- [x] Build a `(n_starts, n_months, n_assets)` returns tensor with stride tricks (`numpy.lib.stride_tricks.sliding_window_view`) instead of copying per start
+- [x] `run_rolling(variants, rules, window_years, schedule) -> DataFrame` with one row per (variant, rule, start_date) and columns for final value, final/contributed, IRR, max drawdown and peak effective leverage
+- [x] `percentile_table(df, q=[5, 25, 50, 75, 95])`: rows are variant × rule, columns are metric × percentile
+- [x] `crash_overlap(start_dates, window_years, crashes)`: number of windows, plus how many windows contain each crash period
+- [x] Timing harness: `python -m bt.rolling --bench` covering about 600 starts × 6 variants × 5 rules. **Target: under 30 s.** Print the time spent in each stage.
+- [x] Tests:
+  - [x] Rolling results for one start date match a single `simulate()` call
+  - [x] Window count matches the expected number of valid month-ends
+  - [x] Percentiles are monotonic (p5 ≤ p25 ≤ … ≤ p95)
+  - [x] Crash-overlap counts are correct on a synthetic calendar
 
 > Reality check: because data history varies, Nasdaq-based variants get roughly 254 20-year windows and roughly 134 30-year windows (^NDX begins in 1985). Variants that use the Developed ex-US FF proxy (from 1990) get even fewer. These windows overlap heavily, so the UI has to make that clear.
+
+**Phase 4 notes (2026-12-08):**
+- `bt/rolling.py`: `window_tensor` (strided windows), `run_rolling`, `percentile_table`, `crash_overlap` (windows, date range, roughly independent windows, windows touching each crash), `default_rules`, and the `--bench` CLI.
+- **Drawdown in rolling runs is now exact and daily.** Within a month the holdings are fixed, so the daily NAV is the start-of-month holdings times each fund's within-month growth. `max_drawdown` is the daily figure and `max_drawdown_monthly` is kept alongside. A test checks it against `daily_path` for single runs.
+- Benchmark, 6 variants × 5 default rules: 20-yr windows 10,230 runs in 3.6 s, 30-yr windows 6,630 runs in 3.9 s. **About 7.5 s total, so numba isn't needed.**
+- Window counts and overlap:
+
+  | variant | 20-yr windows | ~independent | 30-yr windows | ~independent |
+  |---|---|---|---|---|
+  | 100_voo | 947 (from 1928) | 4 | 827 | 3 |
+  | 100_qqq / 100_tqqq | 254 (from 1985) | 2 | 134 | 1 |
+  | with AVDV or VYMI | 197 (from 1990) | 1 | 77 | 1 |
+
+  For those portfolios with 30-yr windows, all 77 windows include the dot-com crash, the GFC and COVID. The UI must make this obvious.
+- Single-fund variants give identical results for every rule, as expected. The UI can collapse them.
+- Tests: 280 offline and 7 network (including the 30 s budget test), all passing.
 
 **Gate 4:** run `pytest` and the benchmark, summarize, wait for go-ahead.
 

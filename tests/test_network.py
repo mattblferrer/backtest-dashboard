@@ -82,3 +82,19 @@ def test_60_40_voo_qqq_yearly_matches_independent_calculation():
     R = market.monthly[["VOO", "QQQ"]].iloc[i + 1 : i + 1 + years * 12]
     expected = reference_yearly_rebalanced(R, {"VOO": 0.6, "QQQ": 0.4}, sched)
     assert res.value[0, -1] == pytest.approx(expected, rel=1e-6)
+
+
+def test_rolling_all_variants_and_rules_within_budget():
+    import time
+
+    from bt.config import load_portfolios
+    from bt.engine import ContributionSchedule, load_market
+    from bt.rolling import default_rules, run_rolling
+
+    settings = load_settings()
+    market = load_market(settings)
+    t0 = time.perf_counter()
+    res = run_rolling(market, load_portfolios(), default_rules(settings), 20, ContributionSchedule(1_000, 100, 10))
+    assert time.perf_counter() - t0 < 30
+    assert res.groupby(["variant", "rule"]).size().min() > 150
+    assert res[["final_value", "irr", "max_drawdown"]].notna().all().all()
