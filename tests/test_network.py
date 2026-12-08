@@ -111,13 +111,23 @@ def test_streamlit_app_runs_without_errors():
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
     assert not at.exception, [e.value for e in at.exception]
     assert len(at.tabs) == 4
-    assert len(at.get("plotly_chart")) >= 10
     assert any("Historical simulation, not a forecast or advice." in c.value for c in at.caption)
 
+    # tabs are lazy (only the open one computes): visit each one
+    charts_per_tab = {"Single run": len(at.get("plotly_chart"))}
+    for label in ["Rolling", "Leverage drift", "Data check"]:
+        at.session_state["main_tab"] = label
+        at.run()
+        assert not at.exception, (label, [e.value for e in at.exception])
+        charts_per_tab[label] = len(at.get("plotly_chart"))
+    assert all(n >= 2 for n in charts_per_tab.values()), charts_per_tab
+
+    at.session_state["main_tab"] = "Rolling"
     at.sidebar.radio[0].set_value(30).run()  # 30-year windows
     at.sidebar.slider[0].set_value(1.25).run()  # hybrid k
     assert not at.exception, [e.value for e in at.exception]
 
+    at.session_state["main_tab"] = "Single run"
     at.sidebar.date_input[0].set_value(dt.date(1980, 1, 1)).run()  # before most funds exist
     assert not at.exception
     assert any("can't start" in w.value for w in at.warning)

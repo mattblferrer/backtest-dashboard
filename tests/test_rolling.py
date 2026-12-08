@@ -96,3 +96,31 @@ def test_crash_overlap_counts(market):
     assert 30 <= expected <= 40
     assert out.loc["two", "before_all"] == 0
     assert out.loc["two", "independent_windows"] == (len(starts) - 1 + 36) // 36
+
+
+def test_daily_drawdown_chunking_does_not_change_results(market):
+    from bt.engine import simulate, normalize_targets
+    from bt.rolling import intramonth_max_drawdown
+
+    funds, targets = normalize_targets(PORTFOLIOS["lev"])
+    starts, pos, R = window_tensor(market, funds, 24)
+    res = simulate(R, targets, SCHED, Hybrid(1.5), market.leverage[funds].to_numpy())
+    G = intramonth_growth(market, funds)
+    a = intramonth_max_drawdown(res, G, pos, max_elems=1)  # one run per chunk
+    b = intramonth_max_drawdown(res, G, pos, max_elems=10**9)  # everything at once
+    np.testing.assert_array_equal(a, b)
+
+
+def test_single_fund_variant_is_simulated_once_but_reported_per_rule(market):
+    from bt.rolling import RollingTimings
+
+    tm = RollingTimings()
+    out = run_rolling(market, {"solo": {"AAA": 100}}, RULES, 3, SCHED, timings=tm)
+    assert tm.batches == 1 and tm.runs == len(RULES) * len(market.valid_starts(["AAA"], 36))
+    assert list(out["rule"].unique()) == [repr(r) for r in RULES]
+    per_rule = [g.drop(columns="rule").reset_index(drop=True) for _, g in out.groupby("rule", sort=False)]
+    for g in per_rule[1:]:
+        pd.testing.assert_frame_equal(g, per_rule[0])
+    # and identical to actually simulating each rule
+    full = run_rolling(market, {"solo": {"AAA": 100}, "pad": {"AAA": 50, "BBB": 50}}, [BuyOnly()], 3, SCHED)
+    np.testing.assert_allclose(full[full.variant == "solo"]["final_value"].to_numpy(), per_rule[0]["final_value"].to_numpy())

@@ -81,18 +81,29 @@ def intramonth_growth(market: MarketData, funds: list[str]) -> np.ndarray:
     return G
 
 
-def intramonth_max_drawdown(result: RunResult, G: np.ndarray, pos: np.ndarray) -> np.ndarray:
-    """Exact daily max drawdown of the unit NAV for each run (negative fraction)."""
+def intramonth_max_drawdown(
+    result: RunResult, G: np.ndarray, pos: np.ndarray, max_elems: int = 40_000
+) -> np.ndarray:
+    """Exact daily max drawdown of the unit NAV for each run (negative fraction).
+
+    Vectorized over all months at once, processed in chunks of runs so the gathered
+    (runs, months, days, k) growth tensor stays under ~`max_elems` floats. Small chunks
+    that stay in CPU cache are fastest (benchmarked: 30k-60k elements; 4M was ~3x slower).
+    """
     n_runs, n = result.value.shape[0], result.n_months
-    peak = np.ones(n_runs)
-    mdd = np.zeros(n_runs)
-    for t in range(1, n + 1):
-        g = G[pos + t]  # (n_runs, days, k): month t of each run
-        nav = np.einsum("rk,rdk->rd", result.holdings[:, t - 1], g) / result.units[:, t - 1, None]
-        running = np.maximum(peak[:, None], np.maximum.accumulate(nav, axis=1))
-        mdd = np.minimum(mdd, (nav / running - 1.0).min(axis=1))
-        peak = running[:, -1]
-    return mdd
+    _, n_days, k = G.shape
+    chunk = max(1, max_elems // max(1, n * n_days * k))
+    months = np.arange(1, n + 1)
+    out = np.empty(n_runs)
+    for a in range(0, n_runs, chunk):
+        b = min(a + chunk, n_runs)
+        g = G[pos[a:b, None] + months]  # (r, n, days, k): month t of each run
+        h = result.holdings[a:b, :-1]  # holdings after the previous month-end's trades
+        nav = np.einsum("rtk,rtdk->rtd", h, g) / result.units[a:b, :-1, None]
+        nav = nav.reshape(b - a, n * n_days)
+        peak = np.maximum(np.maximum.accumulate(nav, axis=1), 1.0)  # NAV starts at 1
+        out[a:b] = np.minimum((nav / peak).min(axis=1) - 1.0, 0.0)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +148,15 @@ def run_rolling(
         lev = market.leverage[funds].to_numpy()
         G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
         ends = market.monthly.index[pos + n]
+        single_fund = len(funds) == 1  # every rule gives identical results: simulate once
+        first_df = None
         for rule in rules:
+            if single_fund and first_df is not None:
+                df = first_df.copy()
+                df["rule"] = repr(rule)
+                frames.append(df)
+                timings.runs += len(starts)
+                continue
             t0 = time.perf_counter()
             res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False)
             res.starts = starts
@@ -152,6 +171,7 @@ def run_rolling(
             df.insert(1, "rule", repr(rule))
             df.insert(3, "end", ends)
             frames.append(df)
+            first_df = df
             timings.simulate += t1 - t0
             timings.metrics += t2 - t1
             timings.drawdown += t3 - t2

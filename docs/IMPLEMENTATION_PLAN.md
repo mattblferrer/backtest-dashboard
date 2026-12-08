@@ -45,7 +45,7 @@ The spec leaves these open. The plan uses the recommended default unless you cha
   - `crashes`: named date ranges for 2000–02, 2008–09, 2020 and 2022
   - `defaults`: initial 1000, monthly 100, step 10, window years [20, 30], hybrid k 1.5, band settings
 - [x] Add `tests/conftest.py` with synthetic fixtures: a deterministic daily price frame for 3 or 4 fake assets (geometric random walk with a fixed seed) and a constant-return asset
-- [ ] Initial commit (only if you want one)
+- [x] Initial commit (only if you want one)
 
 ---
 
@@ -271,12 +271,25 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 ## Phase 6: Performance pass and README
 
-- [ ] Profile the rolling run (`cProfile` / `line_profiler`) and fix the top hot spots
-- [ ] If it still takes over 30 s, use `numba.njit` for the inner monthly loop and the `buy_only` water-fill
-- [ ] Cache rolling results in `st.cache_data`, keyed on all inputs
-- [ ] Remove debug-mode invariant checks from hot paths, or put them behind a flag
-- [ ] README: what the tool is, setup in PowerShell, run instructions, how to add a portfolio or swap a proxy, the list of assumptions and limitations (proxies, constant dividend yields, no taxes or costs, nominal dollars, overlapping windows)
-- [ ] Final: full `pytest`, `pytest -m network`, benchmark time, and `streamlit run app.py` all succeed
+- [x] Profile the rolling run (`cProfile` / `line_profiler`) and fix the top hot spots
+- [x] If it still takes over 30 s, use `numba.njit` for the inner monthly loop and the `buy_only` water-fill (not needed: about 3.7 s, so numba is now commented out in requirements)
+- [x] Cache rolling results in `st.cache_data`, keyed on all inputs
+- [x] Remove debug-mode invariant checks from hot paths, or put them behind a flag
+- [x] README: what the tool is, setup in PowerShell, run instructions, how to add a portfolio or swap a proxy, the list of assumptions and limitations (proxies, constant dividend yields, no taxes or costs, nominal dollars, overlapping windows)
+- [x] Final: full `pytest`, `pytest -m network`, benchmark time, and `streamlit run app.py` all succeed
+
+**Phase 6 notes (2026-12-08):**
+- Profiled the rolling run with cProfile and fixed the hot spots:
+  - **IRR:** Newton is now seeded with each run's time-weighted rate, and `exp(-t·log1p(r))` replaces `pow`. 0.88 s → 0.25 s.
+  - **Single-fund portfolios:** simulated once and the result copied to every rule (they're identical). 30 → 22 batches.
+  - **Daily drawdown:** vectorized across months in small chunks that stay in CPU cache. A benchmark showed 40k-element chunks are about 3× faster than 4M. 1.4 s → 0.65 s.
+  - **Result:** 20-yr windows 3.6 s → 2.0 s, 30-yr 3.9 s → 1.7 s (6 variants × 5 rules, 16,860 runs).
+- App cold start: headless 11.5 s → 3.9 s.
+  - **Lazy tabs:** `st.tabs(key=..., on_change="rerun")` plus `tab.open`, so only the visible tab computes. The Rolling tab costs about 3.7 s on first open, then it's cached.
+  - **Lazy scipy:** scipy is now imported only inside the rare `brentq` fallbacks, which saves about 1.9 s of import time.
+- The rolling path already runs `simulate(check=False)`. Single runs keep the invariant checks, which are cheap.
+- `README.md`: purpose, PowerShell setup, running the app, tab guide, CLI tools, how to change portfolios, proxies and LETF assumptions, rule definitions, assumptions and limitations, and project layout.
+- Final checks: `pytest` 296 passed, `pytest -m network` 8 passed (including the headless app run that visits all four tabs), `python -m bt.rolling --bench` about 3.7 s total, and `streamlit run app.py` healthy with HTTP 200.
 
 **Gate 6:** final summary.
 

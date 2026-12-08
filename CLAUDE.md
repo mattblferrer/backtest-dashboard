@@ -16,7 +16,7 @@ The project is built in 6 phases (see the plan). **After each phase: run the ful
 
 ## Stack
 
-Python 3.12+ (dev machine runs 3.14), pandas 3.x, numpy 2.x, Streamlit, Plotly, yfinance, pandas-datareader (Ken French + FRED), pyarrow (parquet), PyYAML, scipy, pytest. Optional: numba, okama.
+Python 3.12+ (dev machine runs 3.14), pandas 3.x, numpy 2.x, Streamlit, Plotly, yfinance, pandas-datareader (Ken French + FRED), pyarrow (parquet), PyYAML, scipy, pytest. Optional (not installed by default): numba, okama.
 
 ## Commands (Windows PowerShell)
 
@@ -26,7 +26,7 @@ py -3.14 -m venv $HOME\.venvs\backtest-dashboard
 & $HOME\.venvs\backtest-dashboard\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-streamlit run app.py              # run the app (first load ~15 s, then cached)
+streamlit run app.py              # run the app (tabs compute lazily; results cached)
 python -m bt.rolling --bench      # rolling-window timing + summary tables
 pytest                            # offline unit tests (default)
 pytest -m network                 # tests that download real data
@@ -65,6 +65,13 @@ tests/                  pytest; offline by default, synthetic fixtures
 - All assumptions (proxies, yields, expense ratios, borrow spread, crash dates) live in `config/settings.yaml`, never hard-coded.
 - Use pandas month-end alias `"ME"` (not the deprecated `"M"`). Month labels are calendar month-ends (`bt.engine.month_end_label`).
 - Quote portfolio names in YAML (`"60_40"`), because unquoted digit-underscore keys parse as integers.
+
+## Performance notes
+
+- Rolling: all 6 portfolios × 5 rules × 20- and 30-yr windows take about 3.7 s (`python -m bt.rolling --bench`). Keep new code batched over runs; avoid per-start-date Python loops.
+- `intramonth_max_drawdown` chunk size is tuned for CPU cache (40k elements). Bigger is slower.
+- Don't import scipy at module level (about 2 s at app start); import it inside the rare fallbacks that need it.
+- App tabs are lazy (`tab.open`): put expensive work inside `if tab_x.open:` blocks.
 
 ## Testing
 

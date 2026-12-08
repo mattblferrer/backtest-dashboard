@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import brentq
 
 from bt.engine import ContributionSchedule, RunResult
 
@@ -26,18 +25,26 @@ def drawdown_series(x: pd.Series) -> pd.Series:
     return x / x.cummax() - 1.0
 
 
-def irr(cashflows: np.ndarray, periods_per_year: int = 12, tol: float = 1e-12, max_iter: int = 100) -> np.ndarray:
+def irr(
+    cashflows: np.ndarray,
+    periods_per_year: int = 12,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+    guess: np.ndarray | float | None = None,
+) -> np.ndarray:
     """Annualized money-weighted return for each row of periodic cash flows.
 
-    Vectorized Newton iteration on the per-period rate; rows that don't converge
-    fall back to a bracketed root search.
+    Vectorized Newton iteration on the per-period rate (optionally seeded with a
+    per-row `guess`, e.g. the time-weighted rate); rows that don't converge fall
+    back to a bracketed root search.
     """
     cf = np.atleast_2d(np.asarray(cashflows, dtype=float))
     t = np.arange(cf.shape[1], dtype=float)
-    r = np.full(cf.shape[0], 0.005)
+    r = np.full(cf.shape[0], 0.005) if guess is None else np.broadcast_to(np.asarray(guess, float), cf.shape[0]).copy()
+    r = np.where(np.isfinite(r), np.clip(r, -0.5, 1.0), 0.005)
     converged = np.zeros(cf.shape[0], dtype=bool)
     for _ in range(max_iter):
-        disc = (1.0 + r)[:, None] ** -t
+        disc = np.exp(-t * np.log1p(r)[:, None])
         npv = (cf * disc).sum(axis=1)
         dnpv = (-t * cf * disc).sum(axis=1) / (1.0 + r)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -51,7 +58,10 @@ def irr(cashflows: np.ndarray, periods_per_year: int = 12, tol: float = 1e-12, m
     def npv_at(rate, row):
         return float((row * (1.0 + rate) ** -t).sum())
 
-    for i in np.flatnonzero(~converged | ~np.isfinite(r)):
+    stragglers = np.flatnonzero(~converged | ~np.isfinite(r))
+    if len(stragglers):
+        from scipy.optimize import brentq  # lazy: rarely needed, and scipy import costs ~2 s
+    for i in stragglers:
         try:
             r[i] = brentq(npv_at, -0.99, 10.0, args=(cf[i],), xtol=1e-14)
         except ValueError:
@@ -69,7 +79,7 @@ def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame
             "final_value": final,
             "contributed": contributed,
             "multiple": final / contributed,
-            "irr": irr(schedule.cashflows(final, n)),
+            "irr": irr(schedule.cashflows(final, n), guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0),
             "twr_cagr": cagr(result.nav),
             "max_drawdown": max_drawdown(result.nav),
             "peak_leverage": result.effective_leverage.max(axis=1),

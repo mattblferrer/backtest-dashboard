@@ -14,7 +14,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import brentq
 
 from bt.config import cache_dir, load_settings
 from bt.data import TRADING_DAYS, load_borrow_rate, load_yahoo, price_to_returns, source_returns
@@ -170,6 +169,8 @@ def spread_for_zero_tracking(
 
     def td(spread: float) -> float:
         return tracking_report(base - (lev - 1) * spread / TRADING_DAYS, act).tracking_difference
+
+    from scipy.optimize import brentq  # lazy: scipy import costs ~2 s at app start
 
     return float(brentq(td, *bounds, xtol=1e-6))
 

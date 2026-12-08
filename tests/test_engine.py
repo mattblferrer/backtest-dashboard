@@ -222,3 +222,12 @@ def test_daily_path_agrees_with_monthly_engine(market):
 def test_normalize_targets_accepts_percent():
     funds, t = normalize_targets({"A": 40, "B": 40, "C": 20})
     assert funds == ["A", "B", "C"] and t == pytest.approx([0.4, 0.4, 0.2])
+
+
+def test_irr_guess_does_not_change_answer():
+    rng = np.random.default_rng(5)
+    res = simulate(rng.normal(0.008, 0.06, size=(50, 240, 2)), np.array([0.5, 0.5]), SCHED, Calendar("yearly"))
+    cf = SCHED.cashflows(res.value[:, -1], 240)
+    a = irr(cf)
+    b = irr(cf, guess=(res.nav[:, -1] / res.nav[:, 0]) ** (1 / 240) - 1)
+    np.testing.assert_allclose(a, b, atol=1e-10)
