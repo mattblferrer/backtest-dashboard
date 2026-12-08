@@ -227,32 +227,43 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 ## Phase 5: Streamlit UI (`app.py`)
 
-- [ ] Data loading wrapped in `@st.cache_data` (keyed on settings plus the cache file modification time), with LETF parameters as cache keys so changes recompute
-- [ ] **Sidebar**
-  - [ ] Portfolio multi-select (from the YAML)
-  - [ ] Rule multi-select, plus parameters: calendar frequency, band abs/rel, hybrid k
-  - [ ] Contribution schedule: initial, monthly, yearly step
-  - [ ] Single-run start date and horizon in years, plus the rolling window length (20/30)
-  - [ ] LETF assumptions: expense ratio, borrow spread, borrow-rate fallback
-- [ ] **Tab 1: Single run**
-  - [ ] Value chart with a log-scale toggle and a total-contributed line
-  - [ ] Drawdown chart (unit index, from the daily path)
-  - [ ] Weights-over-time stacked area chart for the selected portfolio and rule
-  - [ ] Summary metrics row: final value, contributed, multiple, IRR, max DD
-- [ ] **Tab 2: Rolling**
-  - [ ] Percentile table with variants as rows
-  - [ ] Box or fan chart of final value / contributed
-  - [ ] Scatter: median outcome (x) vs. 5th-percentile outcome (y), one point per variant × rule
-  - [ ] Overlap warning: window count per variant and the number of windows containing each crash
-- [ ] **Tab 3: Leverage drift**
-  - [ ] Effective leverage over time, one line per rule, for a chosen portfolio and start date
-  - [ ] Distribution of peak effective leverage across rolling windows, per rule
-  - [ ] TQQQ weight over time vs. its target, which shows how far `buy_only` drifts
-- [ ] **Tab 4: Data check**
-  - [ ] Each spliced series with vertical lines and labels at its proxy boundaries
-  - [ ] TQQQ sim vs. actual chart and the tracking-difference numbers from Phase 1
-- [ ] Footer: "Historical simulation, not a forecast or advice."
-- [ ] Manual check: `streamlit run app.py` loads with no errors, each tab renders with the default selections, and changing an input triggers a recompute
+- [x] Data loading wrapped in `@st.cache_data` (keyed on settings plus the cache file modification time), with LETF parameters as cache keys so changes recompute
+- [x] **Sidebar**
+  - [x] Portfolio multi-select (from the YAML)
+  - [x] Rule multi-select, plus parameters: calendar frequency, band abs/rel, hybrid k
+  - [x] Contribution schedule: initial, monthly, yearly step
+  - [x] Single-run start date and horizon in years, plus the rolling window length (20/30)
+  - [x] LETF assumptions: expense ratio, borrow spread, borrow-rate fallback
+- [x] **Tab 1: Single run**
+  - [x] Value chart with a log-scale toggle and a total-contributed line
+  - [x] Drawdown chart (unit index, from the daily path)
+  - [x] Weights-over-time stacked area chart for the selected portfolio and rule
+  - [x] Summary metrics row: final value, contributed, multiple, IRR, max DD
+- [x] **Tab 2: Rolling**
+  - [x] Percentile table with variants as rows
+  - [x] Box or fan chart of final value / contributed
+  - [x] Scatter: median outcome (x) vs. 5th-percentile outcome (y), one point per variant × rule
+  - [x] Overlap warning: window count per variant and the number of windows containing each crash
+- [x] **Tab 3: Leverage drift**
+  - [x] Effective leverage over time, one line per rule, for a chosen portfolio and start date
+  - [x] Distribution of peak effective leverage across rolling windows, per rule
+  - [x] TQQQ weight over time vs. its target, which shows how far `buy_only` drifts
+- [x] **Tab 4: Data check**
+  - [x] Each spliced series with vertical lines and labels at its proxy boundaries
+  - [x] TQQQ sim vs. actual chart and the tracking-difference numbers from Phase 1
+- [x] Footer: "Historical simulation, not a forecast or advice."
+- [x] Manual check: `streamlit run app.py` loads with no errors, each tab renders with the default selections, and changing an input triggers a recompute
+
+**Phase 5 notes (2026-12-08):**
+- `app.py` holds only wiring and layout. The figure builders are in `bt/charts.py`, which has no Streamlit imports and is unit-tested.
+- Caching: `get_market` (cache_resource) is keyed on the LETF assumptions plus the cache files' latest modification time. Rolling and single-run results (cache_data) are keyed on every input. Changing the LETF settings in the sidebar rebuilds the simulated TQQQ history and recalibrates everything downstream.
+- Chart rules (from the dataviz guidance): every rule, portfolio and fund keeps a fixed palette color whatever is selected. 2px lines, no charts with two y-axes, log axes labelled 1-2-5, colors that work in light and dark themes. The scatter adds symbols and text labels as a second cue, and its symbols get their own legend.
+- Single-fund portfolios show once in the Rolling tab, as "Any rule (single fund)", because every rule gives the same result.
+- Extras beyond the spec: an Allocations table in the sidebar, a CSV download of all rolling windows, and the window/crash overlap table.
+- Checked visually in Chrome (dark theme), all four tabs. Fixed: glaring gridlines, cluttered log ticks, unreadable scatter labels, raw metric names in table headers.
+- Cold start is about 15 s in the browser (imports, then the rolling run, because Streamlit runs every tab's code on each load). Changing inputs afterwards is fast thanks to caching. Phase 6 could compute the Rolling tab only when it's opened.
+- Palette validator not run: Node.js isn't installed. The palette is the skill's documented reference palette, already validated.
+- Tests: 293 offline and 8 network, all passing. The network suite includes a headless `AppTest` run of `app.py` with input changes and an invalid start date.
 
 **Gate 5:** run `pytest`, take screenshots or do a walkthrough, summarize, wait for go-ahead.
 

@@ -26,7 +26,8 @@ py -3.14 -m venv $HOME\.venvs\backtest-dashboard
 & $HOME\.venvs\backtest-dashboard\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-streamlit run app.py              # run the app
+streamlit run app.py              # run the app (first load ~15 s, then cached)
+python -m bt.rolling --bench      # rolling-window timing + summary tables
 pytest                            # offline unit tests (default)
 pytest -m network                 # tests that download real data
 python -m bt.data --refresh       # force-refresh the price cache
@@ -37,6 +38,7 @@ python -m bt.letf --validate      # TQQQ sim vs. actual report
 
 ```
 app.py                  Streamlit UI only; no finance logic here
+bt/charts.py            Plotly figure builders + table formatters (no Streamlit imports)
 config/portfolios.yaml  named allocations (weights in percent, must sum to 100)
 config/settings.yaml    tickers, proxy chains, dividend-yield fallbacks, LETF costs, crash windows, defaults
 bt/data.py              download, parquet cache, proxy splicing (+ splice boundaries)
@@ -68,6 +70,8 @@ tests/                  pytest; offline by default, synthetic fixtures
 
 - Unit tests must run offline using synthetic price fixtures. Anything that hits yfinance / Ken French / FRED is marked `@pytest.mark.network`.
 - Every rule gets property-style tests (weights sum to 1, sign constraints on trades) over randomized inputs.
+- The network suite runs `app.py` headless via `streamlit.testing.v1.AppTest`; run it after UI changes.
+- Charts: each rule, portfolio and fund keeps a fixed color (`bt/charts.py`), with no explicit light/dark colors (Streamlit's theme supplies the surface and text), log axes labelled 1-2-5, and no dual y-axes.
 
 ## Windows / environment gotchas
 
