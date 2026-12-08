@@ -162,21 +162,28 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 ## Phase 3: `band`, `buy_only`, `hybrid`
 
-- [ ] `Band(abs_band=None, rel_band=None)`: trigger if any `|w − t| > abs_band` or `|w − t|/t > rel_band`, then rebalance fully (D4). Otherwise route the contribution as `NoRebalance` does.
-- [ ] `BuyOnly`: water-filling (D2), vectorized over the batch:
-  - [ ] Compute each fund's dollar gap to target on `total + cash`
-  - [ ] Sort by `w/t` ratio and find the fill level that exhausts the cash (cumulative-sum trick, no Python loop over funds per run)
-  - [ ] Split any leftover cash by target weight
-- [ ] `Hybrid(k=1.5)`: sell `max(0, holdings − target × total)` for funds with `w > k·t` (D3), add the proceeds to cash, then run `BuyOnly` on the rest
-- [ ] Rule factory: `make_rule(name, **params)` used by the UI and the rolling runner
-- [ ] Tests:
-  - [ ] `buy_only` never produces a negative trade (randomized, many seeds)
-  - [ ] `buy_only` with enough cash to reach target lands exactly on target
-  - [ ] `buy_only` with limited cash funds the most underweight fund first
-  - [ ] `hybrid` sells only funds above `k × target`, and with `k = ∞` it equals `buy_only`
-  - [ ] `band` with a band of 0 equals monthly `calendar`, and with a huge band it equals `none`
-  - [ ] Weights sum to 1 for every rule
-  - [ ] Unlevered sanity check: yearly-rebalanced 60/40 VOO/QQQ through the engine matches a separate pandas-only calculation within 1e-6 (optional: compare with okama within a looser tolerance, network-marked)
+- [x] `Band(abs_band=None, rel_band=None)`: trigger if any `|w − t| > abs_band` or `|w − t|/t > rel_band`, then rebalance fully (D4). Otherwise route the contribution as `NoRebalance` does.
+- [x] `BuyOnly`: water-filling (D2), vectorized over the batch:
+  - [x] Compute each fund's dollar gap to target on `total + cash`
+  - [x] Sort by `w/t` ratio and find the fill level that exhausts the cash (cumulative-sum trick, no Python loop over funds per run)
+  - [x] Split any leftover cash by target weight
+- [x] `Hybrid(k=1.5)`: sell `max(0, holdings − target × total)` for funds with `w > k·t` (D3), add the proceeds to cash, then run `BuyOnly` on the rest
+- [x] Rule factory: `make_rule(name, **params)` used by the UI and the rolling runner
+- [x] Tests:
+  - [x] `buy_only` never produces a negative trade (randomized, many seeds)
+  - [x] `buy_only` with enough cash to reach target lands exactly on target
+  - [x] `buy_only` with limited cash funds the most underweight fund first
+  - [x] `hybrid` sells only funds above `k × target`, and with `k = ∞` it equals `buy_only`
+  - [x] `band` with a band of 0 equals monthly `calendar`, and with a huge band it equals `none`
+  - [x] Weights sum to 1 for every rule
+  - [x] Unlevered sanity check: yearly-rebalanced 60/40 VOO/QQQ through the engine matches a separate pandas-only calculation within 1e-6 (optional: compare with okama within a looser tolerance, network-marked)
+
+**Phase 3 notes (2026-12-08):**
+- `bt/rules.py`: `Band`, `BuyOnly` (via a vectorized `water_fill` with no Python loop over runs), `Hybrid`, and `make_rule` for all five rule names.
+- The 60/40 cross-check uses a deliberately naive dict-and-loop implementation (`tests/test_rules.py::reference_yearly_rebalanced`). It matches on synthetic data and on real VOO/QQQ data (1999-03 + 25 yrs) to 1e-6. okama was not used (optional, not installed).
+- Finding: contributions are small next to a grown portfolio, so `buy_only` can't hold TQQQ back and behaves almost like `none` on leverage. `hybrid` caps TQQQ at k × target as intended.
+- 15 variant × rule batches (all valid 20-yr starts) run in about 2.5 s, including building the windows.
+- Tests: 269 offline and 6 network, all passing.
 
 **Gate 3:** run `pytest`, summarize, wait for go-ahead.
 

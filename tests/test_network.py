@@ -65,3 +65,20 @@ def test_sp500_1997_2016_drawdown_is_historical():
     res = run_single(market, {"VOO": 100}, "1996-12-31", 20, ContributionSchedule(10_000, 0, 0), make_rule("none"))
     dd = max_drawdown(daily_path(market, res)["nav"].to_numpy())
     assert -0.57 < dd < -0.53  # S&P 500 TR peak-to-trough 2007-2009 is about -55%
+
+
+def test_60_40_voo_qqq_yearly_matches_independent_calculation():
+    import pandas as pd
+
+    from bt.engine import ContributionSchedule, load_market, run_single
+    from bt.rules import make_rule
+    from tests.test_rules import reference_yearly_rebalanced
+
+    market = load_market()
+    sched = ContributionSchedule(1_000, 100, 10)
+    start, years = pd.Timestamp("1999-03-31"), 25
+    res = run_single(market, {"VOO": 60, "QQQ": 40}, start, years, sched, make_rule("calendar", freq="yearly"))
+    i = market.monthly.index.get_loc(start)
+    R = market.monthly[["VOO", "QQQ"]].iloc[i + 1 : i + 1 + years * 12]
+    expected = reference_yearly_rebalanced(R, {"VOO": 0.6, "QQQ": 0.4}, sched)
+    assert res.value[0, -1] == pytest.approx(expected, rel=1e-6)
