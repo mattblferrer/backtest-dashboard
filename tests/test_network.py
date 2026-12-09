@@ -4,7 +4,7 @@ import pytest
 
 from bt.config import load_settings
 from bt.data import build_universe, fund_chain, source_price
-from bt.letf import validate_fund
+from bt.letf import letf_funds, validate_letf
 
 pytestmark = pytest.mark.network
 
@@ -15,9 +15,32 @@ def universe():
 
 
 def test_tqqq_tracking_within_tolerance():
-    rep = validate_fund("TQQQ")
+    rep = validate_letf("TQQQ")
     assert rep.years > 15
     assert abs(rep.tracking_difference) < 0.01, rep.summary()
+
+
+@pytest.mark.parametrize("fund", letf_funds(load_settings()))
+def test_every_simulated_fund_tracks_its_real_fund(fund):
+    """After calibration, each leveraged/inverse simulation is within ~1%/yr of the real fund since launch."""
+    rep = validate_letf(fund)
+    assert rep.years > 15, fund
+    assert abs(rep.tracking_difference) < 0.01, rep.summary()
+
+
+def test_borrow_rate_reaches_back_to_1934():
+    import pandas as pd
+
+    from bt.data import load_borrow_rate, load_fred
+
+    rate = load_borrow_rate()
+    dtb3 = load_fred("DTB3")
+    assert rate.index[0] == pd.Timestamp("1934-01-01")
+    before = rate[rate.index < dtb3.index[0]]
+    months = pd.date_range("1934-01-01", dtb3.index[0] - pd.Timedelta(days=1), freq="MS")
+    assert before.index.equals(pd.DatetimeIndex(months)), "monthly TB3MS points only, every month, none after DTB3 starts"
+    assert rate.index.is_unique and rate.index.is_monotonic_increasing
+    assert (before.between(0, 0.05)).all()  # 1934-53 T-bills were 0-2%
 
 
 def test_every_fund_builds_and_matches_its_real_price(universe):
@@ -36,6 +59,28 @@ def test_proxies_extend_history(universe):
     assert universe["AVDV"].start.year == 1990
     assert universe["VOO"].boundaries[-1].real == "VOO"
     assert [b.proxy for b in universe["QQQM"].boundaries] == ["NDX", "QQQ"]
+    # Phase 9 funds (decision D16)
+    starts = {f: universe[f].start.year for f in ["VTI", "VT", "VXUS", "VEA", "VWO", "BND", "TLT"]}
+    assert starts == {"VTI": 1926, "VT": 1990, "VXUS": 1990, "VEA": 1990, "VWO": 1994, "BND": 1986, "TLT": 1986}
+    assert [b.proxy for b in universe["VTI"].boundaries] == ["FF_US_MARKET", "VTSMX"]
+    assert [b.proxy for b in universe["VT"].boundaries] == ["VT_BLEND"]
+    for fund in ["SSO", "UPRO", "SH", "SPXU"]:  # simulated on the VOO chain
+        assert universe[fund].start == universe["VOO"].start, fund
+    for fund in ["QLD", "PSQ", "SQQQ"]:
+        assert universe[fund].start.year == 1985, fund
+    assert universe["TMF"].start == universe["TLT"].start
+
+
+def test_proxy_mutual_funds_track_their_etfs():
+    """Each Vanguard mutual-fund proxy grows within 0.5%/yr of the ETF over their overlap."""
+    from bt.data import source_returns
+    from bt.letf import tracking_report
+
+    for etf, proxy in [("VTI", "VTSMX"), ("VXUS", "VGTSX"), ("VEA", "VTMGX"), ("VWO", "VEIEX"),
+                       ("BND", "VBMFX"), ("TLT", "VUSTX")]:
+        rep = tracking_report(source_returns(proxy), source_returns(etf))
+        assert rep.years > 10, etf
+        assert abs(rep.tracking_difference) < 0.005, (etf, proxy, rep.summary())
 
 
 def test_cpi_downloads_from_1913():
@@ -200,6 +245,30 @@ def test_streamlit_app_runs_without_errors():
     at.switch_page("ui/page_what_if.py").run()
     dollars().set_value("nominal").run()
     ok(at, "back to nominal")
+
+    # an inverse fund: gross exposure appears next to net leverage
+    at.switch_page("ui/page_portfolios.py").run()
+    next(b for b in at.button if b.label == "New").click().run()
+    at.selectbox(key="add_fund").set_value("VOO").run()
+    at.selectbox(key="add_fund").set_value("SH").run()  # starts at 0%: what's left
+    at.number_input(key="w::new portfolio::VOO").set_value(80.0).run()
+    at.number_input(key="w::new portfolio::SH").set_value(20.0).run()
+    ok(at, "inverse portfolio built")
+    assert any("Gross exposure" in h.value for h in at.get("html"))
+    at.switch_page("ui/page_leverage.py").run()
+    at.selectbox(key="lev_variant").set_value("new portfolio").run()
+    ok(at, "leverage page, inverse")
+    assert any("holds an inverse fund" in i.value for i in at.info)
+    assert len(at.get("plotly_chart")) >= 4  # net/gross line, weight, peak net box, peak gross box
+
+    # every simulated fund's assumptions can be edited on the Data page
+    at.switch_page("ui/page_data.py").run()
+    at.selectbox(key="data_sim_fund").set_value("SQQQ").run()
+    at.number_input(key="letf_spread::SQQQ").set_value(0.5).run()
+    ok(at, "data page, SQQQ spread edited")
+    assert at.session_state["letf_spread::SQQQ"] == 0.5
+    at.selectbox(key="data_fund").set_value("VT").run()
+    ok(at, "data page, VT splice")
 
     at.switch_page("ui/page_what_if.py").run()
     at.selectbox(key="single_variant").set_value("100_qqq").run()  # Nasdaq data starts in 1985

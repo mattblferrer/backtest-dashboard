@@ -171,7 +171,9 @@ def prepare_market(
     for fund, s in universe.items():
         lv = s.price.dropna()
         month_level = lv.groupby(month_end_label(lv.index)).last()
-        monthly[fund] = month_level.pct_change(fill_method=None)
+        m = month_level.pct_change(fill_method=None)
+        # A simulated fund wiped out (level 0) stays at 0: 0/0 would read as "no data".
+        monthly[fund] = m.mask(month_level.shift(1) == 0, 0.0)
         daily[fund] = s.returns
     monthly = pd.DataFrame(monthly).sort_index()
     daily = pd.DataFrame(daily).sort_index()
@@ -230,7 +232,8 @@ class RunResult:
     contributed: np.ndarray  # (n+1,) cumulative contributions
     nav: np.ndarray  # (n_runs, n+1) time-weighted unit value, starts at 1
     units: np.ndarray  # (n_runs, n+1) units outstanding after each step
-    effective_leverage: np.ndarray  # (n_runs, n+1)
+    effective_leverage: np.ndarray  # (n_runs, n+1) net: sum of weight x leverage (negative for inverse funds)
+    gross_leverage: np.ndarray | None = None  # (n_runs, n+1) gross exposure: sum of weight x |leverage|
     trades: np.ndarray | None = None  # (n_runs, n+1, k) if keep_trades
     dates: pd.DatetimeIndex | None = None  # (n+1,) month-end labels, single runs only
     starts: pd.DatetimeIndex | None = None  # (n_runs,) start labels, batched runs
@@ -239,6 +242,11 @@ class RunResult:
     @property
     def n_months(self) -> int:
         return self.value.shape[1] - 1
+
+    @property
+    def gross(self) -> np.ndarray:
+        """Gross exposure; equals net effective leverage when no fund is inverse."""
+        return self.effective_leverage if self.gross_leverage is None else self.gross_leverage
 
     @property
     def weights(self) -> np.ndarray:
@@ -253,6 +261,7 @@ class RunResult:
                 "contributed": self.contributed,
                 "nav": self.nav[run],
                 "effective_leverage": self.effective_leverage[run],
+                "gross_leverage": self.gross[run],
             },
             index=idx,
         )
@@ -334,7 +343,9 @@ def simulate(
         if not np.allclose(w.sum(axis=2), 1.0, atol=1e-9):
             raise AssertionError(f"{rule}: weights do not sum to 1")
 
-    eff = (holdings / value[..., None]) @ lev
+    w = holdings / value[..., None]
+    eff = w @ lev
+    gross = w @ np.abs(lev) if (lev < 0).any() else eff
     return RunResult(
         funds=funds or [f"asset{i}" for i in range(k)],
         value=value,
@@ -343,6 +354,7 @@ def simulate(
         nav=nav,
         units=units_hist,
         effective_leverage=eff,
+        gross_leverage=gross,
         trades=trades_hist,
     )
 

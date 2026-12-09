@@ -76,7 +76,7 @@ def irr(
 
 
 def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame:
-    """One row per run: final value, contributed, multiple, IRR, TWR CAGR, max drawdown, peak leverage."""
+    """One row per run: final value, contributed, multiple, IRR, TWR CAGR, max drawdown, peak net and gross leverage."""
     n = result.n_months
     final = result.value[:, -1]
     contributed = result.contributed[-1]
@@ -89,6 +89,7 @@ def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame
             "twr_cagr": cagr(result.nav),
             "max_drawdown": max_drawdown(result.nav),
             "peak_leverage": result.effective_leverage.max(axis=1),
+            "peak_gross_leverage": result.gross.max(axis=1),
         }
     )
     if result.starts is not None:

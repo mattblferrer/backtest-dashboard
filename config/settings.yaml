@@ -5,8 +5,13 @@
 # Raw data sources. Each fund below is spliced from a chain of these.
 #   type: yahoo        -> daily adjusted close (dividends reinvested) from yfinance
 #   type: yahoo_index  -> price-only index; `dividend_yield` is added back as yield/252 per trading day
-#   type: fama_french  -> daily portfolio returns from the Ken French data library (percent, converted to decimal)
-#   type: letf         -> simulated leveraged series (see `letf` section)
+#   type: fama_french  -> daily returns from the Ken French data library (percent, converted to decimal).
+#                         `column` picks one column; `columns` adds several (market = Mkt-RF + RF).
+#   type: letf         -> simulated leveraged or inverse series (see `letf` section)
+#   type: blend        -> daily-rebalanced mix of other funds' spliced chains at fixed `parts` weights
+# Mutual-fund tickers (VTSMX, VGTSX, ...) are the same index's older Vanguard share classes;
+# Yahoo's adjusted close for them includes distributions. Checked on Yahoo 2026-12-10
+# (VDMIX is gone from Yahoo, so VEA uses VTMGX).
 # ---------------------------------------------------------------------------
 sources:
   VOO:   {type: yahoo, ticker: VOO}
@@ -33,27 +38,93 @@ sources:
     type: fama_french
     dataset: Developed_ex_US_6_Portfolios_ME_BE-ME_daily
     column: BIG HiBM
+  # --- Phase 9: unlevered funds (decisions D15, D16) ---
+  VTI:   {type: yahoo, ticker: VTI}                     # from 2001-06
+  VTSMX: {type: yahoo, ticker: VTSMX}                   # Vanguard Total Stock Market Index (Investor), from 1992-04
+  VT:    {type: yahoo, ticker: VT}                      # from 2008-06
+  VT_BLEND: {type: blend, parts: {VTI: 0.6, VXUS: 0.4}} # VT before launch: ~60% US / 40% ex-US, rebalanced daily
+  VXUS:  {type: yahoo, ticker: VXUS}                    # from 2011-01
+  VGTSX: {type: yahoo, ticker: VGTSX}                   # Vanguard Total International Stock Index (Investor), from 1996-04
+  VEA:   {type: yahoo, ticker: VEA}                     # from 2007-07
+  VTMGX: {type: yahoo, ticker: VTMGX}                   # Vanguard Developed Markets Index (Admiral), from 1999-08
+  VWO:   {type: yahoo, ticker: VWO}                     # from 2005-03
+  VEIEX: {type: yahoo, ticker: VEIEX}                   # Vanguard Emerging Markets Stock Index (Investor), from 1994-05
+  BND:   {type: yahoo, ticker: BND}                     # from 2007-04
+  VBMFX: {type: yahoo, ticker: VBMFX}                   # Vanguard Total Bond Market Index (Investor), from 1986-12
+  TLT:   {type: yahoo, ticker: TLT}                     # from 2002-07
+  VUSTX: {type: yahoo, ticker: VUSTX}                   # Vanguard Long-Term Treasury (Investor), from 1986-05
+  FF_US_MARKET:
+    type: fama_french
+    dataset: F-F_Research_Data_Factors_daily            # from 1926-07
+    columns: [Mkt-RF, RF]                               # market return = excess return + T-bill
+  FF_DEVXUS_MARKET:
+    type: fama_french
+    dataset: Developed_ex_US_3_Factors_Daily            # from 1990-07, USD
+    columns: [Mkt-RF, RF]
+  # --- Phase 9: leveraged and inverse funds (real history, then simulated) ---
+  SSO:   {type: yahoo, ticker: SSO}                     # from 2006-06
+  SSO_SIM: {type: letf, fund: SSO}
+  UPRO:  {type: yahoo, ticker: UPRO}                    # from 2009-06
+  UPRO_SIM: {type: letf, fund: UPRO}
+  QLD:   {type: yahoo, ticker: QLD}                     # from 2006-06
+  QLD_SIM: {type: letf, fund: QLD}
+  TMF:   {type: yahoo, ticker: TMF}                     # from 2009-04
+  TMF_SIM: {type: letf, fund: TMF}
+  SH:    {type: yahoo, ticker: SH}                      # from 2006-06
+  SH_SIM: {type: letf, fund: SH}
+  SPXU:  {type: yahoo, ticker: SPXU}                    # from 2009-06
+  SPXU_SIM: {type: letf, fund: SPXU}
+  PSQ:   {type: yahoo, ticker: PSQ}                     # from 2006-06
+  PSQ_SIM: {type: letf, fund: PSQ}
+  SQQQ:  {type: yahoo, ticker: SQQQ}                    # from 2010-02
+  SQQQ_SIM: {type: letf, fund: SQQQ}
 
 # ---------------------------------------------------------------------------
 # Funds used in portfolios. `chain` runs from the real fund backward through
 # its proxies; earlier links fill dates before later links' first data.
-# `label` is the plain-English description shown in the UI.
+# `label` is the plain-English description shown in the UI; `category` groups
+# the fund picker. Leverage is net exposure per dollar (negative = inverse).
 # ---------------------------------------------------------------------------
+categories: ["US stocks", "International and global stocks", "Bonds", "Leveraged", "Inverse"]
+
 funds:
-  VOO:  {chain: [VOO, SPY, SP500TR, GSPC], leverage: 1, label: "S&P 500: US large companies"}
-  QQQ:  {chain: [QQQ, NDX], leverage: 1, label: "Nasdaq-100: US tech-heavy large companies"}
-  QQQM: {chain: [QQQM, QQQ, NDX], leverage: 1, label: "Nasdaq-100 (lower-fee share class of QQQ)"}
-  TQQQ: {chain: [TQQQ, TQQQ_SIM], leverage: 3, label: "3× daily Nasdaq-100 (leveraged)"}
-  AVUV: {chain: [AVUV, FF_US_SMALL_VALUE], leverage: 1, label: "US small-cap value"}
-  AVDV: {chain: [AVDV, FF_DEVXUS_SMALL_VALUE], leverage: 1, label: "International developed small-cap value"}
-  VYMI: {chain: [VYMI, FF_DEVXUS_BIG_VALUE], leverage: 1, label: "International developed high dividend"}   # decision D10
+  VOO:  {chain: [VOO, SPY, SP500TR, GSPC], leverage: 1, category: US stocks, label: "S&P 500: US large companies"}
+  QQQ:  {chain: [QQQ, NDX], leverage: 1, category: US stocks, label: "Nasdaq-100: US tech-heavy large companies"}
+  QQQM: {chain: [QQQM, QQQ, NDX], leverage: 1, category: US stocks, label: "Nasdaq-100 (lower-fee share class of QQQ)"}
+  TQQQ: {chain: [TQQQ, TQQQ_SIM], leverage: 3, category: Leveraged, label: "3× daily Nasdaq-100 (leveraged)"}
+  AVUV: {chain: [AVUV, FF_US_SMALL_VALUE], leverage: 1, category: US stocks, label: "US small-cap value"}
+  AVDV: {chain: [AVDV, FF_DEVXUS_SMALL_VALUE], leverage: 1, category: International and global stocks, label: "International developed small-cap value"}
+  VYMI: {chain: [VYMI, FF_DEVXUS_BIG_VALUE], leverage: 1, category: International and global stocks, label: "International developed high dividend"}   # decision D10
+  # --- Phase 9 (decision D15) ---
+  VTI:  {chain: [VTI, VTSMX, FF_US_MARKET], leverage: 1, category: US stocks, label: "Total US stock market"}
+  VT:   {chain: [VT, VT_BLEND], leverage: 1, category: International and global stocks, label: "Total world stock market (US and international)"}
+  VXUS: {chain: [VXUS, VGTSX, FF_DEVXUS_MARKET], leverage: 1, category: International and global stocks, label: "Total international stocks (developed and emerging)"}
+  VEA:  {chain: [VEA, VTMGX, FF_DEVXUS_MARKET], leverage: 1, category: International and global stocks, label: "International developed-market stocks"}
+  VWO:  {chain: [VWO, VEIEX], leverage: 1, category: International and global stocks, label: "Emerging-market stocks"}   # no daily FF EM data: history starts 1994
+  BND:  {chain: [BND, VBMFX], leverage: 1, category: Bonds, label: "Total US investment-grade bonds"}
+  TLT:  {chain: [TLT, VUSTX], leverage: 1, category: Bonds, label: "Long-term (20+ year) US Treasuries"}
+  SSO:  {chain: [SSO, SSO_SIM], leverage: 2, category: Leveraged, label: "2× daily S&P 500 (leveraged)"}
+  UPRO: {chain: [UPRO, UPRO_SIM], leverage: 3, category: Leveraged, label: "3× daily S&P 500 (leveraged)"}
+  QLD:  {chain: [QLD, QLD_SIM], leverage: 2, category: Leveraged, label: "2× daily Nasdaq-100 (leveraged)"}
+  TMF:  {chain: [TMF, TMF_SIM], leverage: 3, category: Leveraged, label: "3× daily long-term Treasuries (leveraged)"}
+  SH:   {chain: [SH, SH_SIM], leverage: -1, category: Inverse, label: "−1× daily S&P 500 (inverse)"}
+  SPXU: {chain: [SPXU, SPXU_SIM], leverage: -3, category: Inverse, label: "−3× daily S&P 500 (inverse)"}
+  PSQ:  {chain: [PSQ, PSQ_SIM], leverage: -1, category: Inverse, label: "−1× daily Nasdaq-100 (inverse)"}
+  SQQQ: {chain: [SQQQ, SQQQ_SIM], leverage: -3, category: Inverse, label: "−3× daily Nasdaq-100 (inverse)"}
 
 # Set to false to follow the spec literally (VOO -> SPY -> ^GSPC + yield, skipping ^SP500TR).
 use_sp500tr: true
 
 # ---------------------------------------------------------------------------
-# Leveraged ETF simulation:
-#   r = L * r_index - expense_ratio/252 - (L - 1) * (borrow_rate + borrow_spread)/252
+# Leveraged and inverse ETF simulation (decision D17), for any leverage L (negative = inverse):
+#   r = L * r_index - expense_ratio/252 + (1 - L) * borrow_rate/252 - |1 - L| * borrow_spread/252
+# For L > 1 the fund pays the T-bill rate on what it borrows; for L < 1 it earns it on its
+# cash collateral. borrow_spread is the extra cost either way, calibrated per fund so the
+# simulation matches the real fund since launch (`python -m bt.letf --validate all`).
+# A simulated day's return is floored at -100%: the fund is wiped out and stays at 0.
+#   underlying:      a source key (price index + dividend_yield -> total return), or
+#   underlying_fund: a fund key whose spliced chain is the underlying (already total return)
+# Expense ratios are the issuers' current net figures, approximate; check before relying on them.
 # ---------------------------------------------------------------------------
 letf:
   TQQQ:
@@ -62,9 +133,18 @@ letf:
     leverage: 3
     expense_ratio: 0.0084    # check current ProShares figure; historically ~0.95% -> ~0.84%
     borrow_spread: 0.0032    # calibrated 2026-12-08 to zero TQQQ's 2010-2026 tracking difference (was +0.87%/yr at 0)
+  SSO:  {underlying_fund: VOO, leverage: 2, expense_ratio: 0.0089, borrow_spread: 0.0071}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.82%/yr, 2006-06..2026-12)
+  UPRO: {underlying_fund: VOO, leverage: 3, expense_ratio: 0.0091, borrow_spread: 0.0064}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +1.69%/yr, 2009-06..2026-12)
+  QLD:  {underlying: NDX, leverage: 2, expense_ratio: 0.0095, borrow_spread: 0.0039}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.48%/yr, 2006-06..2026-12)
+  TMF:  {underlying_fund: TLT, leverage: 3, expense_ratio: 0.0104, borrow_spread: 0.0050}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.94%/yr, 2009-04..2026-12)
+  SH:   {underlying_fund: VOO, leverage: -1, expense_ratio: 0.0089, borrow_spread: -0.0012}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread -0.21%/yr: earned a bit above T-bills)
+  SPXU: {underlying_fund: VOO, leverage: -3, expense_ratio: 0.0090, borrow_spread: 0.0000}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.01%/yr: no spread needed)
+  PSQ:  {underlying: NDX, leverage: -1, expense_ratio: 0.0095, borrow_spread: 0.0003}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.05%/yr, 2006-06..2026-12)
+  SQQQ: {underlying: NDX, leverage: -3, expense_ratio: 0.0095, borrow_spread: 0.0015}   # spread calibrated 2026-12-10 to zero tracking (TD at 0 spread +0.30%/yr, 2010-02..2026-12)
   borrow_rate:
-    fred_series: DTB3        # 3-month T-bill, daily, annualized percent
-    fallback: 0.03           # used where DTB3 is missing
+    fred_series: DTB3        # 3-month T-bill, daily, annualized percent (from 1954-01)
+    monthly_series: TB3MS    # 3-month T-bill, monthly average (from 1934-01): fills dates before DTB3
+    fallback: 0.03           # used where neither series has data (before 1934)
 
 # ---------------------------------------------------------------------------
 # Inflation (real-dollar mode, decisions D12-D14)

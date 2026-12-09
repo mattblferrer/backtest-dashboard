@@ -1,6 +1,6 @@
 # Backtest Dashboard
 
-A personal Streamlit tool for comparing long-term ETF allocations, including leveraged ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history; it does not forecast or give advice.
+A personal Streamlit tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history; it does not forecast or give advice.
 
 What it does that testfol.io / Portfolio Visualizer don't:
 
@@ -8,7 +8,19 @@ What it does that testfol.io / Portfolio Visualizer don't:
 - **Hybrid rule**: buy-only, plus a sell-down to target when a fund passes k × its target weight.
 - **Rising contributions**: initial lump sum, then a monthly amount that steps up every year.
 - **Rolling windows**: every monthly start date for 20- or 30-year horizons, summarized as percentiles, across many portfolios and rules at once.
-- **Transparent leveraged-ETF simulation**: you control the expense ratio and borrowing cost, and the app shows how the simulation tracks the real TQQQ.
+- **Transparent leveraged- and inverse-ETF simulation**: you control each fund's expense ratio and borrowing cost, and the app shows how each simulation tracks its real fund (TQQQ, SSO, UPRO, QLD, TMF, SH, SPXU, PSQ, SQQQ).
+
+## Funds
+
+22 funds, each with history extended back by proxies (see Assumptions):
+
+| Category | Funds |
+|---|---|
+| US stocks | VOO, QQQ, QQQM, AVUV, VTI |
+| International and global stocks | AVDV, VYMI, VT, VXUS, VEA, VWO |
+| Bonds | BND, TLT |
+| Leveraged | TQQQ (3× Nasdaq-100), SSO (2× S&P 500), UPRO (3× S&P 500), QLD (2× Nasdaq-100), TMF (3× long Treasuries) |
+| Inverse | SH (−1× S&P 500), SPXU (−3× S&P 500), PSQ (−1× Nasdaq-100), SQQQ (−3× Nasdaq-100) |
 
 ## Setup (Windows PowerShell)
 
@@ -36,11 +48,11 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, a
 
 | Page | Shows |
 |---|---|
-| **Portfolios** | Edit one portfolio at a time: each fund with a plain description and a weight, the mix as a bar, effective leverage, and a check that weights add up to 100% (with a one-click rescale). New, Duplicate, Rename and Delete. Edits apply to every page at once; **Save to portfolios.yaml** keeps them. |
+| **Portfolios** | Edit one portfolio at a time: each fund with a plain description and a weight, a fund picker grouped by category (with leverage and the year real data starts), the mix as a bar, effective leverage (plus gross exposure when an inverse fund is held), and a check that weights add up to 100% (with a one-click rescale). New, Duplicate, Rename and Delete. Edits apply to every page at once; **Save to portfolios.yaml** keeps them. |
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
-| **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged fund drifts from its target, and peak leverage across rolling windows. |
-| **Data and assumptions** | The leveraged-ETF cost inputs, simulated vs. actual TQQQ, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
+| **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
+| **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
 The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark mode, Barlow type) is set in `.streamlit/config.toml` and `ui/style.css`. Switch light/dark in Streamlit's Settings menu.
 
@@ -48,7 +60,8 @@ The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark
 
 ```powershell
 python -m bt.data --refresh       # re-download everything (prices, T-bill, CPI) and print a summary of every series
-python -m bt.letf --validate      # TQQQ simulated vs. actual report (+ saves data/cache/tqqq_validation.html)
+python -m bt.letf --validate      # every simulated fund vs. its real fund (+ saves data/cache/<fund>_validation.html)
+python -m bt.letf --validate SQQQ # one fund
 python -m bt.rolling --bench      # time all portfolios x rules x window lengths, print summary tables (--real: inflation-adjusted)
 pytest                            # offline tests (synthetic data, ~5 s)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
@@ -59,16 +72,31 @@ pytest -m network                 # tests on real downloaded data, including a h
 **Add or edit a portfolio**: on the **Portfolios** page, or directly in `config/portfolios.yaml`. Weights are in percent and must sum to 100. Quote the name (`"60_40":`), because YAML reads unquoted names like `60_40` as the number 6040 (the page's Save does this for you).
 
 **Add a fund or swap a proxy**: `config/settings.yaml`.
-- `sources` defines raw series: a Yahoo fund (`type: yahoo`), a price-only index plus an assumed dividend yield (`yahoo_index`), a Ken French portfolio (`fama_french`), or a simulated leveraged fund (`letf`).
-- `funds` lists each fund's `chain`, from the real fund back through its proxies, its leverage factor, and a `label` (the plain description the UI shows). Earlier dates are filled from the next link in the chain.
+- `sources` defines raw series: a Yahoo fund (`type: yahoo`), a price-only index plus an assumed dividend yield (`yahoo_index`), a Ken French portfolio or factor sum (`fama_french`, with `column` or `columns`), a simulated leveraged or inverse fund (`letf`), or a daily-rebalanced mix of other funds (`blend`).
+- `funds` lists each fund's `chain`, from the real fund back through its proxies, its leverage factor (negative = inverse), a `category` and a `label` (the plain description the UI shows). Earlier dates are filled from the next link in the chain.
+- A new fund needs only these entries (plus a `letf` entry if it's simulated). It gets its own chart color automatically.
 
-**Leveraged ETF assumptions**: `letf` in `config/settings.yaml`, or live on the **Data and assumptions** page. The simulated daily return is
+**Leveraged and inverse ETF assumptions**: `letf` in `config/settings.yaml`, or live on the **Data and assumptions** page. For leverage L (negative for inverse funds) the simulated daily return is
 
 ```
-L × index return − expense ratio / 252 − (L − 1) × (3-month T-bill + borrow spread) / 252
+L × index return − expense ratio / 252 + (1 − L) × T-bill / 252 − |1 − L| × borrow spread / 252
 ```
 
-The borrow spread is calibrated to 0.32%, which makes simulated TQQQ match the real fund's 2010–2026 CAGR (tracking difference −0.01%/yr).
+floored at −100% (a wiped-out fund stays at 0). A leveraged fund pays the T-bill rate on what it borrows; an inverse fund earns it on its cash collateral. The T-bill rate is FRED's daily `DTB3` from 1954, monthly `TB3MS` for 1934–1953, and a 3% fallback before that. Each fund's borrow spread is calibrated so its simulated CAGR matches the real fund since launch (`python -m bt.letf --validate`):
+
+| Fund | L | Index | Since | Spread | Gap at spread 0 |
+|---|---|---|---|---|---|
+| TQQQ | 3 | ^NDX + 0.7% yield | 2010-02 | 0.32% | +0.87%/yr |
+| SSO | 2 | VOO chain | 2006-06 | 0.71% | +0.82%/yr |
+| UPRO | 3 | VOO chain | 2009-06 | 0.64% | +1.69%/yr |
+| QLD | 2 | ^NDX + 0.7% yield | 2006-06 | 0.39% | +0.48%/yr |
+| TMF | 3 | TLT chain | 2009-04 | 0.50% | +0.94%/yr |
+| SH | −1 | VOO chain | 2006-06 | −0.12% | −0.21%/yr |
+| SPXU | −3 | VOO chain | 2009-06 | 0.00% | +0.01%/yr |
+| PSQ | −1 | ^NDX + 0.7% yield | 2006-06 | 0.03% | +0.05%/yr |
+| SQQQ | −3 | ^NDX + 0.7% yield | 2010-02 | 0.15% | +0.30%/yr |
+
+With the calibrated spreads every fund's tracking difference is within ±0.01%/yr. (SH's spread is slightly negative: it earned a little more than the T-bill rate on its collateral.)
 
 **Inflation**: `inflation` in `config/settings.yaml`: the FRED CPI series (`CPIAUCNS`) and the fallback rate (2.5%/yr) used for months CPI hasn't been published for yet.
 
@@ -91,8 +119,10 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 - **Proxies before launch.** Most funds are young, so earlier history comes from proxies:
   - VOO: SPY, then ^SP500TR (from 1988), then ^GSPC plus an assumed 3% dividend yield (before 1988).
   - QQQ / QQQM: ^NDX plus an assumed 0.7% yield (before 1999).
-  - TQQQ: simulated 3x ^NDX (before 2010).
+  - TQQQ, QLD, PSQ, SQQQ: simulated from ^NDX plus yield (back to 1985). SSO, UPRO, SH, SPXU: simulated from the VOO chain (back to 1928). TMF: simulated from the TLT chain (back to 1986).
   - AVUV / AVDV / VYMI: Ken French small-value, developed ex-US small-value and developed ex-US large-value portfolios.
+  - VTI: VTSMX (from 1992), then the Ken French US market (1926). VXUS: VGTSX (1996), then Ken French developed ex-US market (1990; no emerging markets in that stretch). VEA: VTMGX (1999), then the same Ken French series. VWO: VEIEX (1994; there is no daily Ken French emerging-markets series, so VWO starts in 1994). BND: VBMFX (1986). TLT: VUSTX (1986). The Vanguard mutual funds track their ETFs within 0.3%/yr over the overlap.
+  - VT: before 2008, 60% VTI chain + 40% VXUS chain, rebalanced daily (it grew 0.7%/yr faster than VT over their overlap).
 
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
 - **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
@@ -101,7 +131,8 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
   - CPI for the latest month or two isn't published yet; those months use the 2.5%/yr fallback. October 2025 was never published (US government shutdown), so October and November 2025 are interpolated across the gap. The **Data and assumptions** page lists both.
   - Leveraged-fund borrowing costs use nominal T-bill rates, as in reality; the deflation happens after the fund's returns are built.
 - **Monthly decisions.** Rebalancing and contributions happen at month-ends. Drawdowns are still measured on daily data.
-- **Leveraged-fund tracking varies with interest rates.** The simulation runs about 1–2%/yr behind the real fund in low-rate years and ahead in high-rate years. The constant spread only zeroes the full-period average.
+- **Leveraged-fund tracking varies with interest rates.** The simulation runs about 1–2%/yr behind the real fund in low-rate years and ahead in high-rate years. The constant spread only zeroes the full-period average. Simulations before 1954 use monthly T-bill averages, and before 1934 a flat 3%.
+- **Inverse funds are held like any other fund.** Holdings can't go negative, and the most a fund can lose is what's in it. Effective leverage is the net Σ weight × leverage, which can fall below 1× or 0× with an inverse fund; gross exposure (Σ weight × |leverage|) is shown next to it. If a simulated fund ever fell 100% in a day it would stay at 0. No history here does: the worst simulated days are UPRO −61% (19 Oct 1987), SQQQ −56% (3 Jan 2001) and SPXU −50% (15 Mar 1933). Over decades, though, daily resets take the 3× and inverse funds through drawdowns of 98–100%.
 
 ## Project layout
 
@@ -114,7 +145,7 @@ ui/style.css            "Engineering paper" details (numerals, hover terms, grap
 config/portfolios.yaml  named allocations (also saved from the Portfolios page)
 config/settings.yaml    data sources, proxy chains, LETF costs, crash dates, defaults
 bt/data.py              downloads, parquet cache, proxy splicing
-bt/letf.py              leveraged ETF simulation and validation
+bt/letf.py              leveraged and inverse ETF simulation and validation
 bt/engine.py            monthly portfolio engine (batched over start dates)
 bt/rules.py             rebalancing rules
 bt/rolling.py           rolling-window runner, percentiles, crash overlap

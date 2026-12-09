@@ -1,10 +1,15 @@
-"""Leveraged ETF simulation and validation against the real fund.
+"""Leveraged and inverse ETF simulation and validation against the real fund (decision D17).
 
-Daily simulated return:
-    r = L * r_index - expense_ratio / 252 - (L - 1) * (borrow_rate + borrow_spread) / 252
+Daily simulated return, for any leverage L (negative = inverse):
+    r = L * r_index - expense_ratio / 252 + (1 - L) * borrow_rate / 252 - |1 - L| * borrow_spread / 252
 
-`borrow_rate` is a daily-aligned annual rate (FRED DTB3 by default), falling back
-to a config constant where the series has no data.
+For L > 1 the fund pays the T-bill rate on the (L - 1) it borrows; for L < 1 it earns it on
+(1 - L) of cash collateral. Either way `borrow_spread` is an extra cost. For L = 3 this is the
+Phase 1 formula, -(L - 1) * (rate + spread) / 252. A day's return is floored at -100%: the fund
+is wiped out and stays at 0.
+
+`borrow_rate` is a daily-aligned annual rate (FRED DTB3, with monthly TB3MS before 1954),
+falling back to a config constant where neither series has data.
 """
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from bt.config import cache_dir, load_settings
-from bt.data import TRADING_DAYS, load_borrow_rate, load_yahoo, price_to_returns, source_returns
+from bt.data import TRADING_DAYS, build_fund, load_borrow_rate, load_yahoo, price_to_returns, source_returns
 
 log = logging.getLogger(__name__)
 
@@ -41,11 +46,47 @@ def simulate_letf(
     borrow_spread: float = 0.0,
     fallback_rate: float = 0.0,
 ) -> pd.Series:
-    """Daily returns of a daily-rebalanced leveraged fund on `index_returns`."""
+    """Daily returns of a daily-rebalanced leveraged (L > 1) or inverse (L < 0) fund on `index_returns`."""
     r = index_returns.dropna().astype(float)
     b = align_rate(borrow_rate, r.index, fallback_rate)
-    out = leverage * r - expense_ratio / TRADING_DAYS - (leverage - 1.0) * (b + borrow_spread) / TRADING_DAYS
-    return out.rename(f"{leverage:g}x {r.name}" if r.name else None)
+    L = float(leverage)
+    out = L * r - expense_ratio / TRADING_DAYS + (1.0 - L) * b / TRADING_DAYS - abs(1.0 - L) * borrow_spread / TRADING_DAYS
+    return floor_wipeout(out).rename(f"{L:g}x {r.name}" if r.name else None)
+
+
+def floor_wipeout(returns: pd.Series) -> pd.Series:
+    """Floor daily returns at -100%; from the first -100% day on, the fund stays at 0 (returns 0)."""
+    out = returns.clip(lower=-1.0)
+    dead = (out <= -1.0).cummax().shift(1, fill_value=False)
+    return out.mask(dead, 0.0)
+
+
+def leverage_cost_factor(leverage: float) -> float:
+    """How strongly the borrow spread bites: |1 - L| (2 for 3x and for -1x, 4 for -3x)."""
+    return abs(1.0 - float(leverage))
+
+
+def letf_funds(settings: dict) -> list[str]:
+    """Funds simulated under `letf` in settings.yaml (every key except `borrow_rate`)."""
+    return [k for k in settings["letf"] if k != "borrow_rate"]
+
+
+def underlying_returns(
+    fund: str, settings: dict, refresh: bool = False, include_dividends: bool | None = None
+) -> pd.Series:
+    """Daily total returns of a simulated fund's underlying: a source (`underlying`) or a fund's chain (`underlying_fund`)."""
+    spec = settings["letf"][fund]
+    if "underlying_fund" in spec:
+        if include_dividends is False:
+            raise ValueError(f"{fund}: its underlying is a fund chain, which is always total return")
+        return build_fund(spec["underlying_fund"], settings, refresh).returns
+    divs = spec.get("underlying_dividends", True) if include_dividends is None else include_dividends
+    return source_returns(spec["underlying"], settings, refresh, include_dividends=divs)
+
+
+def underlying_name(fund: str, settings: dict) -> str:
+    spec = settings["letf"][fund]
+    return spec.get("underlying_fund") or spec["underlying"]
 
 
 def simulate_fund(
@@ -61,8 +102,7 @@ def simulate_fund(
     settings = settings or load_settings()
     spec = settings["letf"][fund]
     rate_cfg = settings["letf"]["borrow_rate"]
-    divs = spec.get("underlying_dividends", True) if include_dividends is None else include_dividends
-    idx = source_returns(spec["underlying"], settings, refresh, include_dividends=divs)
+    idx = underlying_returns(fund, settings, refresh, include_dividends)
     return simulate_letf(
         idx,
         leverage=spec["leverage"],
@@ -141,7 +181,7 @@ def actual_returns(fund: str, settings: dict | None = None, refresh: bool = Fals
     return price_to_returns(load_yahoo(settings["sources"][fund]["ticker"], refresh)).rename(fund)
 
 
-def validate_fund(
+def validate_letf(
     fund: str = "TQQQ",
     settings: dict | None = None,
     refresh: bool = False,
@@ -165,10 +205,11 @@ def spread_for_zero_tracking(
     act = actual_returns(fund, settings)
     base = simulate_fund(fund, settings, include_dividends=include_dividends, borrow_spread=0.0)
     base = base[base.index >= act.index[0]]
-    lev = settings["letf"][fund]["leverage"]
+    factor = leverage_cost_factor(settings["letf"][fund]["leverage"])
 
     def td(spread: float) -> float:
-        return tracking_report(base - (lev - 1) * spread / TRADING_DAYS, act).tracking_difference
+        # the floor is ignored here: no real fund was wiped out over its own history
+        return tracking_report(base - factor * spread / TRADING_DAYS, act).tracking_difference
 
     from scipy.optimize import brentq  # lazy: scipy import costs ~2 s at app start
 
@@ -196,13 +237,34 @@ def validation_figure(report: TrackingReport, title: str = "Simulated vs. actual
     return fig
 
 
+def tracking_table(reports: dict[str, TrackingReport], settings: dict) -> pd.DataFrame:
+    """One row per simulated fund: its assumptions and how well the simulation tracks the real fund."""
+    rows = {}
+    for fund, rep in reports.items():
+        spec = settings["letf"][fund]
+        rows[fund] = {
+            "leverage": float(spec["leverage"]),
+            "underlying": underlying_name(fund, settings),
+            "expense_ratio": float(spec["expense_ratio"]),
+            "borrow_spread": float(spec.get("borrow_spread", 0.0)),
+            "start": rep.start,
+            "end": rep.end,
+            "years": rep.years,
+            "sim_cagr": rep.sim_cagr,
+            "actual_cagr": rep.actual_cagr,
+            "tracking_difference": rep.tracking_difference,
+            "tracking_error": rep.tracking_error,
+        }
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("fund")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def _main() -> None:
-    ap = argparse.ArgumentParser(description="Validate the LETF simulation against the real fund.")
-    ap.add_argument("--validate", action="store_true", help="print the tracking report and save the plot")
-    ap.add_argument("--fund", default="TQQQ")
+    ap = argparse.ArgumentParser(description="Validate the leveraged/inverse ETF simulations against the real funds.")
+    ap.add_argument("--validate", nargs="?", const="all", metavar="FUND|all",
+                    help="print tracking reports (default: all simulated funds) and save plots")
     ap.add_argument("--refresh", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -211,25 +273,36 @@ def _main() -> None:
         return
 
     settings = load_settings()
-    spec = settings["letf"][args.fund]
-    print(f"{args.fund}: L={spec['leverage']}, ER={spec['expense_ratio']:.2%}, "
-          f"borrow={settings['letf']['borrow_rate']['fred_series']} + spread {spec.get('borrow_spread', 0):.2%}, "
-          f"underlying {spec['underlying']} with dividends={spec.get('underlying_dividends', True)}\n")
+    funds = letf_funds(settings) if args.validate == "all" else [args.validate]
+    rate = settings["letf"]["borrow_rate"]
+    reports = {}
+    for fund in funds:
+        spec = settings["letf"][fund]
+        print(f"{fund}: L={spec['leverage']:+g}, ER={spec['expense_ratio']:.2%}, "
+              f"borrow={rate['fred_series']}/{rate.get('monthly_series', '-')} + spread {spec.get('borrow_spread', 0):.2%} "
+              f"x |1-L|={leverage_cost_factor(spec['leverage']):g}, underlying {underlying_name(fund, settings)}")
+        report = validate_letf(fund, settings, args.refresh)
+        reports[fund] = report
+        print("  " + report.summary().replace("\n", "\n  "))
+        r0 = validate_letf(fund, settings, borrow_spread=0.0)
+        z = spread_for_zero_tracking(fund, settings)
+        print(f"  at spread 0: TD {r0.tracking_difference:+.2%}/yr; spread for TD=0: {z:+.3%}")
+        if "underlying" in spec:
+            r = validate_letf(fund, settings, include_dividends=False, borrow_spread=0.0)
+            print(f"  levering the price-only index instead: TD {r.tracking_difference:+.2%}/yr at spread 0")
+        out = cache_dir(settings) / f"{fund.lower()}_validation.html"
+        validation_figure(report, f"{fund}: simulated vs. actual").write_html(out, include_plotlyjs="cdn")
+        print(f"  plot saved to {out}\n")
 
-    report = validate_fund(args.fund, settings, args.refresh)
-    print("Configured assumptions:\n" + report.summary())
-
-    print("\nSensitivity (spread = 0 unless noted):")
-    for divs in (True, False):
-        r = validate_fund(args.fund, settings, include_dividends=divs, borrow_spread=0.0)
-        z = spread_for_zero_tracking(args.fund, settings, include_dividends=divs)
-        label = "index total return" if divs else "index price return"
-        print(f"  {label:20s} TD {r.tracking_difference:+.2%}/yr, TE {r.tracking_error:.2%}/yr; "
-              f"spread for TD=0: {z:+.2%}")
-
-    out = cache_dir(settings) / f"{args.fund.lower()}_validation.html"
-    validation_figure(report, f"{args.fund}: simulated vs. actual").write_html(out, include_plotlyjs="cdn")
-    print(f"\nPlot saved to {out}")
+    if len(reports) > 1:
+        tab = tracking_table(reports, settings)
+        pd.set_option("display.width", 200)
+        fmt = tab[["leverage", "underlying", "expense_ratio", "borrow_spread", "years", "tracking_difference",
+                   "tracking_error"]].copy()
+        for c in ["expense_ratio", "borrow_spread", "tracking_difference", "tracking_error"]:
+            fmt[c] = fmt[c].map(lambda x: f"{x:+.2%}")
+        fmt["years"] = fmt["years"].map(lambda x: f"{x:.1f}")
+        print(fmt.to_string())
 
 
 if __name__ == "__main__":

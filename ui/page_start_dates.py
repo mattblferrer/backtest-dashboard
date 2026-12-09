@@ -51,7 +51,7 @@ st.warning(
 )
 
 st.subheader("Percentiles across windows")
-metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "twr_cagr"]
+metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "peak_gross_leverage", "twr_cagr"]
 metrics = st.multiselect("Metrics", metric_choices, default=["multiple", "irr", "max_drawdown", "peak_leverage"],
                          format_func=lambda m: glossary.metric(m, real).label, key="roll_metrics")
 if metrics:

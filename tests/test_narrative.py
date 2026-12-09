@@ -79,7 +79,7 @@ def test_leverage_takeaway():
     assert "Calendar (yearly) kept it at or below 1.50×." in text
 
 
-@pytest.mark.parametrize("td,fragment", [(0.001, "close enough"), (0.012, "Adjust the borrow spread")])
+@pytest.mark.parametrize("td,fragment", [(0.001, "close enough"), (0.012, "Adjust TQQQ's borrow spread")])
 def test_tracking_takeaway(td, fragment):
     rep = SimpleNamespace(start=pd.Timestamp("2010-02-11"), sim_cagr=0.35 + td, actual_cagr=0.35,
                           tracking_difference=td)

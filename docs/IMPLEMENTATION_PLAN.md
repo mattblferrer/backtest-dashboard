@@ -404,40 +404,42 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 9: More funds (unlevered, leveraged and inverse)
 
 ### 9a. Data and proxies (`config/settings.yaml`, `bt/data.py`)
-- [ ] Add the D15 funds with labels, leverage factors and a `category` (US stocks, international stocks, bonds, leveraged, inverse)
-- [ ] Add the D16 proxy chains. Check each mutual fund ticker on Yahoo and each FF dataset and column name with `get_available_datasets()`, and record the real first dates.
-- [ ] FF market proxies: build the market return as `Mkt-RF + RF` (both in percent, so divide by 100)
-- [ ] VT before launch: a new `blend` source type that combines other chains' daily returns at fixed config weights (daily rebalanced). It records a boundary like any other link.
-- [ ] Borrow rate before 1954: splice FRED `TB3MS` (monthly, forward-filled to daily) under DTB3, then the fallback (D17)
+- [x] Add the D15 funds with labels, leverage factors and a `category` (US stocks, international stocks, bonds, leveraged, inverse). *(The international category is named "International and global stocks" so VT fits it.)*
+- [x] Add the D16 proxy chains. Check each mutual fund ticker on Yahoo and each FF dataset and column name with `get_available_datasets()`, and record the real first dates. *(Checked 2026-12-10. VDMIX is no longer on Yahoo, so VEA uses VTMGX (from 1999-08). FF market: `F-F_Research_Data_Factors_daily` and `Developed_ex_US_3_Factors_Daily`, columns `Mkt-RF` + `RF`.)*
+- [x] FF market proxies: build the market return as `Mkt-RF + RF` (both in percent, so divide by 100)
+- [x] VT before launch: a new `blend` source type that combines other chains' daily returns at fixed config weights (daily rebalanced). It records a boundary like any other link.
+- [x] Borrow rate before 1954: splice FRED `TB3MS` (monthly, forward-filled to daily) under DTB3, then the fallback (D17)
 
 ### 9b. Generalized LETF simulation (`bt/letf.py`)
-- [ ] Generalize `simulate_letf` to any L with the D17 formula. TQQQ's history must not change (regression test).
-- [ ] Floor daily returns at −100%. Once a simulated fund hits 0 it stays at 0.
-- [ ] `letf` config: one entry per leveraged or inverse fund (underlying chain, leverage, expense ratio, `borrow_spread`)
-- [ ] Generalize `validate_tqqq` to `validate_letf(fund)` and the CLI to `python -m bt.letf --validate [FUND|all]`
-- [ ] Calibrate each fund's `borrow_spread` to zero its tracking difference since launch. Record each value, the date and the reason in `settings.yaml`.
+- [x] Generalize `simulate_letf` to any L with the D17 formula. TQQQ's history must not change (regression test).
+- [x] Floor daily returns at −100%. Once a simulated fund hits 0 it stays at 0.
+- [x] `letf` config: one entry per leveraged or inverse fund (underlying chain, leverage, expense ratio, `borrow_spread`)
+- [x] Generalize `validate_tqqq` to `validate_letf(fund)` and the CLI to `python -m bt.letf --validate [FUND|all]`
+- [x] Calibrate each fund's `borrow_spread` to zero its tracking difference since launch. Record each value, the date and the reason in `settings.yaml`.
 
 ### 9c. Engine and UI
-- [ ] Effective leverage can now be negative. Add gross exposure (D18) to `RunResult` and to the rolling results.
-- [ ] Check every rule with a negative-leverage fund in the mix. Holdings stay non-negative, since inverse funds are held long.
-- [ ] Portfolio builder: fund picker grouped by category, with each fund's label, leverage and first real date
-- [ ] Leverage page: gross exposure next to net, and a note when a portfolio has inverse funds
-- [ ] Data and assumptions page: tracking table and charts for every simulated fund, not just TQQQ
-- [ ] Add a color for every new fund to the `SERIES` palette. Keep the ≥3:1 contrast test passing on both surfaces.
-- [ ] Glossary: "Inverse fund", "Gross exposure", and a short note on daily-reset decay
-- [ ] Add the new funds to the data availability table at the end of this plan, with the dates actually observed
+- [x] Effective leverage can now be negative. Add gross exposure (D18) to `RunResult` and to the rolling results.
+- [x] Check every rule with a negative-leverage fund in the mix. Holdings stay non-negative, since inverse funds are held long.
+- [x] Portfolio builder: fund picker grouped by category, with each fund's label, leverage and first real date
+- [x] Leverage page: gross exposure next to net, and a note when a portfolio has inverse funds
+- [x] Data and assumptions page: tracking table and charts for every simulated fund, not just TQQQ
+- [x] Add a color for every new fund to the `SERIES` palette. Keep the ≥3:1 contrast test passing on both surfaces.
+- [x] Glossary: "Inverse fund", "Gross exposure", and a short note on daily-reset decay
+- [x] Add the new funds to the data availability table at the end of this plan, with the dates actually observed
 
 ### 9d. Tests
-- [ ] L = −1 with zero costs gives exactly the negative of the index return
-- [ ] The generalized formula equals the old one for L = 3
-- [ ] The −100% floor holds, and a wiped-out fund stays at 0
-- [ ] The blend source equals the weighted sum of its parts each day
-- [ ] The TB3MS splice fills only dates before DTB3 begins
-- [ ] Net and gross effective leverage are correct on a portfolio with an inverse fund
-- [ ] Rule property tests rerun with negative leverage factors in the mix
-- [ ] Network: each new fund's chain downloads and splices, and each simulated fund tracks its real fund within ~1%/yr after calibration
+- [x] L = −1 with zero costs gives exactly the negative of the index return
+- [x] The generalized formula equals the old one for L = 3
+- [x] The −100% floor holds, and a wiped-out fund stays at 0
+- [x] The blend source equals the weighted sum of its parts each day
+- [x] The TB3MS splice fills only dates before DTB3 begins
+- [x] Net and gross effective leverage are correct on a portfolio with an inverse fund
+- [x] Rule property tests rerun with negative leverage factors in the mix
+- [x] Network: each new fund's chain downloads and splices, and each simulated fund tracks its real fund within ~1%/yr after calibration
 
 **Gate 9:** run `pytest` and `pytest -m network`, report each simulated fund's tracking difference and the chosen spreads (a hard stop like Gate 1), wait for go-ahead.
+
+- [x] Gate 9 run (2026-12-10): 418 offline + 21 network tests pass. Spreads and tracking differences reported in the phase summary and recorded in `settings.yaml`.
 
 ---
 
@@ -587,7 +589,19 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 | AVUV | ~Sep 2019 | FF US small value | 1926 |
 | AVDV | ~Sep 2019 | FF Dev ex-US small value | ~Jul 1990 |
 | VYMI | ~Feb 2016 | FF Dev ex-US big value | ~Jul 1990 |
-| Borrow rate | n/a | FRED DTB3, then the config constant | 1954 |
+| VTI | Jun 2001 | VTSMX (Apr 1992) → FF US market (Mkt-RF + RF) | Jul 1926 |
+| VT | Jun 2008 | 60% VTI chain + 40% VXUS chain, daily rebalanced | Jul 1990 |
+| VXUS | Jan 2011 | VGTSX (Apr 1996) → FF Dev ex-US market | Jul 1990 |
+| VEA | Jul 2007 | VTMGX (Aug 1999) → FF Dev ex-US market | Jul 1990 |
+| VWO | Mar 2005 | VEIEX | May 1994 |
+| BND | Apr 2007 | VBMFX | Dec 1986 |
+| TLT | Jul 2002 | VUSTX | May 1986 |
+| SSO / UPRO | Jun 2006 / Jun 2009 | 2x / 3x simulated VOO chain | Jan 1928 |
+| SH / SPXU | Jun 2006 / Jun 2009 | −1x / −3x simulated VOO chain | Jan 1928 |
+| QLD | Jun 2006 | 2x simulated ^NDX TR | Oct 1985 |
+| PSQ / SQQQ | Jun 2006 / Feb 2010 | −1x / −3x simulated ^NDX TR | Oct 1985 |
+| TMF | Apr 2009 | 3x simulated TLT chain | May 1986 |
+| Borrow rate | n/a | FRED DTB3 (1954), FRED TB3MS monthly (1934), then the config constant | 1934 |
 | Inflation (CPI-U) | n/a | FRED CPIAUCNS, then the config fallback rate (Phase 8) | 1913 |
 
 ## Out of scope (for now)

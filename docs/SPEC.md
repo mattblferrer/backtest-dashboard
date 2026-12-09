@@ -1,6 +1,6 @@
 # Backtest Dashboard: Build Spec
 
-A personal tool for comparing long-term ETF allocations, including leveraged ETFs, under realistic contribution schedules and custom rebalancing rules. It is for exploring ideas, not for giving advice.
+A personal tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under realistic contribution schedules and custom rebalancing rules. It is for exploring ideas, not for giving advice.
 
 ## Why build this instead of using testfol.io / Portfolio Visualizer
 
@@ -9,7 +9,7 @@ Existing tools cover the basics. This one adds:
 2. **Hybrid rule**: buy-only, plus a sell-down only when a fund exceeds a multiple of its target (e.g. TQQQ > 1.5x target weight).
 3. **Rising contribution schedule**: initial lump sum, then a monthly contribution that rises by a fixed step each year.
 4. **Rolling-window distributions across many variants at once**, shown as percentiles, not one start-to-end run.
-5. **Transparent leveraged-ETF simulation** with fee and borrowing-cost assumptions I control.
+5. **Transparent leveraged- and inverse-ETF simulation** with fee and borrowing-cost assumptions I control.
 
 ## Stack
 
@@ -30,7 +30,7 @@ backtest-dashboard/
   config/portfolios.yaml # named allocations
   bt/
     data.py              # download, cache, splice proxies
-    letf.py              # leveraged ETF simulation
+    letf.py              # leveraged and inverse ETF simulation
     engine.py            # portfolio simulation (contributions + rebalancing)
     rules.py             # rebalancing rules
     rolling.py           # rolling-window runner + percentile stats
@@ -48,7 +48,7 @@ backtest-dashboard/
   - TQQQ → simulated 3x ^NDX (see below)
   - AVUV → US small-cap value (Fama-French), AVDV → developed ex-US small value (Fama-French), VYMI → international value or EAFE proxy. Each proxy is a config entry, so I can swap it.
 - Every spliced series records where the proxy ends and the real fund begins, and the UI shows that boundary.
-- **LETF simulation:** daily return = L × index daily return − (expense ratio / 252) − (L − 1) × (borrow rate / 252). Use a short-term rate series for the borrow rate (e.g. 3-month T-bill from FRED), with a config fallback constant.
+- **LETF simulation:** daily return = L × index daily return − (expense ratio / 252) − (L − 1) × (borrow rate / 252). Use a short-term rate series for the borrow rate (e.g. 3-month T-bill from FRED), with a config fallback constant. (Generalized to any L, including inverse funds, in "More funds" below.)
 - **Validation:** from TQQQ's launch (Feb 2010) to today, compare simulated vs. actual TQQQ. Report the annualized tracking difference and plot both. If the gap exceeds about 1%/yr, tune the borrow spread in config.
 
 ## Engine (`bt/engine.py`, `bt/rules.py`)
@@ -61,7 +61,22 @@ backtest-dashboard/
   - `band`: rebalance when any fund drifts beyond an absolute or relative band
   - `buy_only`: route each contribution to the most underweight funds, filling gaps in order; never sell
   - `hybrid`: `buy_only` plus a sell-down to target for any fund above `k × target` (default k = 1.5)
-- Output per run: monthly portfolio value, per-fund weights over time, total contributed, effective leverage over time (sum of weight × leverage factor).
+- Output per run: monthly portfolio value, per-fund weights over time, total contributed, effective leverage over time (sum of weight × leverage factor), and gross exposure (sum of weight × |leverage factor|).
+
+## More funds: unlevered, leveraged and inverse (`config/settings.yaml`, `bt/data.py`, `bt/letf.py`)
+
+- **Funds added**, each with a `label`, leverage factor and `category` (US stocks; international and global stocks; bonds; leveraged; inverse):
+  - Unlevered: VTI, VT, VXUS, VEA, VWO, BND, TLT.
+  - Leveraged: SSO (2× S&P 500), UPRO (3× S&P 500), QLD (2× Nasdaq-100), TMF (3× long Treasuries).
+  - Inverse: SH (−1× S&P 500), SPXU (−3× S&P 500), PSQ (−1× Nasdaq-100), SQQQ (−3× Nasdaq-100).
+  - Adding another fund needs only `settings.yaml` entries.
+- **Proxies for the unlevered funds** prefer the same index's older Vanguard mutual fund on Yahoo, then Ken French: VTI → VTSMX → FF US market; VXUS → VGTSX → FF developed ex-US market; VEA → VTMGX → FF developed ex-US market; VWO → VEIEX (history starts 1994); BND → VBMFX; TLT → VUSTX. The FF market return is `Mkt-RF + RF`.
+- **VT before launch** is a `blend` source: the VTI and VXUS chains mixed 60/40 (config) and rebalanced daily. Like every link, it records its boundary.
+- **Leveraged and inverse simulation**, one formula for any L (negative = inverse): `r = L·r_idx − ER/252 + (1 − L)·T-bill/252 − |1 − L|·spread/252`. For L = 3 this equals the original formula. A leveraged fund pays the T-bill rate on what it borrows; an inverse fund earns it on its collateral. The underlying is a total-return index or a fund's spliced chain (S&P funds use the VOO chain back to 1928; TMF uses the TLT chain). A day's return is floored at −100%, and a wiped-out fund stays at 0.
+- **T-bill rate**: FRED daily `DTB3` (from 1954), with monthly `TB3MS` (from 1934) for earlier dates, then the config fallback.
+- **Validation for every simulated fund**: `python -m bt.letf --validate [FUND|all]` reports each simulated fund vs. the real one since launch. Each fund's `borrow_spread` is calibrated to zero its tracking difference and recorded, with the date, in `settings.yaml`.
+- **Net vs. gross exposure**: effective leverage stays the net Σ weight × leverage, which can fall below 1 or below 0. Gross exposure, Σ weight × |leverage|, is reported alongside (single runs and rolling windows, as peak gross exposure). Holdings still can't go negative: an inverse fund is held long.
+- **UI**: the fund picker is grouped by category and shows each fund's leverage and the year its real data starts. The leverage page shows gross next to net exposure, with a note, when a portfolio holds an inverse fund. The Data page shows a tracking table and charts for every simulated fund, with per-fund cost inputs.
 
 ## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
 
@@ -95,7 +110,7 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
   1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area.
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.
   3. **Leverage drift**: effective leverage over time per rule, highlighting how buy-only lets TQQQ grow.
-  4. **Data check**: spliced series with proxy boundaries, simulated vs. actual TQQQ, and yearly CPI inflation.
+  4. **Data check**: spliced series with proxy boundaries, simulated vs. actual for every leveraged and inverse fund, and yearly CPI inflation.
 - A small footer: "Historical simulation, not a forecast or advice."
 
 ## Tests (`tests/`)

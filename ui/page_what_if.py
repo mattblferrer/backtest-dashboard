@@ -52,8 +52,10 @@ def hint(rule: str) -> str:
 
 
 rows = [dict(name=charts.rule_label(r), hint=hint(r), color=charts.rule_color(r), **sums[r]) for r in sums]
-st.html(charts.results_table_html(rows, ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"],
-                                  real=real))
+table_metrics = ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"]
+if S.has_inverse(weights):  # gross exposure only differs from net leverage with an inverse fund
+    table_metrics.append("peak_gross_leverage")
+st.html(charts.results_table_html(rows, table_metrics, real=real))
 contributed = next(iter(sums.values()))["contributed"]
 st.caption(
     f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(contributed)} in total. Amounts are in "

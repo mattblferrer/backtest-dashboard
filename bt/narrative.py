@@ -75,7 +75,7 @@ def _single_run(variant: str, start, end, sums: dict[str, dict], target_leverage
     best = fv.idxmax()
     text = head + f"{money(fv.min())} to {money(fv.max())}, depending on the rule. {rule_label(best)} finished highest"
     peak = float(rows.loc[best, "peak_leverage"])
-    if target_leverage and target_leverage > 1.0 and peak > target_leverage + 0.1:
+    if target_leverage is not None and target_leverage > 1.0 and peak > target_leverage + 0.1:
         text += f" but let leverage climb to {peak:.2f}× (target {target_leverage:.2f}×)"
     text += "."
 
@@ -113,8 +113,14 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     return text
 
 
-def leverage(variant: str, target: float, frames: dict[str, pd.DataFrame], fund: str, fund_target: float) -> str:
-    """frames: rule name -> single-run frame with effective_leverage and w_<fund> columns."""
+def leverage(
+    variant: str, target: float, frames: dict[str, pd.DataFrame], fund: str, fund_target: float,
+    gross_target: float | None = None,
+) -> str:
+    """frames: rule name -> single-run frame with effective_leverage (and gross_leverage) and w_<fund> columns.
+
+    gross_target is given when the portfolio holds an inverse fund; the text then also covers gross exposure.
+    """
     peaks = pd.Series({r: float(f["effective_leverage"].max()) for r, f in frames.items()})
     hi = peaks.idxmax()
     w_peak = float(frames[hi][f"w_{fund}"].max())
@@ -123,6 +129,10 @@ def leverage(variant: str, target: float, frames: dict[str, pd.DataFrame], fund:
     if len(peaks) > 1:
         lo = peaks.idxmin()
         text += f" {rule_label(lo)} kept it at or below {peaks[lo]:.2f}×."
+    if gross_target is not None:
+        gross = pd.Series({r: float(f["gross_leverage"].max()) for r, f in frames.items()})
+        text += (f" Because it holds an inverse fund, its gross exposure (target {gross_target:.2f}×) is higher than "
+                 f"its net leverage; gross peaked at {gross.max():.2f}× under {rule_label(gross.idxmax())}.")
     return text
 
 
@@ -132,5 +142,5 @@ def tracking(rep, fund: str = "TQQQ") -> str:
     if abs(rep.tracking_difference) < 0.005:
         text += " That's close enough for the simulation to stand in for the years before the fund existed."
     else:
-        text += " Adjust the borrow spread above to close the gap."
+        text += f" Adjust {fund}'s borrow spread above to close the gap."
     return text

@@ -168,11 +168,11 @@ def _fetch_fama_french(dataset: str, column: str) -> pd.Series:
     import pandas_datareader.data as web
 
     tables = web.DataReader(dataset, "famafrench", start="1900-01-01")
-    df = ff_to_decimal(tables[0])  # table 0 = value-weighted returns
+    df = ff_to_decimal(tables[0])  # table 0 = value-weighted returns (or the factors)
     return df[column].dropna().rename(f"{dataset}:{column}")
 
 
-def _fetch_fred(series_id: str, start: str = "1950-01-01", scale: float = 0.01) -> pd.Series:
+def _fetch_fred(series_id: str, start: str = "1900-01-01", scale: float = 0.01) -> pd.Series:
     """FRED series times `scale` (default: annualized percent -> decimal; use 1.0 for index levels)."""
     import pandas_datareader.data as web
 
@@ -200,9 +200,28 @@ def load_fred(series_id: str, refresh: bool = False) -> pd.Series:
     return cached(f"fred_{series_id}", lambda: _fetch_fred(series_id), refresh=refresh)
 
 
+def splice_rates(daily: pd.Series, monthly: pd.Series | None) -> pd.Series:
+    """A daily rate series with an older monthly series under it (decision D17).
+
+    Monthly points (FRED labels each month by its first day) are used only for dates before
+    the daily series begins; forward-filling (`bt.letf.align_rate`) then holds each monthly
+    value through its month.
+    """
+    daily = daily.dropna()
+    if monthly is None or monthly.dropna().empty:
+        return daily
+    monthly = monthly.dropna()
+    older = monthly[monthly.index < daily.index[0]] if len(daily) else monthly
+    return pd.concat([older, daily]).rename(daily.name)
+
+
 def load_borrow_rate(settings: dict | None = None, refresh: bool = False) -> pd.Series:
+    """T-bill rate (annual decimal): daily DTB3, with monthly TB3MS before DTB3 starts (1954)."""
     settings = settings or load_settings()
-    return load_fred(settings["letf"]["borrow_rate"]["fred_series"], refresh=refresh)
+    cfg = settings["letf"]["borrow_rate"]
+    daily = load_fred(cfg["fred_series"], refresh=refresh)
+    monthly = load_fred(cfg["monthly_series"], refresh=refresh) if cfg.get("monthly_series") else None
+    return splice_rates(daily, monthly)
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +308,11 @@ def source_returns(
         dy = src.get("dividend_yield", 0.0) if include_dividends else 0.0
         r = price_to_returns(load_yahoo(src["ticker"], refresh), dy)
     elif kind == "fama_french":
-        r = load_fama_french(src["dataset"], src["column"], refresh)
+        cols = src["columns"] if "columns" in src else [src["column"]]
+        parts = [load_fama_french(src["dataset"], c, refresh) for c in cols]
+        r = parts[0] if len(parts) == 1 else pd.concat(parts, axis=1, join="inner", sort=True).sum(axis=1)
+    elif kind == "blend":
+        r = blend_returns({f: build_fund(f, settings, refresh).returns for f in src["parts"]}, src["parts"])
     elif kind == "letf":
         from bt.letf import simulate_fund  # local import: letf depends on this module
 
@@ -300,6 +323,23 @@ def source_returns(
     if kind != "letf":
         _warn_outliers(key, r)
     return r
+
+
+def blend_returns(parts: dict[str, pd.Series], weights: dict[str, float]) -> pd.Series:
+    """Daily returns of a mix rebalanced to fixed `weights` every day.
+
+    Covers dates where every part has started and none has ended. On a day one part has
+    no data (different exchange calendars) that part counts as unchanged.
+    """
+    total = float(sum(weights.values()))
+    if abs(total - 1.0) > 1e-9:
+        raise ValueError(f"blend weights must sum to 1 (got {total:g})")
+    df = pd.concat({k: parts[k].dropna() for k in weights}, axis=1, sort=True)
+    start = max(parts[k].dropna().index[0] for k in weights)
+    end = min(parts[k].dropna().index[-1] for k in weights)
+    df = df[(df.index >= start) & (df.index <= end)].fillna(0.0)
+    w = pd.Series({k: float(v) for k, v in weights.items()})
+    return (df[w.index] * w).sum(axis=1)
 
 
 def source_price(key: str, settings: dict | None = None, refresh: bool = False) -> pd.Series | None:
@@ -350,6 +390,8 @@ def splice(name: str, links: list[tuple[str, pd.Series]], anchor_price: pd.Serie
         if len(common) == 0:
             raise ValueError(f"{name}: anchor price shares no dates with spliced returns")
         d = common[0]
+        if levels.loc[d] <= 0:
+            raise ValueError(f"{name}: a proxy was wiped out before {d.date()}, so it can't be anchored to the real fund")
         levels = levels * (anchor_price.loc[d] / levels.loc[d])
     else:
         levels = levels * 100.0
@@ -362,6 +404,24 @@ def fund_chain(fund: str, settings: dict | None = None) -> list[str]:
     if not settings.get("use_sp500tr", True):
         chain = [c for c in chain if c != "SP500TR"]
     return chain
+
+
+def cached_first_date(fund: str, settings: dict | None = None) -> pd.Timestamp | None:
+    """First date of a fund's own (real) price history, read from the cache only: never downloads.
+
+    None if the fund's head source isn't a Yahoo ticker or hasn't been cached yet.
+    """
+    settings = settings or load_settings()
+    src = settings["sources"][fund_chain(fund, settings)[0]]
+    if src["type"] != "yahoo":
+        return None
+    path = _cache_file(f"yahoo_{src['ticker']}", cache_dir(settings))
+    if not path.exists():
+        return None
+    try:
+        return _read_series(path).index[0]
+    except Exception:  # partly written or locked file: just leave the date out
+        return None
 
 
 def build_fund(fund: str, settings: dict | None = None, refresh: bool = False) -> SplicedSeries:

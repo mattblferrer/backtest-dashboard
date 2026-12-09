@@ -16,9 +16,9 @@ import streamlit as st
 from bt import charts, glossary
 from bt import portfolios as pf
 from bt.config import cache_dir, load_portfolios, load_settings
-from bt.data import build_fund
+from bt.data import build_fund, cached_first_date
 from bt.engine import ContributionSchedule, daily_path, load_market, month_end_label, run_single
-from bt.letf import actual_returns, simulate_fund, tracking_report
+from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
 from bt.rolling import crash_overlap, run_rolling
 from bt.rules import make_rule
@@ -27,11 +27,13 @@ SETTINGS = load_settings()
 FUND_ORDER = list(SETTINGS["funds"])
 FUND_LABELS = {f: spec.get("label", f) for f, spec in SETTINGS["funds"].items()}
 LEVERAGE = {f: float(spec.get("leverage", 1)) for f, spec in SETTINGS["funds"].items()}
+CATEGORIES = list(SETTINGS["categories"])
+FUND_CATEGORY = {f: spec["category"] for f, spec in SETTINGS["funds"].items()}
+LETF_FUNDS = letf_funds(SETTINGS)  # funds with a simulated history (leveraged and inverse)
 DEFAULTS = SETTINGS["defaults"]
 CSS = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
 
 _RD = DEFAULTS["rules"]
-_TQ = SETTINGS["letf"]["TQQQ"]
 FREQS = ["monthly", "quarterly", "yearly"]
 
 # Inputs that several pages share. They live in session state under these keys and are
@@ -49,9 +51,10 @@ PERSISTED = {
     "start": dt.date(1996, 12, 31),
     "horizon": 20,
     "window_years": int(DEFAULTS["window_years"][0]),
-    "letf_er": round(_TQ["expense_ratio"] * 100, 4),
-    "letf_spread": round(_TQ["borrow_spread"] * 100, 4),
     "letf_fallback": round(SETTINGS["letf"]["borrow_rate"]["fallback"] * 100, 4),
+    # one expense ratio and borrow spread per simulated fund, in percent
+    **{f"letf_er::{f}": round(SETTINGS["letf"][f]["expense_ratio"] * 100, 4) for f in LETF_FUNDS},
+    **{f"letf_spread::{f}": round(SETTINGS["letf"][f].get("borrow_spread", 0.0) * 100, 4) for f in LETF_FUNDS},
 }
 
 
@@ -79,7 +82,46 @@ def variant_order() -> list[str]:
 
 
 def is_leveraged(weights: dict[str, float]) -> bool:
-    return any(LEVERAGE.get(f, 1.0) > 1 for f in weights)
+    """Holds a leveraged or an inverse fund (any leverage other than 1×)."""
+    return any(LEVERAGE.get(f, 1.0) != 1 for f in weights)
+
+
+def has_inverse(weights: dict[str, float]) -> bool:
+    return any(LEVERAGE.get(f, 1.0) < 0 for f in weights)
+
+
+def gross_exposure(weights: dict[str, float]) -> float:
+    """Σ weight × |leverage| (equals effective leverage when nothing is inverse)."""
+    return pf.effective_leverage(weights, {f: abs(v) for f, v in LEVERAGE.items()})
+
+
+def fund_badge(fund: str) -> str:
+    """Markdown badge for a fund's leverage: orange for leveraged, violet for inverse, nothing for 1×."""
+    lev = LEVERAGE.get(fund, 1.0)
+    if lev == 1:
+        return ""
+    return f" :{'violet' if lev < 0 else 'orange'}-badge[{lev:g}×]"
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def fund_first_dates(stamp: float) -> dict[str, pd.Timestamp | None]:
+    """Each fund's first date of real (not proxy) history, from cached data only."""
+    return {f: cached_first_date(f, SETTINGS) for f in FUND_ORDER}
+
+
+def fund_option_label(fund: str) -> str:
+    """'TLT: Long-term (20+ year) US Treasuries · real data from 2002' (leverage in the label already)."""
+    first = fund_first_dates(data_stamp()).get(fund)
+    since = f" · real data from {first:%Y}" if first is not None else ""
+    lev = LEVERAGE.get(fund, 1.0)
+    lev_note = f" · {lev:g}×" if lev != 1 and f"{abs(lev):g}×" not in FUND_LABELS.get(fund, "") else ""
+    return f"{fund}: {FUND_LABELS.get(fund, '')}{lev_note}{since}"
+
+
+def funds_by_category(funds) -> list[str]:
+    """`funds` in category order (config order within a category)."""
+    rank = {c: i for i, c in enumerate(CATEGORIES)}
+    return sorted(funds, key=lambda f: (rank.get(FUND_CATEGORY.get(f), len(rank)), FUND_ORDER.index(f)))
 
 
 def broken_portfolios_note() -> None:
@@ -99,9 +141,11 @@ def weights_key(weights: dict[str, float]) -> tuple:
 # ---------------------------------------------------------------------------
 # Inputs read by several pages
 # ---------------------------------------------------------------------------
-def letf_key() -> tuple[float, float, float]:
+def letf_key() -> tuple:
+    """Every simulated fund's (fund, expense ratio, spread) plus the fallback rate: part of every cache key."""
     s = st.session_state
-    return (s["letf_er"] / 100, s["letf_spread"] / 100, s["letf_fallback"] / 100)
+    per_fund = tuple((f, s[f"letf_er::{f}"] / 100, s[f"letf_spread::{f}"] / 100) for f in LETF_FUNDS)
+    return (per_fund, s["letf_fallback"] / 100)
 
 
 def real_mode() -> bool:
@@ -154,10 +198,12 @@ def rule_name(spec: tuple) -> str:
 # ---------------------------------------------------------------------------
 # Cached computation
 # ---------------------------------------------------------------------------
-def letf_settings(er: float, spread: float, fallback: float) -> dict:
+def letf_settings(per_fund: tuple, fallback: float) -> dict:
+    """Settings with the sidebar's LETF assumptions applied (see `letf_key`)."""
     s = copy.deepcopy(SETTINGS)
-    s["letf"]["TQQQ"]["expense_ratio"] = er
-    s["letf"]["TQQQ"]["borrow_spread"] = spread
+    for fund, er, spread in per_fund:
+        s["letf"][fund]["expense_ratio"] = er
+        s["letf"][fund]["borrow_spread"] = spread
     s["letf"]["borrow_rate"]["fallback"] = fallback
     return s
 
@@ -182,12 +228,11 @@ def get_spliced(fund: str, letf: tuple, stamp: float):
     return build_fund(fund, letf_settings(*letf))
 
 
-@st.cache_data(show_spinner="Checking the TQQQ simulation…", max_entries=4)
-def get_tracking(letf: tuple, stamp: float):
+@st.cache_data(show_spinner="Checking the simulated funds against the real ones…", max_entries=4)
+def get_tracking(letf: tuple, stamp: float) -> dict:
+    """fund -> TrackingReport (simulated vs. real since launch) for every simulated fund."""
     s = letf_settings(*letf)
-    sim = simulate_fund("TQQQ", s)
-    act = actual_returns("TQQQ", s)
-    return tracking_report(sim[sim.index >= act.index[0]], act)
+    return {f: validate_letf(f, s) for f in LETF_FUNDS}
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
@@ -336,5 +381,9 @@ def mix_summary(weights: dict[str, float]) -> None:
     st.html(charts.mix_bar_html(weights, FUND_ORDER, FUND_LABELS))
     lev = pf.effective_leverage(weights, LEVERAGE)
     t = glossary.TERMS["effective_leverage"]
-    st.html(f'<p class="ep-meta">{charts.term_html(t.label, t.help)} '
-            f'<span class="ep-num ep-big">{lev:.2f}×</span></p>')
+    html = f'{charts.term_html(t.label, t.help)} <span class="ep-num ep-big">{lev:.2f}×</span>'
+    if has_inverse(weights):
+        g = glossary.TERMS["gross_exposure"]
+        html += (f' &nbsp;&nbsp; {charts.term_html(g.label, g.help)} '
+                 f'<span class="ep-num ep-big">{gross_exposure(weights):.2f}×</span>')
+    st.html(f'<p class="ep-meta">{html}</p>')

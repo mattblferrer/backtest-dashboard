@@ -16,8 +16,14 @@ from bt.glossary import RULE_NAMES, dollars, metric
 
 # Categorical palette ("Engineering paper"), fixed order. Every color has at least 3:1
 # contrast on both the paper surface (#F6F9F9) and the blueprint dark surface (#10242C),
-# so charts need no separate light/dark colors.
-SERIES = ["#2E86AB", "#CC6A1F", "#3A925A", "#8A6ACD", "#D0607F", "#9E7C16", "#238F88", "#D2513F"]
+# so charts need no separate light/dark colors. The first 8 are the hand-picked originals
+# (rules use slots 0-4); the rest give every configured fund its own slot. They were chosen
+# greedily for the largest OKLab distance from the colors before them, inside the contrast band.
+SERIES = [
+    "#2E86AB", "#CC6A1F", "#3A925A", "#8A6ACD", "#D0607F", "#9E7C16", "#238F88", "#D2513F",
+    "#206CE7", "#D25BCB", "#946283", "#C63895", "#6D734A", "#2C90E8", "#AB77AE", "#AC47C2",
+    "#A46041", "#AF6AF2", "#B87A6F", "#6774FC", "#6B6FA3", "#519C03",
+]
 NEUTRAL = "#8c8c8c"  # mid-gray: legible on light and dark surfaces
 GRID = "rgba(46,134,171,0.20)"  # drafting-blue gridlines
 AXIS = "rgba(46,134,171,0.50)"
@@ -172,13 +178,25 @@ def weights_area(frame: pd.DataFrame, funds: list[str], fund_order: list[str], r
     return fig
 
 
-def leverage_chart(frames: dict[str, pd.DataFrame], target: float) -> go.Figure:
+def leverage_chart(frames: dict[str, pd.DataFrame], target: float, gross_target: float | None = None) -> go.Figure:
+    """Net effective leverage per rule. With `gross_target` (portfolios holding an inverse fund),
+    gross exposure is drawn too, dotted, on the same axis."""
     fig = go.Figure()
     for rule, f in frames.items():
-        fig.add_trace(_line(f.index, f["effective_leverage"], rule_label(rule), rule_color(rule), hover="%{y:.2f}×"))
+        fig.add_trace(_line(f.index, f["effective_leverage"], rule_label(rule), rule_color(rule), hover="%{y:.2f}×",
+                            legendgroup=rule))
+        if gross_target is not None:
+            fig.add_trace(_line(f.index, f["gross_leverage"], f"{rule_label(rule)}, gross", rule_color(rule),
+                                dash="dot", width=1.5, hover="%{y:.2f}×", legendgroup=rule))
     fig.add_hline(y=target, line=dict(color=NEUTRAL, width=1, dash="dash"),
                   annotation_text=f"target {target:.2f}×", annotation_position="bottom right")
-    _layout(fig, "Effective leverage (Σ weight × leverage)", "Leverage", height=380)
+    title = "Effective leverage (Σ weight × leverage)"
+    if gross_target is not None:
+        fig.add_hline(y=gross_target, line=dict(color=NEUTRAL, width=1, dash="dot"),
+                      annotation_text=f"gross target {gross_target:.2f}×", annotation_position="top right")
+        title = "Net leverage (solid) and gross exposure (dotted)"
+        fig.add_hline(y=0, line=dict(color=AXIS, width=1))
+    _layout(fig, title, "Leverage", height=380)
     fig.update_yaxes(ticksuffix="×")
     return fig
 
@@ -266,19 +284,21 @@ def median_vs_p5_scatter(
     return fig
 
 
-def peak_leverage_box(results: pd.DataFrame, variant: str) -> go.Figure:
+def peak_leverage_box(results: pd.DataFrame, variant: str, metric_key: str = "peak_leverage") -> go.Figure:
+    """Spread of peak net leverage (or `peak_gross_leverage`) across windows, one box per rule."""
     sub = results[results["variant"] == variant]
     fig = go.Figure()
     for rule in sub["rule"].drop_duplicates():
         r = sub[sub["rule"] == rule]
         fig.add_trace(
             go.Box(
-                y=r["peak_leverage"], name=rule_label(rule), marker_color=rule_color(rule), boxpoints=False,
+                y=r[metric_key], name=rule_label(rule), marker_color=rule_color(rule), boxpoints=False,
                 line=dict(width=1.5), hovertemplate="%{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
-    _layout(fig, f"Peak effective leverage across rolling windows - {variant}", "Peak leverage",
-            height=360, unified=False)
+    what = "gross exposure" if metric_key == "peak_gross_leverage" else "effective leverage"
+    _layout(fig, f"Peak {what} across rolling windows - {variant}", "Peak gross" if "gross" in metric_key
+            else "Peak leverage", height=360, unified=False)
     fig.update_layout(showlegend=False)
     fig.update_yaxes(ticksuffix="×")
     return fig
@@ -311,12 +331,13 @@ def spliced_chart(s: SplicedSeries) -> go.Figure:
     return fig
 
 
-def tracking_chart(report) -> go.Figure:
+def tracking_chart(report, fund: str | None = None) -> go.Figure:
     """Simulated vs. actual growth of $1 (log), single axis."""
     fig = go.Figure()
     fig.add_trace(_line(report.actual_level.index, report.actual_level, "Actual", SERIES[0], hover="%{y:,.2f}"))
     fig.add_trace(_line(report.sim_level.index, report.sim_level, "Simulated", SERIES[1], dash="dot", hover="%{y:,.2f}"))
-    _layout(fig, "Growth of $1: simulated vs. actual (log scale)", "Growth of $1", height=400)
+    _layout(fig, f"{fund + ' growth' if fund else 'Growth'} of $1: simulated vs. actual (log scale)", "Growth of $1",
+            height=400)
     _set_log_axis(fig, [report.actual_level, report.sim_level], lambda v: f"${v:g}")
     return fig
 
@@ -391,6 +412,7 @@ FORMATTERS = {
     "max_drawdown": lambda x: f"{x:.0%}",
     "max_drawdown_monthly": lambda x: f"{x:.0%}",
     "peak_leverage": lambda x: f"{x:.2f}×",
+    "peak_gross_leverage": lambda x: f"{x:.2f}×",
 }
 
 

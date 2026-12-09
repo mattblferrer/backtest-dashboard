@@ -140,19 +140,22 @@ for fund in list(weights):
     if key not in st.session_state:
         st.session_state[key] = float(weights[fund])
     row = st.columns([1, 3.2, 1.4, 0.5], vertical_alignment="center")
-    lev = S.LEVERAGE.get(fund, 1.0)
-    row[0].markdown(f"**{fund}**" + (f" :orange-badge[{lev:g}×]" if lev > 1 else ""))
+    row[0].markdown(f"**{fund}**" + S.fund_badge(fund))
     row[1].markdown(S.FUND_LABELS.get(fund, ""))
     row[2].number_input(f"{fund} weight (%)", 0.0, 100.0, step=0.5, format="%.2f", key=key,
                         label_visibility="collapsed", on_change=on_weight, args=(name, fund))
     row[3].button("", icon=":material/close:", key=f"rm::{name}::{fund}", help=f"Remove {fund}",
                   on_click=remove_fund, args=(name, fund))
 
-remaining = [f for f in S.FUND_ORDER if f not in weights]
+remaining = S.funds_by_category(f for f in S.FUND_ORDER if f not in weights)
 if remaining:
     st.selectbox("Add a fund", remaining, index=None, key="add_fund", placeholder="Choose a fund to add",
-                 format_func=lambda f: f"{f}: {S.FUND_LABELS.get(f, '')}", on_change=add_fund, args=(name,),
-                 help="New funds start with whatever is left to reach 100%.")
+                 format_func=lambda f: f"{S.FUND_CATEGORY[f]} · {S.fund_option_label(f)}", on_change=add_fund,
+                 args=(name,), help="Grouped by category. New funds start with whatever is left to reach 100%. "
+                                    "Before a fund's real data starts, a proxy stands in (see Data and assumptions).")
+if any(S.LEVERAGE.get(f, 1.0) < 0 for f in weights):
+    t = glossary.TERMS["inverse_fund"]
+    st.caption(f"**{t.label}**: {t.help} {glossary.TERMS['daily_reset'].help}")
 
 total = pf.total(weights)
 if problems:
@@ -182,16 +185,33 @@ else:
 if err := st.session_state.pop("save_error", None):
     st.error(err, icon=":material/error:")
 
+with st.expander("All available funds", icon=":material/list:"):
+    first = S.fund_first_dates(S.data_stamp())
+    funds_table = pd.DataFrame(
+        [{"Fund": f, "Category": S.FUND_CATEGORY[f], "What it is": S.FUND_LABELS[f], "Leverage": S.LEVERAGE[f],
+          "Real data from": first.get(f)} for f in S.funds_by_category(S.FUND_ORDER)]
+    )
+    st.dataframe(funds_table, width="stretch", hide_index=True, column_config={
+        "Leverage": st.column_config.NumberColumn(format="%g×", help=glossary.TERMS["effective_leverage"].help),
+        "Real data from": st.column_config.DateColumn(
+            format="YYYY-MM-DD", help="The fund's own price history. Before this date a proxy stands in."),
+    })
+    st.caption(glossary.TERMS["daily_reset"].help)
+
 st.subheader("All portfolios")
 used = [f for f in S.FUND_ORDER if any(f in w for w in P.values())]
 table = pd.DataFrame(
     [{**{f: w.get(f) for f in used}, "Total": pf.total(w),
-      "Effective leverage": pf.effective_leverage(w, S.LEVERAGE) if w else None} for w in P.values()],
+      "Effective leverage": pf.effective_leverage(w, S.LEVERAGE) if w else None,
+      "Gross exposure": S.gross_exposure(w) if w else None} for w in P.values()],
     index=pd.Index(list(P), name="Portfolio"),
 )
+if not any(S.has_inverse(w) for w in P.values()):
+    table = table.drop(columns="Gross exposure")  # equals effective leverage when nothing is inverse
 config = {f: st.column_config.NumberColumn(f, help=S.FUND_LABELS.get(f), format="%.2f%%") for f in used}
 config["Total"] = st.column_config.NumberColumn(format="%.2f%%", help="Should be exactly 100%.")
 config["Effective leverage"] = st.column_config.NumberColumn(
     format="%.2f×", help=glossary.TERMS["effective_leverage"].help
 )
+config["Gross exposure"] = st.column_config.NumberColumn(format="%.2f×", help=glossary.TERMS["gross_exposure"].help)
 st.dataframe(table, width="stretch", column_config=config, height=35 * (len(table) + 1) + 3)

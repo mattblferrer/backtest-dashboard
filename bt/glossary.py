@@ -35,14 +35,37 @@ METRICS: dict[str, Term] = {
     "peak_leverage": Term(
         "Peak leverage",
         "Highest effective leverage at any month-end. Effective leverage is the sum of each fund's "
-        "weight times its leverage, so a 3× fund counts three times.",
+        "weight times its leverage, so a 3× fund counts three times and a −1× inverse fund counts minus once.",
+    ),
+    "peak_gross_leverage": Term(
+        "Peak gross exposure",
+        "Highest gross exposure at any month-end: each fund's weight times the size of its leverage, ignoring "
+        "direction, so long and inverse funds both add to it.",
     ),
 }
 
 TERMS: dict[str, Term] = {
     "effective_leverage": Term(
         "Effective leverage",
-        "Sum of each fund's weight times its leverage. 15% in a 3× fund plus 85% unlevered is 1.30×.",
+        "Sum of each fund's weight times its leverage. 15% in a 3× fund plus 85% unlevered is 1.30×. "
+        "Inverse funds count negative, so this is net exposure and can fall below 1× or below 0×.",
+    ),
+    "gross_exposure": Term(
+        "Gross exposure",
+        "Sum of each fund's weight times the size of its leverage, ignoring direction. 80% in an "
+        "S&P 500 fund plus 20% in a −1× inverse fund is 0.60× net but 1.00× gross. Same as effective "
+        "leverage when no fund is inverse.",
+    ),
+    "inverse_fund": Term(
+        "Inverse fund",
+        "A fund that aims to return a negative multiple (−1× or −3×) of an index each day, so it rises when "
+        "the index falls. You hold it like any other fund: it can lose at most what you put in.",
+    ),
+    "daily_reset": Term(
+        "Daily-reset decay",
+        "Leveraged and inverse funds reset their leverage every day, so over longer periods they don't "
+        "return the stated multiple of the index. In choppy markets the compounding works against them: "
+        "an index that goes +10% then −10% ends down 1%, while a 3× fund ends down 9%.",
     ),
     "window": Term(
         "Rolling window",
@@ -74,11 +97,13 @@ TERMS: dict[str, Term] = {
     "expense_ratio": Term("Expense ratio", "The fund's yearly fee, taken out daily."),
     "borrow_spread": Term(
         "Borrow spread",
-        "Extra yearly cost of the fund's leverage on top of the 3-month T-bill rate.",
+        "Extra yearly cost of the fund's leverage on top of the 3-month T-bill rate, charged on |1 − L| of "
+        "the fund (2× for a 3× fund, 4× for a −3× inverse fund). Calibrated per fund against its real history.",
     ),
     "borrow_fallback": Term(
         "Fallback borrow rate",
-        "T-bill rate used for dates the FRED DTB3 series doesn't cover.",
+        "T-bill rate used for dates no FRED series covers (before 1934). Daily DTB3 starts in 1954; monthly "
+        "TB3MS fills 1934–1953.",
     ),
     "log_scale": Term("Log scale", "Equal distances mean equal percentage changes, so early years stay readable."),
     "nominal": Term(
