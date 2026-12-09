@@ -19,10 +19,34 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 | D5 | What is max drawdown measured on? | The time-weighted unit index (NAV per unit), so contributions don't hide losses. Value-based drawdown is also shown in the single-run tab. |
 | D6 | How is the contribution step counted? | Monthly amount in year *y* (0-indexed) = `monthly + y × step`. Steps happen on each anniversary of the start date. |
 | D7 | Which windows count for a variant? | Only start dates where all of its funds (spliced) have data for the full window. Each variant has its own window count, and the UI shows it. |
-| D8 | Are dollars nominal or real? | Nominal. CPI adjustment is a possible later add-on, not in scope. |
+| D8 | Are dollars nominal or real? | Nominal by default. A real (CPI-adjusted) mode is added in Phase 8; see D12–D14. |
 | D9 | How is the S&P 500 total return built before SPY? | Chain VOO → SPY → `^SP500TR` (from 1988) → `^GSPC` + config dividend yield. This is a small extension of the spec. Set `use_sp500tr: false` to follow the spec literally. |
 | D10 | What proxy does VYMI use? | Ken French Developed ex-US **big-value** (`BIG HiBM`). Swappable in config. |
 | D11 | When does `calendar` rebalance? | On start-date anniversaries (every 1, 3 or 12 steps), not on calendar quarter or year ends, so every rolling start date is treated the same. *(Added in Phase 2.)* |
+
+### Decisions for Phases 8–14 (confirm or change before each phase starts)
+
+| # | Question | Recommended default |
+|---|----------|---------------------|
+| D12 | Which inflation series? | FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913). FRED labels each month by its first day; the value for month M is used for M's month-end label. Trailing months not yet published are filled at `inflation.fallback` (2.5%/yr) and flagged in the UI. |
+| D13 | What does "real" mean? | Real mode deflates every monthly return by that month's CPI change *before* the engine runs, so the engine and rules don't change. The plan's amounts are then read as constant purchasing power at the start date: in nominal terms, contributions and the yearly step rise with inflation. Results are in **start-date dollars**. Nominal mode is unchanged and stays the default. |
+| D14 | How is inflation applied within a month (for daily drawdowns)? | Each month's inflation is spread evenly (geometrically) across that month's trading days. |
+| D15 | Which funds are added? | Unlevered: VTI, VT, VXUS, VEA, VWO, BND, TLT. Leveraged long: SSO (2× S&P 500), UPRO (3× S&P 500), QLD (2× Nasdaq-100), TMF (3× long Treasury). Inverse: SH (−1× S&P 500), SPXU (−3× S&P 500), PSQ (−1× Nasdaq-100), SQQQ (−3× Nasdaq-100). Adding another fund later should only need a `settings.yaml` entry. |
+| D16 | What are the proxies for the new unlevered funds? | Prefer the same index's older Vanguard mutual fund from Yahoo (adjusted close includes distributions), then Ken French: VTI → VTSMX → FF US market (`Mkt-RF + RF`, 1926). VXUS → VGTSX → FF Developed ex-US market (1990). VEA → VDMIX/VTMGX → FF Developed ex-US market. VWO → VEIEX (1994; no daily FF emerging-markets data, so its history starts there). BND → VBMFX (1986). TLT → VUSTX (1986). VT → a daily-rebalanced blend of the VTI and VXUS chains at fixed weights from config (60/40), before VT's own data. All of these are config entries and swappable. |
+| D17 | How are leveraged and inverse funds simulated before launch? | One generalized formula for any L (negative = inverse): `r = L·r_idx − ER/252 + (1 − L)·borrow/252 − |1 − L|·spread/252`. For L = 3 this equals the current TQQQ formula. The underlying is the total-return index (an inverse fund pays the dividends on its short). Each fund gets its own `borrow_spread`, calibrated against its real history like TQQQ in Phase 1. A day's simulated return is floored at −100% (the fund is wiped out and stays at 0). The S&P funds use the VOO chain as the underlying (back to 1928); TMF uses the TLT chain. Before DTB3 (1954) the borrow rate comes from FRED `TB3MS` (monthly, from 1934), then the config fallback. |
+| D18 | What does "effective leverage" mean with inverse funds? | It stays the net figure Σ weightᵢ × leverageᵢ, which can now drop below 1 or below 0. The leverage page also shows gross exposure, Σ weightᵢ × \|leverageᵢ\|. Holdings still can't go negative: an inverse fund is held long. |
+| D19 | What is the trading-cost model? | A proportional cost per dollar traded, on buys and sells: `c_i = commission_bps + half_spread_bps_i`. Constant over time and also applied in proxy periods. Starting values in `settings.yaml`: commission 0, half-spread 0.5 bp for the large, liquid funds (VOO, VTI, QQQ, etc.) and 3 bp for the smaller ones (AVUV, AVDV, VYMI, the leveraged and inverse funds). Check these against current quotes and record the date checked. |
+| D20 | How are costs paid? | The rule computes trades ignoring costs. The engine then scales the buys down so that buys plus costs equal the contribution plus net sale proceeds. Rules keep their sign guarantees (`buy_only` still never sells). Costs lower holdings and NAV; they are not an investor cash flow. |
+| D21 | How is a withdrawal phase laid out? | A plan has accumulation years, then withdrawal years (either may be 0). Contributions stop when withdrawals begin. The rolling window length is the sum of both. Withdrawals are taken monthly at the step, in place of the contribution. |
+| D22 | How big are withdrawals? | Two strategies. `fixed_rate` (default 4%): x% of the value when withdrawals start, then that dollar amount raised by CPI on each anniversary (the "4% rule"; needs Phase 8 CPI in both modes). `percent_of_value`: x%/yr of the value at the last anniversary, paid in 12 parts. |
+| D23 | How does each rule sell for a withdrawal? | `none`: pro-rata to current holdings. `calendar` / `band`: full rebalance to target on the reduced total when due or breached, otherwise pro-rata. `buy_only` becomes sell-only: a reverse water-fill that sells the most overweight fund first and never buys. `hybrid`: its `k × target` sells first, then the reverse water-fill. With costs, sales are grossed up so the net equals the withdrawal. |
+| D24 | What happens when a portfolio runs out? | The withdrawal takes whatever is left, the run is marked depleted, and its depletion month is recorded. Value stays 0, NAV is frozen, and weights are NaN after depletion. The weights-sum-to-1 invariant applies to live runs only. |
+| D25 | When in the month do contributions happen? | `month_end` (current behaviour, default) or day N (1–28): the step is the first trading day on or after day N. The whole step moves (returns → contribution → rule), so there are still 12 steps a year and calendar anniversaries still count steps. Semi-monthly or bi-weekly schedules are not included. |
+| D26 | Which account types? | `tax_deferred` (default: no tax, identical to the current results) or `taxable`. |
+| D27 | How are taxable accounts taxed? | Dividends: a monthly drag of `dividend_yield_i × dividend_rate / 12`, using a per-fund `dividend_yield` from config (default rate 15%). Realized gains: average-cost basis per fund, one `capital_gains_rate` (default 15%), net losses carried forward. Tax is paid on each anniversary by selling (the D23 withdrawal path); the gain realized by that sale is taxed the following year. The final value is shown both before and after a full-liquidation tax. |
+| D28 | Is tax on real or nominal gains? | Nominal, as in law. In real mode the cost basis is deflated each month, so inflation raises taxable gains. |
+| D29 | How does Monte Carlo generate futures? | A stationary block bootstrap (mean block 12 months) of whole historical months, sampled jointly across funds and CPI, so cross-fund correlation and the inflation link are kept. The sample pool is the months where every fund in the portfolio has data. Sampling whole months reuses their daily paths, so drawdowns stay daily. |
+| D30 | How many paths, and how is the page labelled? | 2,000 paths by default, with a fixed seed from config for repeatable results. Same metrics and percentiles as the rolling page, plus a fan chart. Labelled "Resampled history, not a forecast." |
 
 ---
 
@@ -325,6 +349,231 @@ Chosen with the user from three HTML mockups: pages by question, a portfolio bui
 
 ---
 
+## Phases 8–14: overview
+
+Order and reasons:
+
+1. **Phase 8, inflation** comes first (as requested). Withdrawals (CPI-indexed amounts), taxes (nominal basis in real mode) and Monte Carlo (CPI sampled with returns) all build on it.
+2. **Phase 9, more funds** is mostly data work, but inverse funds bring negative leverage. That should be in place before costs, taxes and Monte Carlo are built on the fund list.
+3. **Phase 10, trading costs and bid/ask spreads** share one engine hook (the trade step).
+4. **Phase 11, withdrawals** adds the selling path that taxes reuse.
+5. **Phase 12, contribution timing within the month** changes how steps are dated. It's independent, so it can move.
+6. **Phase 13, taxes** needs costs, withdrawals and inflation.
+7. **Phase 14, Monte Carlo** comes last so it picks up every feature above through the shared engine.
+
+Every phase starts by updating `docs/SPEC.md` for its feature and ends by updating the README's assumptions list and any `CLAUDE.md` convention it changes. Each new feature has an "off" setting that reproduces the previous results exactly, and that equivalence is tested. All new assumptions go in `config/settings.yaml`.
+
+---
+
+## Phase 8: Inflation adjustment (real dollars)
+
+### 8a. Data (`bt/data.py`)
+- [ ] `settings.yaml`: `inflation: {fred_series: CPIAUCNS, fallback: 0.025}` (D12)
+- [ ] `load_cpi()`: cached like DTB3. Map FRED's month-start labels to month-end labels with `month_end_label`.
+- [ ] `monthly_inflation(cpi, index)`: monthly CPI change on the engine's month-end index. Fill unpublished trailing months at the fallback rate and return which months were filled.
+- [ ] `python -m bt.data --refresh` also downloads and reports CPI
+
+### 8b. Real returns (`bt/engine.py`, `bt/rolling.py`)
+- [ ] `MarketData` gains an `inflation` series and a `real()` method that returns a deflated copy: monthly `(1 + r) / (1 + π) − 1`, and daily returns deflated by `(1 + π_m)^(1/n_days)` (D13, D14)
+- [ ] The LETF simulation keeps using nominal borrow rates: deflation happens after the fund returns are built
+- [ ] Valid start dates don't change (CPI starts in 1913, before every fund)
+- [ ] The rolling runner and `run_single` accept `real: bool` and pass it through. The engine and rules don't change.
+
+### 8c. UI
+- [ ] "Your plan" sidebar: a Nominal / Real (start-date dollars) toggle, added to `ui.state.PERSISTED` and to every cache key
+- [ ] Axis titles, table captions and metric labels say which kind of dollars they show
+- [ ] `bt/glossary.py`: "Real (inflation-adjusted)", "CPI", "Start-date dollars"
+- [ ] `bt/narrative.py`: in real mode, the takeaway says so and quotes the window's cumulative inflation
+- [ ] Data and assumptions page: CPI chart with yearly inflation, plus a note listing any fallback-filled months
+
+### 8d. Tests
+- [ ] Zero inflation: real results equal nominal results exactly (single run and rolling)
+- [ ] An asset whose return equals inflation every month has a flat real NAV
+- [ ] Constant series: real IRR = (1 + nominal IRR) / (1 + π) − 1
+- [ ] FRED month-start labels map to the right month-end labels
+- [ ] Unpublished trailing months are filled at the fallback rate and flagged
+- [ ] Deflated daily returns compound to the deflated monthly return
+- [ ] Network: `CPIAUCNS` downloads and starts in 1913-01
+
+**Gate 8:** run `pytest` and `pytest -m network`, report real vs. nominal median outcomes for the example portfolios, wait for go-ahead.
+
+---
+
+## Phase 9: More funds (unlevered, leveraged and inverse)
+
+### 9a. Data and proxies (`config/settings.yaml`, `bt/data.py`)
+- [ ] Add the D15 funds with labels, leverage factors and a `category` (US stocks, international stocks, bonds, leveraged, inverse)
+- [ ] Add the D16 proxy chains. Check each mutual fund ticker on Yahoo and each FF dataset and column name with `get_available_datasets()`, and record the real first dates.
+- [ ] FF market proxies: build the market return as `Mkt-RF + RF` (both in percent, so divide by 100)
+- [ ] VT before launch: a new `blend` source type that combines other chains' daily returns at fixed config weights (daily rebalanced). It records a boundary like any other link.
+- [ ] Borrow rate before 1954: splice FRED `TB3MS` (monthly, forward-filled to daily) under DTB3, then the fallback (D17)
+
+### 9b. Generalized LETF simulation (`bt/letf.py`)
+- [ ] Generalize `simulate_letf` to any L with the D17 formula. TQQQ's history must not change (regression test).
+- [ ] Floor daily returns at −100%. Once a simulated fund hits 0 it stays at 0.
+- [ ] `letf` config: one entry per leveraged or inverse fund (underlying chain, leverage, expense ratio, `borrow_spread`)
+- [ ] Generalize `validate_tqqq` to `validate_letf(fund)` and the CLI to `python -m bt.letf --validate [FUND|all]`
+- [ ] Calibrate each fund's `borrow_spread` to zero its tracking difference since launch. Record each value, the date and the reason in `settings.yaml`.
+
+### 9c. Engine and UI
+- [ ] Effective leverage can now be negative. Add gross exposure (D18) to `RunResult` and to the rolling results.
+- [ ] Check every rule with a negative-leverage fund in the mix. Holdings stay non-negative, since inverse funds are held long.
+- [ ] Portfolio builder: fund picker grouped by category, with each fund's label, leverage and first real date
+- [ ] Leverage page: gross exposure next to net, and a note when a portfolio has inverse funds
+- [ ] Data and assumptions page: tracking table and charts for every simulated fund, not just TQQQ
+- [ ] Add a color for every new fund to the `SERIES` palette. Keep the ≥3:1 contrast test passing on both surfaces.
+- [ ] Glossary: "Inverse fund", "Gross exposure", and a short note on daily-reset decay
+- [ ] Add the new funds to the data availability table at the end of this plan, with the dates actually observed
+
+### 9d. Tests
+- [ ] L = −1 with zero costs gives exactly the negative of the index return
+- [ ] The generalized formula equals the old one for L = 3
+- [ ] The −100% floor holds, and a wiped-out fund stays at 0
+- [ ] The blend source equals the weighted sum of its parts each day
+- [ ] The TB3MS splice fills only dates before DTB3 begins
+- [ ] Net and gross effective leverage are correct on a portfolio with an inverse fund
+- [ ] Rule property tests rerun with negative leverage factors in the mix
+- [ ] Network: each new fund's chain downloads and splices, and each simulated fund tracks its real fund within ~1%/yr after calibration
+
+**Gate 9:** run `pytest` and `pytest -m network`, report each simulated fund's tracking difference and the chosen spreads (a hard stop like Gate 1), wait for go-ahead.
+
+---
+
+## Phase 10: Trading costs and bid/ask spreads
+
+### 10a. Model (`config/settings.yaml`, `bt/engine.py`)
+- [ ] `costs: {commission_bps: 0, half_spread_bps: {VOO: 0.5, ...}}` with the D19 starting values and the date they were checked
+- [ ] After `rule.apply`, the engine applies costs (D20): proceeds from sales are reduced by `c_i`, and buys are scaled so that buys × (1 + c_i) = contribution + net proceeds. Keep this batched, with no per-run loops.
+- [ ] Track costs paid per step in `RunResult` (`costs[n_runs, n+1]`) and cumulative costs
+- [ ] Rolling results add total costs and costs as a share of final value
+- [ ] With all costs at 0, results equal the current engine's exactly
+
+### 10b. UI
+- [ ] Data and assumptions page: a commission input and an editable half-spread table per fund (both in every cache key)
+- [ ] Results tables: a "Costs paid" column. The takeaway notes which rule traded the most.
+- [ ] Glossary: "Bid/ask spread", "Trading costs", "Turnover"
+
+### 10c. Tests
+- [ ] Zero costs reproduce the current results exactly (single run and rolling)
+- [ ] `none` with spread c invests exactly cash / (1 + c)
+- [ ] Hand-checked example: the cost equals Σ cᵢ × |tradeᵢ|
+- [ ] `buy_only` still never sells, and `hybrid` still sells only funds above `k × target`, with costs on
+- [ ] Weights still sum to 1, and holdings are never negative
+- [ ] Monthly `calendar` pays more in costs than `buy_only` on a volatile synthetic path
+- [ ] The rolling run still matches single runs with costs on, and the benchmark stays within budget
+
+**Gate 10:** run `pytest` and the benchmark, report how much costs change the rule ranking, wait for go-ahead.
+
+---
+
+## Phase 11: Withdrawals
+
+### 11a. Schedule and engine
+- [ ] Extend `ContributionSchedule` (or add a `Plan`) with `accumulate_years`, `withdraw_years`, `withdraw_strategy` and `withdraw_rate` (D21, D22)
+- [ ] `fixed_rate`: the amount is set from the value at the first withdrawal step, then raised by CPI each anniversary (from Phase 8, in both modes)
+- [ ] The engine passes negative cash to the rule during withdrawal steps. Units are redeemed at NAV. The investor cash flows used for IRR become positive.
+- [ ] Depletion (D24): take whatever is left, mark the run depleted, record the month, freeze NAV, and set weights to NaN afterwards
+- [ ] With costs on, gross up sales so the net equals the withdrawal (D23)
+
+### 11b. Rules (`bt/rules.py`)
+- [ ] Each rule handles negative cash as in D23. Add `reverse_water_fill` (sell the most overweight fund first, never buy), vectorized like `water_fill`.
+- [ ] Update the `CLAUDE.md` invariants: `buy_only` never sells while contributing and never buys while withdrawing, and weights sum to 1 for live runs only
+
+### 11c. Rolling, metrics, UI
+- [ ] New metrics: success rate (share of windows not depleted), years lasted, terminal value, lowest value, total withdrawn
+- [ ] Rolling percentile tables include the new metrics when the plan has a withdrawal phase
+- [ ] "Your plan" sidebar: a "Then withdraw" section (years, strategy, rate)
+- [ ] A new page, "Will it last?": success rate by withdrawal rate across start dates, and value paths with depleted runs highlighted
+- [ ] Glossary and narrative entries for withdrawals, success rate and depletion
+
+### 11d. Tests
+- [ ] Zero withdrawal years reproduce the current results exactly
+- [ ] Rules with negative cash: trades sum to the withdrawal, holdings stay non-negative, and sell-only never buys (randomized, many seeds)
+- [ ] `percent_of_value` never depletes
+- [ ] Depletion: the right month is recorded, value stays 0, and the IRR cash flows are correct
+- [ ] `fixed_rate` amounts rise exactly with CPI
+- [ ] Total withdrawn equals the sum of the schedule for runs that never deplete
+
+**Gate 11:** run `pytest`, report 4% rule success rates for the example portfolios over 30-year windows, wait for go-ahead.
+
+---
+
+## Phase 12: Contribution timing within the month
+
+- [ ] `settings.yaml` and "Your plan": `contribution_day: month_end | 1–28` (D25)
+- [ ] `prepare_market(..., step_day=N)`: step dates are the first trading day on or after day N of each month. Step returns are the compounded daily returns between consecutive step dates. Steps are labelled by their actual date.
+- [ ] Generalize `intramonth_growth` / `intramonth_max_drawdown` and `daily_path` from calendar months to the spans between steps
+- [ ] Inflation (Phase 8) is applied per step span, pro-rata by trading days
+- [ ] What if… page: a small comparison of the same plan with month-end, day 1 and day 15 contributions
+- [ ] Tests:
+  - [ ] `month_end` reproduces the current results exactly
+  - [ ] Step dates are trading days on or after day N, with 12 per year
+  - [ ] Step returns equal the product of the daily returns in each span
+  - [ ] Rolling drawdowns still match `daily_path` for single runs
+  - [ ] Benchmark within budget
+
+**Gate 12:** run `pytest` and the benchmark, report how much the contribution day changes outcomes, wait for go-ahead.
+
+---
+
+## Phase 13: Taxes
+
+### 13a. Model (`bt/engine.py`, new `bt/tax.py`)
+- [ ] `settings.yaml`: `tax: {account: tax_deferred, dividend_rate: 0.15, capital_gains_rate: 0.15}` and a `dividend_yield` for every fund (D26, D27)
+- [ ] Track an average-cost basis per fund, batched `(n_runs, n_assets)`. Buys add to the basis, and sells remove the average cost and realize a gain or loss.
+- [ ] Dividend drag in taxable accounts: monthly `yield × dividend_rate / 12`, applied to the returns before the engine
+- [ ] Each year's realized gains, net of the loss carryforward, are taxed on the anniversary and paid by selling through the D23 path. The gain from that sale is taxed the next year.
+- [ ] Real mode: deflate the basis each month (D28)
+- [ ] Final liquidation: report value before and after tax on the remaining unrealized gains
+- [ ] Withdrawals (Phase 11) realize gains in taxable accounts too
+
+### 13b. UI
+- [ ] "Your plan": account type. Data and assumptions page: tax rates and per-fund dividend yields.
+- [ ] Results: after-tax final value, taxes paid, and tax drag (%/yr). The takeaway compares how much tax each rule triggers (selling rules vs. `buy_only`).
+- [ ] Glossary: "Cost basis", "Realized gain", "Tax drag", "Taxable vs. tax-deferred"
+
+### 13c. Tests
+- [ ] `tax_deferred` reproduces the current results exactly
+- [ ] `none` and `buy_only` (no sells while accumulating) pay only dividend tax
+- [ ] Hand-checked average-cost example: basis and realized gain after a buy-buy-sell sequence
+- [ ] A loss is carried forward and offsets the next year's gain
+- [ ] The liquidation tax equals the rate × max(0, unrealized gain − carryforward)
+- [ ] Real mode: zero real gain still pays tax on the nominal gain
+- [ ] Benchmark within budget
+
+**Gate 13:** run `pytest` and the benchmark, report after-tax rule rankings in a taxable account, wait for go-ahead.
+
+---
+
+## Phase 14: Monte Carlo (resampled history)
+
+### 14a. Sampler (new `bt/montecarlo.py`)
+- [ ] `bootstrap_months(pool, n_paths, n_months, mean_block=12, seed)`: stationary block bootstrap of month indices (D29). Vectorized: draw block starts and lengths for all paths at once.
+- [ ] Gather monthly returns, intra-month daily growth and CPI from the sampled indices, so the engine and drawdown code run unchanged
+- [ ] Sample pool: months where all of the portfolio's funds have data, with an optional "use history from" year
+- [ ] Contribution timing (Phase 12), costs, withdrawals and taxes all work, because the sampler only replaces the returns tensor
+
+### 14b. Runner, metrics, UI
+- [ ] `run_montecarlo(variants, rules, years, plan, n_paths, seed) -> DataFrame` in the same shape as `run_rolling`, so `percentile_table` is reused
+- [ ] Fan chart: value percentiles (5/25/50/75/95) by month, plus the contributed line
+- [ ] Probability of reaching a target value, and the success rate when the plan withdraws
+- [ ] A new page, "What might happen?", with the D30 label, the sampling assumptions (block length, pool dates) in plain words, and a reminder that it can only replay the past in a new order
+- [ ] `settings.yaml`: `montecarlo: {n_paths: 2000, mean_block_months: 12, seed: 12345}`
+- [ ] Results cached on every input, including the seed
+
+### 14c. Tests
+- [ ] The same seed gives identical results, and a different seed gives different ones
+- [ ] Each sampled block is a run of consecutive historical months, wrapping at the end of the pool
+- [ ] A block length of 1 gives independent months: the lag-1 autocorrelation of sampled returns is ≈ 0 on a synthetic trending series
+- [ ] Joint sampling keeps the cross-fund correlation (synthetic, with a tolerance)
+- [ ] The average sampled return ≈ the pool average (statistical tolerance)
+- [ ] Percentiles are monotonic, and drawdowns match `daily_path` for a sampled path
+- [ ] Timing: 2,000 paths × 30 years × 5 rules in under ~10 s
+
+**Gate 14:** run `pytest`, `pytest -m network` and the benchmark, compare Monte Carlo percentiles with rolling-window percentiles, wait for go-ahead.
+
+---
+
 ## Reference: data availability (approximate, check against the downloaded data)
 
 | Fund | Real data from | Proxy chain | Proxy history from |
@@ -337,7 +586,14 @@ Chosen with the user from three HTML mockups: pages by question, a portfolio bui
 | AVDV | ~Sep 2019 | FF Dev ex-US small value | ~Jul 1990 |
 | VYMI | ~Feb 2016 | FF Dev ex-US big value | ~Jul 1990 |
 | Borrow rate | n/a | FRED DTB3, then the config constant | 1954 |
+| Inflation (CPI-U) | n/a | FRED CPIAUCNS, then the config fallback rate (Phase 8) | 1913 |
 
 ## Out of scope (for now)
 
-Taxes, transaction costs, bid/ask spreads, inflation adjustment, withdrawals, intra-month contribution timing, and forecasting or Monte Carlo.
+Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes and Monte Carlo are now planned in Phases 8–14. Still out of scope after those phases:
+
+- Tax lots (FIFO/HIFO), short-term vs. long-term gains, state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
+- Spreads that change over time (for example wider in older proxy periods or during crashes), market impact, and fund closures
+- Semi-monthly or bi-weekly contributions
+- Parametric Monte Carlo (normal or fat-tailed models) and user-set expected returns
+- Forecasting of any kind beyond resampling the past
