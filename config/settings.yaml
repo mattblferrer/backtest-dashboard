@@ -67,6 +67,15 @@ letf:
     fallback: 0.03           # used where DTB3 is missing
 
 # ---------------------------------------------------------------------------
+# Inflation (real-dollar mode, decisions D12-D14)
+#   CPI-U, not seasonally adjusted, monthly index level from 1913. Months not yet
+#   published are filled at `fallback` (annual rate) and flagged in the UI.
+# ---------------------------------------------------------------------------
+inflation:
+  fred_series: CPIAUCNS
+  fallback: 0.025
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 cache:

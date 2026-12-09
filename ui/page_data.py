@@ -7,8 +7,8 @@ from ui import state as S
 
 S.page_header(
     "Data and assumptions",
-    "Where the price history comes from, and the cost assumptions behind the simulated TQQQ history. "
-    "Changes here apply to every page.",
+    "Where the price history comes from, the cost assumptions behind the simulated TQQQ history, and the "
+    "inflation data behind real-dollar results. Changes here apply to every page.",
 )
 
 st.subheader("Leveraged ETF costs")
@@ -53,3 +53,32 @@ notes = [f"`{k}` adds an assumed {v['dividend_yield']:.1%} a year of dividends"
          if v["type"] == "yahoo_index" and k in [x[0] for x in s.segments]]
 if notes:
     st.caption("Price-only indexes: " + "; ".join(notes) + ".")
+
+st.subheader("Inflation (CPI)")
+mkt = S.market()
+if mkt.inflation is None:
+    st.warning("CPI data couldn't be loaded, so the Real (start-date $) mode is off.", icon=":material/cloud_off:")
+else:
+    infl = S.SETTINGS["inflation"]
+    pi = mkt.inflation
+    avg = float(((1 + pi).prod()) ** (12 / len(pi)) - 1)
+    st.markdown(
+        f'<p class="ep-subtitle">The Real (start-date $) setting in the sidebar takes each month\'s inflation out of '
+        f'every return. {T["cpi"].help} FRED series <code>{infl["fred_series"]}</code>.</p>',
+        unsafe_allow_html=True,
+    )
+    st.plotly_chart(charts.inflation_chart(pi, mkt.inflation_filled.union(mkt.inflation_interpolated)),
+                    width="stretch")
+    st.caption(f"{pi.index[0]:%b %Y} to {pi.index[-1]:%b %Y}: prices rose {avg:.1%} a year on average. "
+               "Gray bars are partial years or include estimated months.")
+    notes = []
+    if len(mkt.inflation_interpolated):
+        notes.append(f"CPI has a gap in its history, so inflation for "
+                     f"{', '.join(f'{d:%b %Y}' for d in mkt.inflation_interpolated)} is interpolated: the change "
+                     "across the gap is known and is spread evenly over it.")
+    if len(mkt.inflation_filled):
+        notes.append(f"CPI isn't published yet for {', '.join(f'{d:%b %Y}' for d in mkt.inflation_filled)}, so "
+                     f"the fallback rate of {infl['fallback']:.1%} a year is used (`inflation.fallback` in "
+                     "settings.yaml).")
+    if notes:
+        st.info("  \n".join(notes), icon=":material/schedule:")

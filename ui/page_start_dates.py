@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from bt import charts, glossary, narrative
-from bt.rolling import METRIC_LABELS, percentile_table
+from bt.rolling import percentile_table
 from ui import state as S
 
 S.page_header(
@@ -31,7 +31,8 @@ if not variants or not specs:
     st.info("Pick at least one portfolio and one rebalancing rule above.")
     st.stop()
 
-results, overlap = S.rolling_results({v: ports[v] for v in variants}, specs, window_years)
+real = S.real_mode()
+results, overlap = S.rolling_results({v: ports[v] for v in variants}, specs, window_years, real)
 if results.empty:
     st.warning(f"None of these portfolios has {window_years} years of history.")
     st.stop()
@@ -52,7 +53,7 @@ st.warning(
 st.subheader("Percentiles across windows")
 metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "twr_cagr"]
 metrics = st.multiselect("Metrics", metric_choices, default=["multiple", "irr", "max_drawdown", "peak_leverage"],
-                         format_func=METRIC_LABELS.get, key="roll_metrics")
+                         format_func=lambda m: glossary.metric(m, real).label, key="roll_metrics")
 if metrics:
     tab = percentile_table(shown, metrics)
     tab.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in tab.index], names=["Portfolio", "Rule"])
@@ -60,19 +61,21 @@ if metrics:
         if col[0] in charts.FORMATTERS:
             tab[col] = tab[col].map(charts.FORMATTERS[col[0]])
     tab.columns = pd.MultiIndex.from_tuples(
-        [("Windows" if m == "windows" else METRIC_LABELS.get(m, m), p) for m, p in tab.columns]
+        [("Windows" if m == "windows" else glossary.metric(m, real).label, p) for m, p in tab.columns]
     )
     st.dataframe(tab, width="stretch", height=35 * (len(tab) + 2) + 3)
+    st.caption(f"Amounts are in {glossary.dollars_phrase(real)}"
+               + (", each window in its own start month's dollars." if real else "."))
     with st.expander("What these columns mean"):
         lines = [f"**{glossary.TERMS['percentiles'].label}**: {glossary.TERMS['percentiles'].help} "
                  "For max drawdown, p5 is the worst 5% of windows (the deepest losses)."]
-        lines += [f"**{glossary.METRICS[m].label}**: {glossary.METRICS[m].help}" for m in metrics]
+        lines += [f"**{glossary.metric(m, real).label}**: {glossary.metric(m, real).help}" for m in metrics]
         st.markdown("\n\n".join(lines))
 
 _, c2 = st.columns([4, 1])
 box_log = c2.toggle("Log scale", value=True, key="box_log", help=glossary.TERMS["log_scale"].help)
-st.plotly_chart(charts.multiple_box(shown, order, log=box_log), width="stretch")
-st.plotly_chart(charts.median_vs_p5_scatter(shown, order), width="stretch")
+st.plotly_chart(charts.multiple_box(shown, order, log=box_log, real=real), width="stretch")
+st.plotly_chart(charts.median_vs_p5_scatter(shown, order, real=real), width="stretch")
 
 st.subheader("Windows per portfolio")
 ov = overlap.copy()
@@ -89,5 +92,6 @@ config.update({c: st.column_config.TextColumn(help="Windows that include any par
 st.dataframe(ov, width="stretch", height=35 * (len(ov) + 1) + 3, column_config=config)
 
 with st.expander("Download all window results"):
-    st.download_button("Download CSV", results.to_csv(index=False).encode(), f"rolling_{window_years}y.csv",
+    st.download_button("Download CSV", results.to_csv(index=False).encode(),
+                       f"rolling_{window_years}y_{'real' if real else 'nominal'}.csv",
                        "text/csv", icon=":material/download:")

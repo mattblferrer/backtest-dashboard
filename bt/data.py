@@ -6,6 +6,9 @@ Pipeline:
       -> daily total returns per source (`source_returns`)
       -> fund series spliced from its proxy chain (`build_fund`), with boundaries recorded
 
+Inflation (CPI) is loaded here too: `load_cpi` and `monthly_inflation` give the monthly
+CPI change on the engine's month-end labels, for the real-dollar mode.
+
 Returns are the internal currency. Splicing uses proxy returns for every date
 before the next link's first return, and the price index is rebuilt and scaled
 so it matches the real fund's actual price from its launch date onward.
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 import pandas as pd
 
 from bt.config import cache_dir, load_settings
@@ -29,6 +33,11 @@ log = logging.getLogger(__name__)
 
 TRADING_DAYS = 252
 FF_MISSING = -99.99
+
+
+def month_end_label(dates) -> pd.DatetimeIndex:
+    """Map dates to their calendar month-end label."""
+    return pd.DatetimeIndex(dates).normalize() + pd.offsets.MonthEnd(0)
 
 
 # ---------------------------------------------------------------------------
@@ -163,11 +172,12 @@ def _fetch_fama_french(dataset: str, column: str) -> pd.Series:
     return df[column].dropna().rename(f"{dataset}:{column}")
 
 
-def _fetch_fred(series_id: str) -> pd.Series:
+def _fetch_fred(series_id: str, start: str = "1950-01-01", scale: float = 0.01) -> pd.Series:
+    """FRED series times `scale` (default: annualized percent -> decimal; use 1.0 for index levels)."""
     import pandas_datareader.data as web
 
-    df = web.DataReader(series_id, "fred", start="1950-01-01")
-    s = df[series_id].astype(float) / 100.0  # annualized percent -> decimal
+    df = web.DataReader(series_id, "fred", start=start)
+    s = df[series_id].astype(float) * scale
     s.index = pd.DatetimeIndex(s.index).as_unit("ns")
     return s.dropna().rename(series_id)
 
@@ -193,6 +203,56 @@ def load_fred(series_id: str, refresh: bool = False) -> pd.Series:
 def load_borrow_rate(settings: dict | None = None, refresh: bool = False) -> pd.Series:
     settings = settings or load_settings()
     return load_fred(settings["letf"]["borrow_rate"]["fred_series"], refresh=refresh)
+
+
+# ---------------------------------------------------------------------------
+# Inflation (CPI)
+# ---------------------------------------------------------------------------
+def cpi_to_month_end(cpi: pd.Series) -> pd.Series:
+    """FRED labels each month by its first day; relabel each value to that month's month-end."""
+    out = cpi.dropna().astype(float)
+    out.index = month_end_label(out.index)
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def load_cpi(settings: dict | None = None, refresh: bool = False) -> pd.Series:
+    """Monthly CPI index level (FRED `inflation.fred_series`), labelled by calendar month-end."""
+    settings = settings or load_settings()
+    series_id = settings["inflation"]["fred_series"]
+    raw = cached(f"cpi_{series_id}", lambda: _fetch_fred(series_id, start="1900-01-01", scale=1.0), refresh=refresh)
+    return cpi_to_month_end(raw)
+
+
+def monthly_rate(annual: float) -> float:
+    """Monthly rate that compounds to `annual` over 12 months."""
+    return (1.0 + annual) ** (1.0 / 12.0) - 1.0
+
+
+def monthly_inflation(
+    cpi: pd.Series, index: pd.DatetimeIndex, fallback: float
+) -> tuple[pd.Series, pd.DatetimeIndex, pd.DatetimeIndex]:
+    """Monthly CPI change on `index` (month-end labels), plus which months were estimated.
+
+    The change for month M is CPI[M] / CPI[M-1] - 1. Returns (inflation, filled, interpolated):
+    - `filled`: months the CPI data doesn't reach (in practice the latest, not yet published
+      ones) get the `fallback` annual rate spread evenly over 12 months.
+    - `interpolated`: a month missing *inside* the series (e.g. October 2025, never published
+      because of the US government shutdown) gets a geometrically interpolated CPI level, so
+      the known change across the gap is kept exactly. Flagged: the gap months and the month after.
+    """
+    cpi = cpi_to_month_end(cpi)
+    full = pd.date_range(cpi.index[0], cpi.index[-1], freq="ME")
+    level = cpi.reindex(full)
+    gap = level.isna()
+    level = np.exp(np.log(level).interpolate(limit_area="inside"))
+    change = level.pct_change(fill_method=None)
+    touched = gap | gap.shift(1, fill_value=False)
+    index = pd.DatetimeIndex(index)
+    pi = change.reindex(index)
+    interpolated = index[touched.reindex(index, fill_value=False).to_numpy() & pi.notna().to_numpy()]
+    filled = index[pi.isna().to_numpy()]
+    pi = pi.fillna(monthly_rate(fallback)).rename("inflation")
+    return pi, filled, interpolated
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +394,10 @@ def _main() -> None:
         print(f"{key:24s} {r.index[0].date()!s:>10s} {r.index[-1].date()!s:>10s} {len(r):7d}")
     rate = load_borrow_rate(settings, refresh=args.refresh)
     print(f"{'borrow rate (FRED)':24s} {rate.index[0].date()!s:>10s} {rate.index[-1].date()!s:>10s} {len(rate):7d}")
+    cpi = load_cpi(settings, refresh=args.refresh)
+    print(f"{'CPI (FRED)':24s} {cpi.index[0].date()!s:>10s} {cpi.index[-1].date()!s:>10s} {len(cpi):7d}")
+    yoy = cpi.iloc[-1] / cpi.iloc[-13] - 1 if len(cpi) > 12 else np.nan
+    print(f"  latest CPI month {cpi.index[-1]:%b %Y}, 12-month inflation {yoy:.2%}")
 
     print("\nSpliced funds:")
     for fund, s in build_universe(settings).items():

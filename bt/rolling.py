@@ -4,6 +4,9 @@ For each window the engine runs once per rule over a batch of all start dates.
 Max drawdown is measured **daily** (exactly): within each month the holdings are fixed,
 so the daily NAV is the start-of-month holdings times each fund's within-month growth.
 The month-end-only drawdown is kept too (`max_drawdown_monthly`).
+
+With real=True every window runs on CPI-deflated returns (start-date dollars) and the
+results gain an `inflation` column: the CPI rise over each window.
 """
 from __future__ import annotations
 
@@ -124,8 +127,10 @@ def run_rolling(
     *,
     daily_drawdown: bool = True,
     timings: RollingTimings | None = None,
+    real: bool = False,
 ) -> pd.DataFrame:
     """One row per (variant, rule, start date) with outcome metrics for that window."""
+    market = market.for_mode(real)
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
     all_funds = sorted({f for w in portfolios.values() for f in w})
@@ -163,6 +168,8 @@ def run_rolling(
             df.insert(0, "variant", variant)
             df.insert(1, "rule", repr(rule))
             df.insert(3, "end", ends)
+            if market.is_real:
+                df["inflation"] = market.cumulative_inflation(starts, n)
             frames.append(df)
             first_df = df
             timings.simulate += t1 - t0
@@ -236,6 +243,7 @@ def _main() -> None:
     ap = argparse.ArgumentParser(description="Rolling-window runner benchmark / summary.")
     ap.add_argument("--bench", action="store_true", help="time all portfolios x default rules x window lengths")
     ap.add_argument("--no-daily-dd", action="store_true", help="skip the exact daily drawdown")
+    ap.add_argument("--real", action="store_true", help="inflation-adjusted (start-date dollars)")
     args = ap.parse_args()
     if not args.bench:
         ap.print_help()
@@ -252,14 +260,16 @@ def _main() -> None:
     rules = default_rules(settings)
     d = settings["defaults"]
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"])
-    print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules")
+    print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
+          f"{'real (start-date) dollars' if args.real else 'nominal dollars'}")
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 50)
     for years in d["window_years"]:
         tm = RollingTimings()
         t0 = time.perf_counter()
-        res = run_rolling(market, portfolios, rules, years, sched, daily_drawdown=not args.no_daily_dd, timings=tm)
+        res = run_rolling(market, portfolios, rules, years, sched, daily_drawdown=not args.no_daily_dd, timings=tm,
+                          real=args.real)
         wall = time.perf_counter() - t0
         print(
             f"\n{years}-yr windows: {tm.runs:,} runs in {tm.batches} batches, {wall:.2f}s wall "

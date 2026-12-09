@@ -15,7 +15,8 @@ class Term:
 
 
 METRICS: dict[str, Term] = {
-    "final_value": Term("Final value", "Portfolio value at the end of the run, in nominal dollars."),
+    "final_value": Term("Final value", "Portfolio value at the end of the run, in nominal dollars (not adjusted "
+                        "for inflation)."),
     "contributed": Term("Contributed", "Everything you put in: the lump sum plus every monthly contribution."),
     "multiple": Term("Final ÷ contributed", "Money multiple: final value divided by everything you put in."),
     "irr": Term("IRR", "Your annual return, counting when each dollar went in (money-weighted)."),
@@ -80,7 +81,60 @@ TERMS: dict[str, Term] = {
         "T-bill rate used for dates the FRED DTB3 series doesn't cover.",
     ),
     "log_scale": Term("Log scale", "Equal distances mean equal percentage changes, so early years stay readable."),
+    "nominal": Term(
+        "Nominal dollars",
+        "Dollars as they were at the time, not adjusted for inflation. $100 in 1990 and $100 today count the same.",
+    ),
+    "real": Term(
+        "Real (inflation-adjusted)",
+        "Every return has inflation taken out, so results show purchasing power. Your contributions are read "
+        "as start-date dollars: in actual dollars they rise with prices.",
+    ),
+    "cpi": Term(
+        "CPI",
+        "Consumer Price Index (CPI-U, not seasonally adjusted, from FRED): the US government's measure of "
+        "the prices households pay. Its monthly change is the inflation rate used here.",
+    ),
+    "start_date_dollars": Term(
+        "Start-date dollars",
+        "Dollars with the buying power they had in the run's start month. $1M in start-date dollars buys "
+        "what $1M bought then.",
+    ),
 }
+
+DOLLAR_METRICS = {"final_value", "contributed"}  # amounts whose unit changes with the dollar mode
+RATE_METRICS = {"irr", "twr_cagr"}  # rates that become real rates
+
+
+def dollars(real: bool) -> str:
+    """Short unit for axis titles and captions."""
+    return "start-date $" if real else "nominal $"
+
+
+def dollars_phrase(real: bool) -> str:
+    """Unit in running text."""
+    return "start-date dollars (inflation-adjusted)" if real else "nominal dollars (not adjusted for inflation)"
+
+
+def metric(key: str, real: bool = False) -> Term:
+    """A metric's label and help, saying which kind of dollars (or real/nominal rate) it shows."""
+    base = METRICS[key]
+    if key in DOLLAR_METRICS:
+        label = f"{base.label} ({dollars(real)})"
+        if key == "final_value":
+            help_text = ("Portfolio value at the end of the run, " + (
+                "in start-date dollars: what it would buy at the start month's prices." if real
+                else "in nominal dollars (not adjusted for inflation)."))
+        else:
+            help_text = base.help + (" Read as start-date dollars: in actual dollars each contribution "
+                                     "rises with inflation." if real else "")
+        return Term(label, help_text)
+    if key in RATE_METRICS and real:
+        return Term(f"Real {base.label}", base.help.rstrip(".") + ", after inflation.")
+    if key == "multiple" and real:
+        return Term(base.label, base.help + " Both are in start-date dollars, so 1× means you only kept pace "
+                                            "with inflation.")
+    return base
 
 RULE_NAMES = {"none": "None", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}
 

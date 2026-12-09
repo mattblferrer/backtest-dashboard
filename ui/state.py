@@ -40,6 +40,7 @@ PERSISTED = {
     "plan_initial": int(DEFAULTS["initial"]),
     "plan_monthly": int(DEFAULTS["monthly"]),
     "plan_step": int(DEFAULTS["yearly_step"]),
+    "dollars": "nominal",  # "nominal" | "real" (start-date dollars)
     "rules": list(charts.RULE_KINDS),
     "cal_freq": _RD["calendar"]["freq"],
     "band_abs": float((_RD["band"]["abs_band"] or 0) * 100),
@@ -101,6 +102,25 @@ def weights_key(weights: dict[str, float]) -> tuple:
 def letf_key() -> tuple[float, float, float]:
     s = st.session_state
     return (s["letf_er"] / 100, s["letf_spread"] / 100, s["letf_fallback"] / 100)
+
+
+def real_mode() -> bool:
+    """True when the sidebar asks for real (start-date) dollars and CPI data is available.
+
+    Call once per page run (it shows a warning when CPI is missing) and pass the result on.
+    """
+    if st.session_state["dollars"] != "real":
+        return False
+    if market().inflation is None:
+        st.warning("Inflation data (CPI) couldn't be loaded, so results are in nominal dollars.",
+                   icon=":material/cloud_off:")
+        return False
+    return True
+
+
+def run_inflation(start: pd.Timestamp, years: int) -> float:
+    """Cumulative CPI change over a run (0.85 = prices up 85%)."""
+    return float(market().cumulative_inflation([start], int(years) * 12)[0])
 
 
 def schedule() -> tuple[float, float, float]:
@@ -171,19 +191,20 @@ def get_tracking(letf: tuple, stamp: float):
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
-def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple):
+def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool):
     mkt = get_market(letf, stamp)
     weights = {name: dict(w) for name, w in ports}
-    res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched))
+    res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched), real=real)
     overlap = crash_overlap(mkt, weights, years, SETTINGS["crashes"])
     return res, overlap
 
 
 @st.cache_data(show_spinner="Simulating…", max_entries=64)
-def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple):
+def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple,
+               real: bool):
     mkt = get_market(letf, stamp)
     plan = ContributionSchedule(*sched)
-    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec))
+    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real)
     frame = res.frame()
     path = daily_path(mkt, res)
     summary = summarize(res, plan).iloc[0].to_dict()
@@ -194,12 +215,13 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
     return frame, path, summary
 
 
-def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int):
+def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool):
     return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                       specs, int(years), schedule())
+                       specs, int(years), schedule(), real)
 
 
-def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple):
+def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
+                real: bool):
     """Run every selected rule for one portfolio; None (with a warning shown) if the start is invalid."""
     mkt = market()
     valid = mkt.valid_starts(list(weights), horizon * 12)
@@ -217,7 +239,7 @@ def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, ho
     for spec in specs:
         name = rule_name(spec)
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule()
+            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule(), real
         )
     return frames, paths, sums
 
@@ -251,6 +273,12 @@ def plan_sidebar() -> None:
                     help="Added at every month-end after the start; the final month-end is valuation only.")
     sb.number_input("Yearly raise to the monthly amount ($)", 0, 100_000, step=25, key="plan_step",
                     help="The monthly amount grows by this much on each anniversary of the start date.")
+    t = glossary.TERMS
+    sb.segmented_control(
+        "Dollars", ["nominal", "real"], key="dollars", required=True,
+        format_func={"nominal": "Nominal", "real": "Real (start-date $)"}.get,
+        help=f"**Nominal**: {t['nominal'].help}\n\n**Real**: {t['real'].help}",
+    )
 
 
 def choose(label: str, options: list[str], key: str, default: str | None = None, **kw) -> str:

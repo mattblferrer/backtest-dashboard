@@ -57,8 +57,8 @@ def constant_return_prices(business_days) -> pd.Series:
 
 
 @pytest.fixture
-def market(synthetic_prices):
-    """Synthetic MarketData: AAA/BBB from 2000, 3x DDD from mid-June 2003, data cut mid-Dec 2009."""
+def synthetic_universe(synthetic_prices) -> dict:
+    """Spliced series: AAA/BBB from 2000, 3x DDD from mid-June 2003, data cut mid-Dec 2009."""
     universe = {}
     for name in ["AAA", "BBB", "DDD"]:
         p = synthetic_prices[name]
@@ -70,4 +70,30 @@ def market(synthetic_prices):
     for s in universe.values():
         s.returns = s.returns[:"2009-12-15"]
         s.price = s.price[:"2009-12-15"]
-    return prepare_market(universe, {"DDD": 3})
+    return universe
+
+
+@pytest.fixture
+def market(synthetic_universe):
+    """Synthetic MarketData (no CPI): see `synthetic_universe`."""
+    return prepare_market(synthetic_universe, {"DDD": 3})
+
+
+@pytest.fixture
+def synthetic_cpi() -> pd.Series:
+    """Monthly CPI levels labelled FRED-style (first of the month), Dec 1999 to Jun 2009.
+
+    Inflation varies month to month (including deflation); the last few months of the
+    market data (Jul-Nov 2009) are "not yet published".
+    """
+    rng = np.random.default_rng(7)
+    idx = pd.date_range("1999-12-01", "2009-06-01", freq="MS")
+    pi = rng.normal(0.0025, 0.003, len(idx))
+    pi[0] = 0.0
+    return pd.Series(100.0 * np.cumprod(1.0 + pi), index=idx, name="CPIAUCNS")
+
+
+@pytest.fixture
+def market_cpi(synthetic_universe, synthetic_cpi):
+    """Synthetic MarketData with CPI attached (real mode available)."""
+    return prepare_market(synthetic_universe, {"DDD": 3}, synthetic_cpi, inflation_fallback=0.025)

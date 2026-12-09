@@ -22,10 +22,11 @@ if not specs:
     st.stop()
 
 weights = ports[variant]
+real = S.real_mode()
 single_fund = len(weights) == 1
 if single_fund:  # every rule gives the same result: run one, label it "any rule"
     specs = specs[:1]
-out = S.single_runs(variant, weights, start, horizon, specs)
+out = S.single_runs(variant, weights, start, horizon, specs, real)
 if not out:
     st.stop()
 frames, paths, sums = out
@@ -36,7 +37,8 @@ target_lev = effective_leverage(weights, S.LEVERAGE)
 
 left, right = st.columns([3, 2], gap="large")
 with left:
-    S.takeaway(narrative.single_run(variant, start, end, sums, target_lev))
+    inflation = S.run_inflation(start, horizon) if real else None
+    S.takeaway(narrative.single_run(variant, start, end, sums, target_lev, inflation))
 with right:
     st.html(f'<p class="ep-meta">{variant} target mix</p>')
     S.mix_summary(weights)
@@ -50,16 +52,17 @@ def hint(rule: str) -> str:
 
 
 rows = [dict(name=charts.rule_label(r), hint=hint(r), color=charts.rule_color(r), **sums[r]) for r in sums]
-st.html(charts.results_table_html(rows, ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"]))
+st.html(charts.results_table_html(rows, ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"],
+                                  real=real))
 contributed = next(iter(sums.values()))["contributed"]
 st.caption(
-    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(contributed)} in total, in nominal dollars, "
-    "with no taxes or trading costs. Hover a column name for what it means."
+    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(contributed)} in total. Amounts are in "
+    f"{glossary.dollars_phrase(real)}, with no taxes or trading costs. Hover a column name for what it means."
 )
 
 _, c2 = st.columns([4, 1])
 log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)
-st.plotly_chart(charts.value_chart(frames, log=log_scale), width="stretch")
+st.plotly_chart(charts.value_chart(frames, log=log_scale, real=real), width="stretch")
 st.plotly_chart(charts.drawdown_chart(paths), width="stretch")
 wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label,
                              default=list(frames)[0], required=True, key="weights_rule")

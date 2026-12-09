@@ -29,9 +29,40 @@ def _combo(variant: str, rule: str) -> str:
     return variant if rule == ANY_RULE else f"{variant} with {rule_label(rule)}"
 
 
-def single_run(variant: str, start, end, sums: dict[str, dict], target_leverage: float | None = None) -> str:
+def _prices(change: float) -> str:
+    """'rose 85%' / 'fell 3%'."""
+    return f"{'rose' if change >= 0 else 'fell'} {abs(change):.0%}"
+
+
+def real_note_single(start, inflation: float) -> str:
+    """Real-mode sentence for one run: which dollars, and how much prices moved over the run."""
+    return (f" All amounts are in {month(start)} dollars (inflation-adjusted): consumer prices "
+            f"{_prices(inflation)} over the run.")
+
+
+def real_note_rolling(inflation: pd.Series, window_years: int) -> str:
+    """Real-mode sentence for rolling windows: the range of cumulative inflation across windows."""
+    lo, med, hi = float(inflation.min()), float(inflation.median()), float(inflation.max())
+    return (f" Amounts are in each window's start-month dollars (inflation-adjusted). Over a {window_years}-year "
+            f"window, consumer prices rose between {lo:.0%} and {hi:.0%} (median {med:.0%}).")
+
+
+def single_run(
+    variant: str, start, end, sums: dict[str, dict], target_leverage: float | None = None,
+    inflation: float | None = None,
+) -> str:
     """sums: rule name -> summary dict with final_value, contributed, multiple, irr,
-    max_drawdown, peak_leverage and trough (date of the deepest drawdown)."""
+    max_drawdown, peak_leverage and trough (date of the deepest drawdown).
+
+    inflation: cumulative CPI change over the run, given in real mode only.
+    """
+    text = _single_run(variant, start, end, sums, target_leverage)
+    if inflation is not None:
+        text += real_note_single(start, inflation)
+    return text
+
+
+def _single_run(variant: str, start, end, sums: dict[str, dict], target_leverage: float | None) -> str:
     rows = pd.DataFrame(sums).T
     contrib = float(rows["contributed"].iloc[0])
     head = f"From {month(start)} to {month(end)}, {variant} turned {money(contrib)} of contributions into "
@@ -60,7 +91,8 @@ def single_run(variant: str, start, end, sums: dict[str, dict], target_leverage:
 
 
 def rolling(results: pd.DataFrame, window_years: int) -> str:
-    """results: one row per (variant, rule, start) with a `multiple` column."""
+    """results: one row per (variant, rule, start) with a `multiple` column, plus `inflation`
+    (cumulative CPI change per window) in real mode."""
     g = results.groupby(["variant", "rule"], sort=False)["multiple"]
     med, p5 = g.median(), g.quantile(0.05)
     counts = results.groupby("variant")["start"].nunique() if "start" in results else g.size()
@@ -75,6 +107,9 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
         text += f" In the worst 5% of windows, {_combo(sv, sr)} held up best, at {p5.max():.2f}×."
     worst = p5.idxmin()
     text += f" The weakest bad case was {_combo(*worst)}, at {p5.min():.2f}×."
+    if "inflation" in results:  # real mode: one inflation figure per start month
+        per_start = results.drop_duplicates("start")["inflation"] if "start" in results else results["inflation"]
+        text += real_note_rolling(per_start, window_years)
     return text
 
 

@@ -28,7 +28,7 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 
 | # | Question | Recommended default |
 |---|----------|---------------------|
-| D12 | Which inflation series? | FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913). FRED labels each month by its first day; the value for month M is used for M's month-end label. Trailing months not yet published are filled at `inflation.fallback` (2.5%/yr) and flagged in the UI. |
+| D12 | Which inflation series? | FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913). FRED labels each month by its first day; the value for month M is used for M's month-end label. Trailing months not yet published are filled at `inflation.fallback` (2.5%/yr) and flagged in the UI. *(Added in Phase 8: a month missing inside the series, such as October 2025, which BLS never published because of the government shutdown, gets a geometrically interpolated CPI level instead, so the known change across the gap is kept. The gap month and the month after are flagged as interpolated.)* |
 | D13 | What does "real" mean? | Real mode deflates every monthly return by that month's CPI change *before* the engine runs, so the engine and rules don't change. The plan's amounts are then read as constant purchasing power at the start date: in nominal terms, contributions and the yearly step rise with inflation. Results are in **start-date dollars**. Nominal mode is unchanged and stays the default. |
 | D14 | How is inflation applied within a month (for daily drawdowns)? | Each month's inflation is spread evenly (geometrically) across that month's trading days. |
 | D15 | Which funds are added? | Unlevered: VTI, VT, VXUS, VEA, VWO, BND, TLT. Leveraged long: SSO (2× S&P 500), UPRO (3× S&P 500), QLD (2× Nasdaq-100), TMF (3× long Treasury). Inverse: SH (−1× S&P 500), SPXU (−3× S&P 500), PSQ (−1× Nasdaq-100), SQQQ (−3× Nasdaq-100). Adding another fund later should only need a `settings.yaml` entry. |
@@ -368,34 +368,36 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 8: Inflation adjustment (real dollars)
 
 ### 8a. Data (`bt/data.py`)
-- [ ] `settings.yaml`: `inflation: {fred_series: CPIAUCNS, fallback: 0.025}` (D12)
-- [ ] `load_cpi()`: cached like DTB3. Map FRED's month-start labels to month-end labels with `month_end_label`.
-- [ ] `monthly_inflation(cpi, index)`: monthly CPI change on the engine's month-end index. Fill unpublished trailing months at the fallback rate and return which months were filled.
-- [ ] `python -m bt.data --refresh` also downloads and reports CPI
+- [x] `settings.yaml`: `inflation: {fred_series: CPIAUCNS, fallback: 0.025}` (D12)
+- [x] `load_cpi()`: cached like DTB3. Map FRED's month-start labels to month-end labels with `month_end_label`.
+- [x] `monthly_inflation(cpi, index)`: monthly CPI change on the engine's month-end index. Fill unpublished trailing months at the fallback rate and return which months were filled.
+- [x] `python -m bt.data --refresh` also downloads and reports CPI
 
 ### 8b. Real returns (`bt/engine.py`, `bt/rolling.py`)
-- [ ] `MarketData` gains an `inflation` series and a `real()` method that returns a deflated copy: monthly `(1 + r) / (1 + π) − 1`, and daily returns deflated by `(1 + π_m)^(1/n_days)` (D13, D14)
-- [ ] The LETF simulation keeps using nominal borrow rates: deflation happens after the fund returns are built
-- [ ] Valid start dates don't change (CPI starts in 1913, before every fund)
-- [ ] The rolling runner and `run_single` accept `real: bool` and pass it through. The engine and rules don't change.
+- [x] `MarketData` gains an `inflation` series and a `real()` method that returns a deflated copy: monthly `(1 + r) / (1 + π) − 1`, and daily returns deflated by `(1 + π_m)^(1/n_days)` (D13, D14)
+- [x] The LETF simulation keeps using nominal borrow rates: deflation happens after the fund returns are built
+- [x] Valid start dates don't change (CPI starts in 1913, before every fund)
+- [x] The rolling runner and `run_single` accept `real: bool` and pass it through. The engine and rules don't change.
 
 ### 8c. UI
-- [ ] "Your plan" sidebar: a Nominal / Real (start-date dollars) toggle, added to `ui.state.PERSISTED` and to every cache key
-- [ ] Axis titles, table captions and metric labels say which kind of dollars they show
-- [ ] `bt/glossary.py`: "Real (inflation-adjusted)", "CPI", "Start-date dollars"
-- [ ] `bt/narrative.py`: in real mode, the takeaway says so and quotes the window's cumulative inflation
-- [ ] Data and assumptions page: CPI chart with yearly inflation, plus a note listing any fallback-filled months
+- [x] "Your plan" sidebar: a Nominal / Real (start-date dollars) toggle, added to `ui.state.PERSISTED` and to every cache key
+- [x] Axis titles, table captions and metric labels say which kind of dollars they show
+- [x] `bt/glossary.py`: "Real (inflation-adjusted)", "CPI", "Start-date dollars"
+- [x] `bt/narrative.py`: in real mode, the takeaway says so and quotes the window's cumulative inflation
+- [x] Data and assumptions page: CPI chart with yearly inflation, plus a note listing any fallback-filled months
 
 ### 8d. Tests
-- [ ] Zero inflation: real results equal nominal results exactly (single run and rolling)
-- [ ] An asset whose return equals inflation every month has a flat real NAV
-- [ ] Constant series: real IRR = (1 + nominal IRR) / (1 + π) − 1
-- [ ] FRED month-start labels map to the right month-end labels
-- [ ] Unpublished trailing months are filled at the fallback rate and flagged
-- [ ] Deflated daily returns compound to the deflated monthly return
-- [ ] Network: `CPIAUCNS` downloads and starts in 1913-01
+- [x] Zero inflation: real results equal nominal results exactly (single run and rolling)
+- [x] An asset whose return equals inflation every month has a flat real NAV
+- [x] Constant series: real IRR = (1 + nominal IRR) / (1 + π) − 1
+- [x] FRED month-start labels map to the right month-end labels
+- [x] Unpublished trailing months are filled at the fallback rate and flagged
+- [x] Deflated daily returns compound to the deflated monthly return
+- [x] Network: `CPIAUCNS` downloads and starts in 1913-01
 
 **Gate 8:** run `pytest` and `pytest -m network`, report real vs. nominal median outcomes for the example portfolios, wait for go-ahead.
+
+- [x] Gate 8 run (2026-12-10): 357 offline + 10 network tests pass. Real vs. nominal medians reported in the phase summary.
 
 ---
 

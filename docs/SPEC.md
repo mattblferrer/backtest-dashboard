@@ -63,6 +63,16 @@ backtest-dashboard/
   - `hybrid`: `buy_only` plus a sell-down to target for any fund above `k × target` (default k = 1.5)
 - Output per run: monthly portfolio value, per-fund weights over time, total contributed, effective leverage over time (sum of weight × leverage factor).
 
+## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
+
+- Inflation comes from FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913), cached like the other downloads. FRED labels each month by its first day; that value is used for the month's month-end label. Months CPI hasn't been published for yet are filled at a config fallback rate (2.5%/yr) and listed in the UI.
+- A **Nominal / Real** switch applies to every page. Nominal is the default and is unchanged.
+- **Real mode** deflates every monthly fund return by that month's CPI change *before* the engine runs: `(1 + r) / (1 + π) − 1`. Daily returns (used for drawdowns) are deflated by spreading each month's inflation evenly across its trading days, so they compound to the deflated monthly return. The engine and rules don't change.
+- In real mode the contribution amounts are read as constant purchasing power at the start date (in nominal terms they rise with inflation), and every result is in **start-date dollars**.
+- Leveraged-fund simulation uses nominal borrow rates; deflation happens after the fund returns are built.
+- Charts, tables and takeaways say which kind of dollars they show. In real mode the takeaway quotes the cumulative inflation over the run (or the range across rolling windows).
+- The Data page shows yearly CPI inflation and lists any fallback-filled months.
+
 ## Rolling windows (`bt/rolling.py`)
 
 - For window lengths of 20 and 30 years (configurable), run every monthly start date where full data exists.
@@ -80,12 +90,12 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
 
 ## UI (`app.py`)
 
-- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule, window length, LETF assumptions.
+- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule, nominal or real dollars, window length, LETF assumptions.
 - Tabs:
   1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area.
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.
   3. **Leverage drift**: effective leverage over time per rule, highlighting how buy-only lets TQQQ grow.
-  4. **Data check**: spliced series with proxy boundaries, plus simulated vs. actual TQQQ.
+  4. **Data check**: spliced series with proxy boundaries, simulated vs. actual TQQQ, and yearly CPI inflation.
 - A small footer: "Historical simulation, not a forecast or advice."
 
 ## Tests (`tests/`)

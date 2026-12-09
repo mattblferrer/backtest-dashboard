@@ -32,7 +32,7 @@ The first page load takes a few seconds. Each page computes only when you open i
 
 ### The pages
 
-The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise), which every page uses. Each page has its own controls at the top, opens with a one-paragraph takeaway written from the results, and keeps technical terms (IRR, TWR CAGR, max drawdown…) as labels: hover or tab to one for a plain-language explanation.
+The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, and nominal or real dollars), which every page uses. Each page has its own controls at the top, opens with a one-paragraph takeaway written from the results, and keeps technical terms (IRR, TWR CAGR, max drawdown…) as labels: hover or tab to one for a plain-language explanation.
 
 | Page | Shows |
 |---|---|
@@ -40,16 +40,16 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise), 
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged fund drifts from its target, and peak leverage across rolling windows. |
-| **Data and assumptions** | The leveraged-ETF cost inputs, simulated vs. actual TQQQ, and each fund's spliced history with proxy hand-over points marked. |
+| **Data and assumptions** | The leveraged-ETF cost inputs, simulated vs. actual TQQQ, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
 The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark mode, Barlow type) is set in `.streamlit/config.toml` and `ui/style.css`. Switch light/dark in Streamlit's Settings menu.
 
 ## Command-line tools
 
 ```powershell
-python -m bt.data --refresh       # re-download everything and print a summary of every series
+python -m bt.data --refresh       # re-download everything (prices, T-bill, CPI) and print a summary of every series
 python -m bt.letf --validate      # TQQQ simulated vs. actual report (+ saves data/cache/tqqq_validation.html)
-python -m bt.rolling --bench      # time all portfolios x rules x window lengths, print summary tables
+python -m bt.rolling --bench      # time all portfolios x rules x window lengths, print summary tables (--real: inflation-adjusted)
 pytest                            # offline tests (synthetic data, ~5 s)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
 ```
@@ -69,6 +69,8 @@ L × index return − expense ratio / 252 − (L − 1) × (3-month T-bill + bor
 ```
 
 The borrow spread is calibrated to 0.32%, which makes simulated TQQQ match the real fund's 2010–2026 CAGR (tracking difference −0.01%/yr).
+
+**Inflation**: `inflation` in `config/settings.yaml`: the FRED CPI series (`CPIAUCNS`) and the fallback rate (2.5%/yr) used for months CPI hasn't been published for yet.
 
 **Defaults** (contributions, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
 
@@ -95,7 +97,9 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
 - **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
 - **No taxes, trading costs or bid/ask spreads.** Rebalancing is free, which flatters frequent rebalancing.
-- **Nominal dollars.** No inflation adjustment.
+- **Nominal dollars by default; real dollars optional.** The sidebar's **Real (start-date $)** setting takes CPI-U inflation (FRED `CPIAUCNS`, not seasonally adjusted) out of every monthly return before the simulation runs, and spreads each month's inflation evenly over its trading days for daily drawdowns. Results are then in start-date dollars, and the contribution amounts are read as constant purchasing power (in actual dollars they rise with prices). Over the example portfolios' history, a 20-year window saw prices rise 37–245% (median 85%).
+  - CPI for the latest month or two isn't published yet; those months use the 2.5%/yr fallback. October 2025 was never published (US government shutdown), so October and November 2025 are interpolated across the gap. The **Data and assumptions** page lists both.
+  - Leveraged-fund borrowing costs use nominal T-bill rates, as in reality; the deflation happens after the fund's returns are built.
 - **Monthly decisions.** Rebalancing and contributions happen at month-ends. Drawdowns are still measured on daily data.
 - **Leveraged-fund tracking varies with interest rates.** The simulation runs about 1–2%/yr behind the real fund in low-rate years and ahead in high-rate years. The constant spread only zeroes the full-period average.
 

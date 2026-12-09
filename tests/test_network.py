@@ -38,6 +38,41 @@ def test_proxies_extend_history(universe):
     assert [b.proxy for b in universe["QQQM"].boundaries] == ["NDX", "QQQ"]
 
 
+def test_cpi_downloads_from_1913():
+    import pandas as pd
+
+    from bt.data import load_cpi
+
+    cpi = load_cpi()
+    assert cpi.index[0] == pd.Timestamp("1913-01-31")  # FRED's 1913-01-01, relabelled to month-end
+    assert cpi.index.is_unique and cpi.index.is_monotonic_increasing and (cpi > 0).all()
+    assert cpi.index[-1] > pd.Timestamp.today() - pd.DateOffset(months=4)
+    yoy = cpi.pct_change(12).dropna()
+    assert -0.17 < yoy.min() < -0.14  # 1921 deflation: about -16%
+    assert 0.20 < yoy.max() < 0.25  # 1920 peak: about +24%
+
+
+def test_real_mode_on_real_data():
+    import pandas as pd
+
+    from bt.engine import ContributionSchedule, load_market, run_single
+    from bt.metrics import summarize
+    from bt.rules import make_rule
+
+    market = load_market()
+    assert market.inflation is not None and not market.inflation.isna().any()
+    assert len(market.inflation_filled) <= 3  # only the latest, unpublished months
+    assert market.inflation_filled.min() > pd.Timestamp.today() - pd.DateOffset(months=4)
+    assert pd.Timestamp("2025-10-31") in market.inflation_interpolated  # never published (shutdown)
+    sched = ContributionSchedule(10_000, 0, 0)
+    nom = run_single(market, {"VOO": 100}, "1996-12-31", 20, sched, make_rule("none"))
+    real = run_single(market, {"VOO": 100}, "1996-12-31", 20, sched, make_rule("none"), real=True)
+    cum = market.cumulative_inflation(["1996-12-31"], 240)[0]
+    assert 0.45 < cum < 0.65  # CPI-U Dec 1996 -> Dec 2016 is about +54%
+    assert real.value[0, -1] == pytest.approx(nom.value[0, -1] / (1 + cum), rel=1e-9)
+    assert summarize(real, sched).twr_cagr.iloc[0] < summarize(nom, sched).twr_cagr.iloc[0] - 0.015
+
+
 def test_engine_runs_every_portfolio_on_real_data():
     from bt.config import load_portfolios
     from bt.engine import ContributionSchedule, load_market, run_single
@@ -139,7 +174,7 @@ def test_streamlit_app_runs_without_errors():
     assert at.slider(key="horizon").value == 25 and at.slider(key="hybrid_k").value == 1.25
 
     at.switch_page("ui/page_start_dates.py").run()
-    at.get("segmented_control")[0].set_value(30).run()  # 30-year windows
+    next(w for w in at.get("segmented_control") if w.key == "window_years").set_value(30).run()  # 30-year windows
     ok(at, "30-year windows")
 
     # an unfinished edit on the Portfolios page leaves that portfolio out elsewhere
@@ -150,6 +185,21 @@ def test_streamlit_app_runs_without_errors():
     ok(at, "with a broken portfolio")
     assert any("100_tqqq" in w.value and "Portfolios page" in w.value for w in at.warning)
     assert "100_tqqq" not in at.session_state["roll_variants"]
+
+    # real (start-date) dollars: every results page renders and says so
+    at.switch_page("ui/page_what_if.py").run()
+    dollars = lambda: next(w for w in at.get("segmented_control") if w.key == "dollars")  # noqa: E731
+    dollars().set_value("real").run()  # the sidebar's Dollars toggle
+    ok(at, "real mode, what if")
+    assert at.session_state["dollars"] == "real"
+    assert any("start-date dollars" in c.value for c in at.caption)
+    for path in ["ui/page_start_dates.py", "ui/page_leverage.py", "ui/page_data.py"]:
+        at.switch_page(path).run()
+        ok(at, f"real mode, {path}")
+        assert at.session_state["dollars"] == "real", path
+    at.switch_page("ui/page_what_if.py").run()
+    dollars().set_value("nominal").run()
+    ok(at, "back to nominal")
 
     at.switch_page("ui/page_what_if.py").run()
     at.selectbox(key="single_variant").set_value("100_qqq").run()  # Nasdaq data starts in 1985

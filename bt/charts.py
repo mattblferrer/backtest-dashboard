@@ -12,7 +12,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from bt.data import SplicedSeries
-from bt.glossary import METRICS, RULE_NAMES
+from bt.glossary import RULE_NAMES, dollars, metric
 
 # Categorical palette ("Engineering paper"), fixed order. Every color has at least 3:1
 # contrast on both the paper surface (#F6F9F9) and the blueprint dark surface (#10242C),
@@ -131,14 +131,14 @@ def _line(x, y, name, color, *, dash=None, width=2, hover="%{y:,.0f}", **kw) -> 
 # ---------------------------------------------------------------------------
 # Single run
 # ---------------------------------------------------------------------------
-def value_chart(frames: dict[str, pd.DataFrame], log: bool = False) -> go.Figure:
-    """Portfolio value per rule, plus cumulative contributions."""
+def value_chart(frames: dict[str, pd.DataFrame], log: bool = False, real: bool = False) -> go.Figure:
+    """Portfolio value per rule, plus cumulative contributions, in nominal or start-date dollars."""
     fig = go.Figure()
     first = next(iter(frames.values()))
     for rule, f in frames.items():
         fig.add_trace(_line(f.index, f["value"], rule_label(rule), rule_color(rule), hover="$%{y:,.0f}"))
     fig.add_trace(_line(first.index, first["contributed"], "Contributed", NEUTRAL, dash="dash", hover="$%{y:,.0f}"))
-    _layout(fig, "Portfolio value", "Value ($)")
+    _layout(fig, "Portfolio value, inflation-adjusted" if real else "Portfolio value", f"Value ({dollars(real)})")
     if log:
         _set_log_axis(fig, [f["value"] for f in frames.values()] + [first["contributed"]], _money_tick)
     else:
@@ -197,7 +197,7 @@ def fund_weight_chart(frames: dict[str, pd.DataFrame], fund: str, target: float)
 # ---------------------------------------------------------------------------
 # Rolling
 # ---------------------------------------------------------------------------
-def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = True) -> go.Figure:
+def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = True, real: bool = False) -> go.Figure:
     """Distribution of final value / contributed, grouped by variant, one box per rule."""
     fig = go.Figure()
     variants = [v for v in variant_order if v in set(results["variant"])]
@@ -210,8 +210,8 @@ def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = Tr
                 hovertemplate="%{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
-    _layout(fig, "Final value ÷ total contributed across all windows (box = p25-p75, whiskers = 1.5 IQR)",
-            "Multiple", height=440, unified=False)
+    _layout(fig, f"Final value ÷ total contributed across all windows, {dollars(real)} "
+                 "(box = p25-p75, whiskers = 1.5 IQR)", "Multiple", height=440, unified=False)
     fig.update_layout(boxmode="group", boxgap=0.25, boxgroupgap=0.1)
     fig.update_xaxes(categoryorder="array", categoryarray=variants)
     if log:
@@ -221,9 +221,11 @@ def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = Tr
     return fig
 
 
-def median_vs_p5_scatter(results: pd.DataFrame, variant_order: list[str], metric: str = "multiple") -> go.Figure:
+def median_vs_p5_scatter(
+    results: pd.DataFrame, variant_order: list[str], metric_key: str = "multiple", real: bool = False
+) -> go.Figure:
     """One point per variant x rule: typical outcome (x) vs. bad-case outcome (y)."""
-    g = results.groupby(["variant", "rule"], sort=False)[metric]
+    g = results.groupby(["variant", "rule"], sort=False)[metric_key]
     pts = pd.DataFrame({"p50": g.median(), "p5": g.quantile(0.05)}).reset_index()
     fig = go.Figure()
     for rule in pts["rule"].drop_duplicates():
@@ -246,7 +248,8 @@ def median_vs_p5_scatter(results: pd.DataFrame, variant_order: list[str], metric
             x=[None], y=[None], mode="markers", name=v, legend="legend2", hoverinfo="skip",
             marker=dict(size=10, color=NEUTRAL, symbol=SYMBOLS[variant_order.index(v) % len(SYMBOLS)]),
         ))
-    _layout(fig, "Median vs. 5th-percentile outcome (up and right is better)", "5th percentile (final ÷ contributed)",
+    title = "Median vs. 5th-percentile outcome (up and right is better)"
+    _layout(fig, title + (", inflation-adjusted" if real else ""), "5th percentile (final ÷ contributed)",
             height=500, unified=False)
     fig.update_layout(
         legend=dict(title=dict(text="Colour = rule")),
@@ -318,6 +321,47 @@ def tracking_chart(report) -> go.Figure:
     return fig
 
 
+def yearly_inflation(inflation: pd.Series, estimated: pd.DatetimeIndex | None = None) -> pd.DataFrame:
+    """Calendar-year CPI inflation from monthly changes.
+
+    Columns: `inflation` (compounded over the year's months), `months` (months with data)
+    and `estimated` (months filled at the fallback rate or interpolated).
+    """
+    pi = inflation.dropna()
+    g = (1.0 + pi).groupby(pi.index.year)
+    out = pd.DataFrame({"inflation": g.prod() - 1.0, "months": g.size()})
+    years = pd.Series(pd.DatetimeIndex(estimated if estimated is not None else []).year)
+    out["estimated"] = years.value_counts().reindex(out.index).fillna(0).astype(int)
+    out.index.name = "year"
+    return out
+
+
+def _year_note(months: int, estimated: int) -> str:
+    parts = []
+    if months < 12:
+        parts.append(f"{months} months so far")
+    if estimated:
+        parts.append(f"{estimated} month{'s' if estimated > 1 else ''} estimated")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def inflation_chart(inflation: pd.Series, estimated: pd.DatetimeIndex | None = None) -> go.Figure:
+    """Yearly CPI inflation as bars. Partial years and years with estimated months are gray."""
+    yr = yearly_inflation(inflation, estimated)
+    gray = (yr["months"] < 12) | (yr["estimated"] > 0)
+    fig = go.Figure(go.Bar(
+        x=yr.index, y=yr["inflation"], name="CPI inflation",
+        marker=dict(color=[NEUTRAL if g else SERIES[1] for g in gray], line=dict(width=0)),
+        customdata=[_year_note(m, e) for m, e in zip(yr["months"], yr["estimated"])],
+        hovertemplate="%{x}: %{y:.1%}%{customdata}<extra></extra>",
+    ))
+    fig.add_hline(y=0, line=dict(color=AXIS, width=1))
+    _layout(fig, "Yearly inflation (CPI-U, December to December)", "Inflation", height=340, unified=False)
+    fig.update_layout(showlegend=False, bargap=0.15)
+    fig.update_yaxes(tickformat=".0%")
+    return fig
+
+
 def tracking_ratio_chart(report) -> go.Figure:
     ratio = report.sim_level / report.actual_level
     fig = go.Figure(_line(ratio.index, ratio, "Simulated ÷ actual", NEUTRAL, hover="%{y:.3f}"))
@@ -377,15 +421,16 @@ def mix_bar_html(weights: dict[str, float], fund_order: list[str], labels: dict[
             f'<div class="ep-keys">{"".join(keys)}</div></div>')
 
 
-def results_table_html(rows: list[dict], metrics: list[str]) -> str:
+def results_table_html(rows: list[dict], metrics: list[str], real: bool = False) -> str:
     """Rule-by-rule results: name, plain hint and color swatch, then large tabular numerals.
 
     rows: dicts with "name", "hint", "color" and one value per metric key.
-    Column headers keep the technical term; the plain explanation is the hover tip.
+    Column headers keep the technical term and say which dollars they show (`real`);
+    the plain explanation is the hover tip.
     """
     head = ['<th class="ep-rule-col" scope="col">Rule</th>']
     for i, m in enumerate(metrics):
-        t = METRICS[m]
+        t = metric(m, real)
         head.append(f'<th scope="col">{term_html(t.label, t.help, align="right" if i >= len(metrics) - 2 else "center")}</th>')
     body = []
     for r in rows:

@@ -47,7 +47,7 @@ bt/narrative.py         auto-written takeaways (no Streamlit)
 bt/portfolios.py        portfolio validation, effective leverage, YAML save (no Streamlit)
 config/portfolios.yaml  named allocations (weights in percent, must sum to 100)
 config/settings.yaml    tickers, proxy chains, dividend-yield fallbacks, LETF costs, crash windows, defaults
-bt/data.py              download, parquet cache, proxy splicing (+ splice boundaries)
+bt/data.py              download, parquet cache, proxy splicing (+ splice boundaries), CPI / monthly inflation
 bt/letf.py              leveraged ETF simulation + validation
 bt/engine.py            monthly portfolio simulation (batched over start dates)
 bt/rules.py             rebalancing rules: none, calendar, band, buy_only, hybrid
@@ -67,6 +67,7 @@ tests/                  pytest; offline by default, synthetic fixtures
 - Weights sum to 1 (within `1e-9`) after every step. Holdings never go negative. No cash drag: all cash is invested each step.
 - **Drawdown is measured on the time-weighted unit index**, not raw portfolio value, so contributions don't mask losses. Value is still reported separately.
 - Effective leverage = Σ weightᵢ × leverageᵢ (TQQQ = 3, others = 1, from config).
+- **Real (inflation-adjusted) mode deflates the inputs, not the engine.** `MarketData.real()` returns a memoized copy with monthly returns `(r − π)/(1 + π)` and daily returns deflated by `(1 + π)^(1/n_days)`; `run_single` / `run_rolling` take `real=`, and `RunResult.real` tells `daily_path` which daily returns to use. Engine and rules never see inflation. Nominal is the default and must stay bit-identical (tested with zero inflation). Real results are in start-date dollars. UI labels come from `glossary.metric(key, real)` / `glossary.dollars(real)`, and every cached computation takes `real` in its key.
 - No transaction costs or taxes (out of scope unless added to the spec).
 - All assumptions (proxies, yields, expense ratios, borrow spread, crash dates) live in `config/settings.yaml`, never hard-coded.
 - Use pandas month-end alias `"ME"` (not the deprecated `"M"`). Month labels are calendar month-ends (`bt.engine.month_end_label`).

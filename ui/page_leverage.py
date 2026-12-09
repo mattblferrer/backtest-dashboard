@@ -32,7 +32,8 @@ target_lev = effective_leverage(weights, S.LEVERAGE)
 lev_fund = max((f for f in funds if S.LEVERAGE.get(f, 1) > 1), key=lambda f: weights[f])
 fund_target = weights[lev_fund] / total
 
-out = S.single_runs(variant, weights, start, horizon, specs)
+real = S.real_mode()  # leverage doesn't depend on it, but sharing the mode reuses cached runs
+out = S.single_runs(variant, weights, start, horizon, specs, real)
 if out:
     frames, _, _ = out
     S.takeaway(narrative.leverage(variant, target_lev, frames, lev_fund, fund_target))
@@ -41,7 +42,7 @@ if out:
 
 st.subheader("Across every start date")
 window_years = S.window_picker()
-results, _ = S.rolling_results({variant: weights}, specs, window_years)
+results, _ = S.rolling_results({variant: weights}, specs, window_years, real)
 if results.empty:
     st.info(f"{variant} doesn't have {window_years} years of history.")
 else:

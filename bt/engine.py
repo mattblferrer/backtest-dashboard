@@ -11,6 +11,11 @@ rolling runner can simulate every start date in one pass.
 
 A time-weighted unit index (`nav`) is tracked alongside dollar value: contributions
 buy units at the current NAV, so drawdowns measured on `nav` aren't masked by new money.
+
+Real (inflation-adjusted) mode deflates the market data *before* simulating
+(`MarketData.real()`), so the engine and rules are the same in both modes. Results
+are then in start-date dollars and the contribution amounts are read as constant
+purchasing power.
 """
 from __future__ import annotations
 
@@ -19,7 +24,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from bt.data import SplicedSeries
+from bt.data import SplicedSeries, month_end_label, monthly_inflation
 from bt.rules import Rule, StepContext
 
 TOL = 1e-9
@@ -61,21 +66,68 @@ class ContributionSchedule:
 # ---------------------------------------------------------------------------
 # Market data (monthly returns for the engine, daily returns for drawdown paths)
 # ---------------------------------------------------------------------------
-def month_end_label(dates) -> pd.DatetimeIndex:
-    """Map dates to their calendar month-end label."""
-    return pd.DatetimeIndex(dates).normalize() + pd.offsets.MonthEnd(0)
-
-
 @dataclass
 class MarketData:
     monthly: pd.DataFrame  # month-end label x fund; NaN where the fund has no full month of data
     daily: pd.DataFrame  # union trading calendar x fund; NaN before a fund starts, 0 on its missing days
     leverage: pd.Series  # fund -> leverage factor
     boundaries: dict = field(default_factory=dict)  # fund -> list[Boundary]
+    inflation: pd.Series | None = None  # monthly CPI change on `monthly.index`
+    inflation_filled: pd.DatetimeIndex = field(default_factory=lambda: pd.DatetimeIndex([]))  # fallback months
+    inflation_interpolated: pd.DatetimeIndex = field(default_factory=lambda: pd.DatetimeIndex([]))  # gaps in CPI
+    is_real: bool = False  # True for the deflated copy returned by real()
+    _real: MarketData | None = field(default=None, repr=False, compare=False)
 
     @property
     def funds(self) -> list[str]:
         return list(self.monthly.columns)
+
+    def real(self) -> MarketData:
+        """A copy with every return deflated by CPI (start-date dollars). Built once, then reused.
+
+        Monthly: (1 + r) / (1 + pi) - 1. Daily: each month's inflation is spread evenly
+        (geometrically) over that month's trading days, so the deflated daily returns
+        compound to the deflated monthly return. Written as (r - pi) / (1 + pi), which
+        returns r exactly when pi is 0. NaN (no data) stays NaN, so valid start dates don't change.
+        """
+        if self.is_real:
+            return self
+        if self._real is None:
+            if self.inflation is None:
+                raise ValueError("no inflation data loaded: real-dollar mode needs CPI")
+            pi = self.inflation.reindex(self.monthly.index)
+            if pi.isna().any():
+                raise ValueError("inflation series doesn't cover every month")
+            monthly = self.monthly.sub(pi, axis=0).div(1.0 + pi, axis=0)
+            labels = month_end_label(self.daily.index)
+            n_days = pd.Series(1.0, index=self.daily.index).groupby(labels).transform("size").to_numpy()
+            pi_day = pi.reindex(labels).fillna(0.0).to_numpy()
+            delta = (1.0 + pi_day) ** (1.0 / n_days) - 1.0
+            daily = self.daily.sub(delta, axis=0).div(1.0 + delta, axis=0)
+            self._real = MarketData(
+                monthly=monthly,
+                daily=daily,
+                leverage=self.leverage.copy(),
+                boundaries=self.boundaries,
+                inflation=self.inflation,
+                inflation_filled=self.inflation_filled,
+                inflation_interpolated=self.inflation_interpolated,
+                is_real=True,
+            )
+        return self._real
+
+    def for_mode(self, real: bool) -> MarketData:
+        return self.real() if real else self
+
+    def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
+        """CPI rise over the n_months after each month-end start (e.g. 0.8 = prices up 80%)."""
+        if self.inflation is None:
+            raise ValueError("no inflation data loaded")
+        pos = self.monthly.index.get_indexer(month_end_label(np.atleast_1d(pd.to_datetime(starts))))
+        if (pos < 0).any() or (pos + n_months >= len(self.monthly.index)).any():
+            raise ValueError("start dates outside the data range")
+        growth = np.concatenate([[1.0], np.cumprod(1.0 + self.inflation.reindex(self.monthly.index).to_numpy())])
+        return growth[pos + 1 + n_months] / growth[pos + 1] - 1.0
 
     def valid_starts(self, funds: list[str], n_months: int) -> pd.DatetimeIndex:
         """Month-end labels from which every fund in `funds` has n_months of full data."""
@@ -103,10 +155,16 @@ class MarketData:
         return block.to_numpy()
 
 
-def prepare_market(universe: dict[str, SplicedSeries], leverage: dict[str, float] | None = None) -> MarketData:
+def prepare_market(
+    universe: dict[str, SplicedSeries],
+    leverage: dict[str, float] | None = None,
+    cpi: pd.Series | None = None,
+    inflation_fallback: float = 0.025,
+) -> MarketData:
     """Build monthly + daily return tables from spliced fund series.
 
     The final month is dropped if the data stops before its last business day.
+    `cpi` (monthly index level) is optional; without it the market has no real-dollar mode.
     """
     leverage = leverage or {}
     monthly, daily = {}, {}
@@ -126,23 +184,39 @@ def prepare_market(universe: dict[str, SplicedSeries], leverage: dict[str, float
     # After a fund starts, a missing day means "no move" (calendar mismatch between sources).
     started = daily.notna().cummax()
     daily = daily.where(~started | daily.notna(), 0.0)
+    inflation, filled, interpolated = None, pd.DatetimeIndex([]), pd.DatetimeIndex([])
+    if cpi is not None:
+        inflation, filled, interpolated = monthly_inflation(cpi, monthly.index, inflation_fallback)
     return MarketData(
         monthly=monthly,
         daily=daily,
         leverage=pd.Series({f: float(leverage.get(f, 1.0)) for f in monthly.columns}),
         boundaries={f: s.boundaries for f, s in universe.items()},
+        inflation=inflation,
+        inflation_filled=filled,
+        inflation_interpolated=interpolated,
     )
 
 
 def load_market(settings: dict | None = None, refresh: bool = False) -> MarketData:
-    """Convenience: build the full universe from config and prepare it."""
+    """Convenience: build the full universe from config and prepare it (with CPI for real mode).
+
+    If CPI can't be loaded (offline with no cache), the market still loads, without real mode.
+    """
+    import logging
+
     from bt.config import load_settings
-    from bt.data import build_universe
+    from bt.data import build_universe, load_cpi
 
     settings = settings or load_settings()
     universe = build_universe(settings, refresh)
     lev = {f: spec.get("leverage", 1) for f, spec in settings["funds"].items()}
-    return prepare_market(universe, lev)
+    try:
+        cpi = load_cpi(settings, refresh)
+    except Exception as exc:  # network down and nothing cached
+        logging.getLogger(__name__).warning("CPI unavailable (%s): real-dollar mode is off", exc)
+        cpi = None
+    return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"])
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +234,7 @@ class RunResult:
     trades: np.ndarray | None = None  # (n_runs, n+1, k) if keep_trades
     dates: pd.DatetimeIndex | None = None  # (n+1,) month-end labels, single runs only
     starts: pd.DatetimeIndex | None = None  # (n_runs,) start labels, batched runs
+    real: bool = False  # True: values are in start-date dollars (inflation-adjusted)
 
     @property
     def n_months(self) -> int:
@@ -286,13 +361,20 @@ def run_single(
     years: float,
     schedule: ContributionSchedule,
     rule: Rule,
+    *,
+    real: bool = False,
     **kwargs,
 ) -> RunResult:
-    """Simulate one portfolio from month-end `start` for `years` years."""
+    """Simulate one portfolio from month-end `start` for `years` years.
+
+    real=True runs on CPI-deflated returns (results in start-date dollars).
+    """
+    market = market.for_mode(real)
     funds, targets = normalize_targets(weights)
     n = int(round(years * 12))
     R = market.window(funds, start, n)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, **kwargs)
+    res.real = market.is_real
     start = month_end_label([start])[0]
     i = market.monthly.index.get_loc(start)
     res.dates = market.monthly.index[i : i + n + 1]
@@ -303,9 +385,11 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     """Daily portfolio value and NAV for a single run (holdings fixed within each month).
 
     The value on each month's last trading day equals the engine's pre-trade value for that month.
+    Uses the deflated daily returns if the result is in real dollars.
     """
     if result.dates is None:
         raise ValueError("daily_path needs a result from run_single (dates attached)")
+    market = market.for_mode(result.real)
     dates = result.dates
     d = market.daily.loc[(market.daily.index > dates[0]) & (market.daily.index <= dates[-1]), result.funds]
     d = d.fillna(0.0)
