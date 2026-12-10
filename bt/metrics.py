@@ -77,25 +77,42 @@ def irr(
 
 def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame:
     """One row per run: final value, contributed, multiple, IRR, TWR CAGR, max drawdown, peak net and gross
-    leverage, trading costs paid (in dollars and as a share of final value) and turnover."""
+    leverage, trading costs paid (in dollars and as a share of final value) and turnover.
+
+    With a withdrawal phase it adds: success (1 if the run never ran out, else 0), years_lasted (years of
+    withdrawals paid in full), retire_value (value when withdrawals began), lowest_value (lowest month-end
+    value from then on) and total_withdrawn. IRR counts withdrawals as money coming back to you.
+    """
     n = result.n_months
     final = result.value[:, -1]
     contributed = result.contributed[-1]
+    withdrawn = result.withdrawn if result.withdraws else None
+    lev, gross = result.effective_leverage, result.gross
+    if result.depleted.any():  # NaN after a run ran out
+        lev, gross = np.where(np.isnan(lev), -np.inf, lev), np.where(np.isnan(gross), -np.inf, gross)
     df = pd.DataFrame(
         {
             "final_value": final,
             "contributed": contributed,
             "multiple": final / contributed,
-            "irr": irr(schedule.cashflows(final, n), guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0),
+            "irr": irr(schedule.cashflows(final, n, withdrawn),
+                       guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0),
             "twr_cagr": cagr(result.nav),
             "max_drawdown": max_drawdown(result.nav),
-            "peak_leverage": result.effective_leverage.max(axis=1),
-            "peak_gross_leverage": result.gross.max(axis=1),
+            "peak_leverage": lev.max(axis=1),
+            "peak_gross_leverage": gross.max(axis=1),
             "costs_paid": result.total_costs,
             "cost_share": np.divide(result.total_costs, final, out=np.full_like(final, np.nan), where=final > 0),
             "turnover": result.turnover,
         }
     )
+    if result.withdraws:
+        s, dep = result.withdraw_start, result.depleted_step
+        df["success"] = (dep < 0).astype(float)
+        df["years_lasted"] = np.where(dep < 0, n - s, dep - s) / 12.0
+        df["retire_value"] = result.retire_value
+        df["lowest_value"] = result.value[:, s:].min(axis=1)
+        df["total_withdrawn"] = result.total_withdrawn
     if result.starts is not None:
         df.index = pd.Index(result.starts, name="start")
     return df

@@ -31,6 +31,7 @@ if not variants or not specs:
     st.info("Pick at least one portfolio and one rebalancing rule above.")
     st.stop()
 
+S.check_plan()
 real = S.real_mode()
 results, overlap = S.rolling_results({v: ports[v] for v in variants}, specs, window_years, real)
 if results.empty:
@@ -53,9 +54,13 @@ st.warning(
 st.subheader("Percentiles across windows")
 metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "peak_gross_leverage", "twr_cagr",
                   "costs_paid", "cost_share", "turnover"]
-metrics = st.multiselect("Metrics", metric_choices,
-                         default=["multiple", "irr", "max_drawdown", "peak_leverage", "costs_paid"],
-                         format_func=lambda m: glossary.metric(m, real).label, key="roll_metrics")
+default_metrics = ["multiple", "irr", "max_drawdown", "peak_leverage", "costs_paid"]
+if S.withdrawing():
+    metric_choices = ["success", "years_lasted", "total_withdrawn", "lowest_value", "retire_value"] + metric_choices
+    default_metrics = ["success", "years_lasted", "final_value", "total_withdrawn", "max_drawdown"]
+metrics = st.multiselect("Metrics", metric_choices, default=default_metrics,
+                         format_func=lambda m: glossary.metric(m, real).label,
+                         key="roll_metrics_wd" if S.withdrawing() else "roll_metrics")
 if metrics:
     tab = percentile_table(shown, metrics)
     tab.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in tab.index], names=["Portfolio", "Rule"])
@@ -72,7 +77,9 @@ if metrics:
                + f", {S.costs_phrase(costs_on)}.")
     with st.expander("What these columns mean"):
         lines = [f"**{glossary.TERMS['percentiles'].label}**: {glossary.TERMS['percentiles'].help} "
-                 "For max drawdown, p5 is the worst 5% of windows (the deepest losses)."]
+                 "For max drawdown, p5 is the worst 5% of windows (the deepest losses)."
+                 + (" Success rate is one number: the share of windows where the money lasted."
+                    if "success" in metrics else "")]
         lines += [f"**{glossary.metric(m, real).label}**: {glossary.metric(m, real).help}" for m in metrics]
         st.markdown("\n\n".join(lines))
 

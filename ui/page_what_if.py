@@ -22,6 +22,7 @@ if not specs:
     st.stop()
 
 weights = ports[variant]
+S.check_plan()
 real = S.real_mode()
 single_fund = len(weights) == 1
 if single_fund:  # every rule gives the same result: run one, label it "any rule"
@@ -38,7 +39,8 @@ target_lev = effective_leverage(weights, S.LEVERAGE)
 left, right = st.columns([3, 2], gap="large")
 with left:
     inflation = S.run_inflation(start, horizon) if real else None
-    S.takeaway(narrative.single_run(variant, start, end, sums, target_lev, inflation))
+    withdraw = S.withdraw_phrase() if S.withdrawing() else None
+    S.takeaway(narrative.single_run(variant, start, end, sums, target_lev, inflation, withdraw))
 with right:
     st.html(f'<p class="ep-meta">{variant} target mix</p>')
     S.mix_summary(weights)
@@ -58,16 +60,22 @@ if S.has_inverse(weights):  # gross exposure only differs from net leverage with
 costs_on = bool(S.cost_key(weights))
 if costs_on:
     table_metrics += ["costs_paid", "turnover"]
+first = next(iter(sums.values()))
+if S.withdrawing():  # what matters once you withdraw: did it last, what it paid, how low it got
+    table_metrics = ["final_value", "depleted_at", "years_lasted", "total_withdrawn", "lowest_value", "irr",
+                     "max_drawdown"] + (["costs_paid"] if costs_on else [])
 st.html(charts.results_table_html(rows, table_metrics, real=real))
-contributed = next(iter(sums.values()))["contributed"]
+plan_note = (f" Withdrawals of {S.withdraw_phrase()} began in {first['withdraw_start']:%b %Y}."
+             if S.withdrawing() else "")
 st.caption(
-    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(contributed)} in total. Amounts are in "
-    f"{glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it means."
+    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(first['contributed'])} in total.{plan_note} Amounts "
+    f"are in {glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it means."
 )
 
 _, c2 = st.columns([4, 1])
 log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)
-st.plotly_chart(charts.value_chart(frames, log=log_scale, real=real), width="stretch")
+st.plotly_chart(charts.value_chart(frames, log=log_scale, real=real, withdraw_start=first.get("withdraw_start")),
+                width="stretch")
 st.plotly_chart(charts.drawdown_chart(paths), width="stretch")
 wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label,
                              default=list(frames)[0], required=True, key="weights_rule")

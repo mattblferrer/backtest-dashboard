@@ -124,3 +124,30 @@ def test_mix_bar_html_uses_fixed_fund_colors():
     assert f"background:{charts.SERIES[2]}" in html  # TQQQ keeps its slot, whatever the mix order
     assert 'aria-label="TQQQ 15%, VOO 85%"' in html
     assert "flex:85.000000" in html
+
+
+def test_withdrawal_figures_build(market):
+    from bt.rolling import success_by_rate, value_paths
+
+    sched = ContributionSchedule(10_000, 200, 0, withdraw_years=2, withdraw_strategy="percent_of_value",
+                                 withdraw_rate=0.3)
+    rules = [NoRebalance(), BuyOnly()]
+    sweep = success_by_rate(market, PORTS, rules, 3, sched, [0.1, 0.3, 0.6])
+    fig = charts.success_rate_chart(sweep, ORDER, plan_rate=0.3)
+    assert len(fig.data) == len(PORTS) * len(rules)
+    assert sum(t.showlegend for t in fig.data) == len(rules)  # one legend entry per rule
+    assert [a.text for a in fig.layout.annotations] == ORDER  # one panel per portfolio, in portfolio order
+
+    _, res = value_paths(market, PORTS["lev"], BuyOnly(), 3, sched)
+    res.value[0, 20:] = 0.0  # pretend one window ran out
+    res.depleted_step[0] = 20
+    for log in [True, False]:
+        f = charts.value_paths_chart(res, "buy_only", log=log)
+        names = [t.name for t in f.data]
+        assert names[0].startswith("Lasted (") and names[1] == "Ran out (1)" and names[-1].startswith("Median")
+        assert f.data[-1].line.color == charts.rule_color("buy_only")
+    assert len(f.layout.shapes) == 1  # withdrawals begin after a year of contributions
+
+    one = run_single(market, PORTS["lev"], "2004-01-31", 3, sched, BuyOnly())
+    v = charts.value_chart({"buy_only": one.frame()}, log=True, withdraw_start=one.dates[one.withdraw_start])
+    assert len(v.layout.shapes) == 1 and v.layout.annotations[0].text == "withdrawals begin"

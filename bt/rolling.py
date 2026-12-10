@@ -10,6 +10,11 @@ commission; results then include the costs paid and turnover.
 
 With real=True every window runs on CPI-deflated returns (start-date dollars) and the
 results gain an `inflation` column: the CPI rise over each window.
+
+With a withdrawal phase in the schedule, each window is the accumulation years plus the
+withdrawal years, and the results add `success`, `years_lasted`, `retire_value`,
+`lowest_value`, `total_withdrawn` and `depleted_at`. `success_by_rate` sweeps the withdrawal
+rate across every window; `value_paths` returns every window's value path for charts.
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ from bt.engine import (
     month_end_label,
     normalize_targets,
     simulate,
+    withdrawal_inflation,
 )
 from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
@@ -37,6 +43,8 @@ from bt.rules import Rule, make_rule
 
 PERCENTILES = (5, 25, 50, 75, 95)
 METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
+WITHDRAW_METRICS = ["success", "years_lasted", "retire_value", "lowest_value", "total_withdrawn"]
+SHARE_METRICS = {"success"}  # 0/1 per window: tables show the share of windows, not percentiles
 METRIC_LABELS = {key: term.label for key, term in GLOSSARY_METRICS.items()}
 
 
@@ -107,7 +115,12 @@ def intramonth_max_drawdown(
         b = min(a + chunk, n_runs)
         g = G[pos[a:b, None] + months]  # (r, n, days, k): month t of each run
         h = result.holdings[a:b, :-1]  # holdings after the previous month-end's trades
-        nav = np.einsum("rtk,rtdk->rtd", h, g) / result.units[a:b, :-1, None]
+        units = result.units[a:b, :-1, None]
+        if result.depleted[a:b].any():  # no units left once a run is out: NAV frozen
+            with np.errstate(divide="ignore", invalid="ignore"):
+                nav = np.where(units > 0, np.einsum("rtk,rtdk->rtd", h, g) / units, result.nav[a:b, 1:, None])
+        else:
+            nav = np.einsum("rtk,rtdk->rtd", h, g) / units
         nav = nav.reshape(b - a, n * n_days)
         peak = np.maximum(np.maximum.accumulate(nav, axis=1), 1.0)  # NAV starts at 1
         out[a:b] = np.minimum((nav / peak).min(axis=1) - 1.0, 0.0)
@@ -142,7 +155,11 @@ def run_rolling(
     real: bool = False,
     costs: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """One row per (variant, rule, start date) with outcome metrics for that window."""
+    """One row per (variant, rule, start date) with outcome metrics for that window.
+
+    window_years is the whole window: with withdrawals, the accumulation years plus
+    `schedule.withdraw_years`.
+    """
     market = market.for_mode(real)
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
@@ -158,6 +175,7 @@ def run_rolling(
             continue
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
+        infl = withdrawal_inflation(market, schedule, starts, n)
         G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
         ends = market.monthly.index[pos + n]
         single_fund = len(funds) == 1  # every rule gives identical results: simulate once
@@ -170,7 +188,8 @@ def run_rolling(
                 timings.runs += len(starts)
                 continue
             t0 = time.perf_counter()
-            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate)
+            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate,
+                           inflation=infl, real=market.is_real)
             res.starts = starts
             t1 = time.perf_counter()
             df = summarize(res, schedule).reset_index()
@@ -182,6 +201,10 @@ def run_rolling(
             df.insert(0, "variant", variant)
             df.insert(1, "rule", repr(rule))
             df.insert(3, "end", ends)
+            if res.withdraws:
+                dep = res.depleted_step
+                df["depleted_at"] = pd.DatetimeIndex(
+                    np.where(dep >= 0, market.monthly.index[pos + np.maximum(dep, 0)], pd.NaT))
             if market.is_real:
                 df["inflation"] = market.cumulative_inflation(starts, n)
             frames.append(df)
@@ -204,14 +227,116 @@ def percentile_table(
 ) -> pd.DataFrame:
     """Rows: variant x rule. Columns: (metric, pXX) plus the window count.
 
-    Note: for drawdown, p5 is the *worst* 5% (most negative).
+    Note: for drawdown, p5 is the *worst* 5% (most negative). `success` (0 or 1 per window)
+    gets one column, ("success", "share"): the share of windows that never ran out.
     """
     g = results.groupby(["variant", "rule"], sort=False)
-    tab = g[metrics].quantile([p / 100 for p in q]).unstack()
-    tab.columns = pd.MultiIndex.from_tuples([(m, f"p{round(p * 100)}") for m, p in tab.columns])
-    tab = tab[[(m, f"p{p}") for m in metrics for p in q]]
-    tab.insert(0, ("windows", "n"), g.size())
-    return tab
+    spread = [m for m in metrics if m not in SHARE_METRICS]
+    qs = g[spread].quantile([p / 100 for p in q]).unstack() if spread else None
+    cols = {("windows", "n"): g.size()}
+    for m in metrics:
+        if m in SHARE_METRICS:
+            cols[(m, "share")] = g[m].mean()
+        else:
+            cols.update({(m, f"p{p}"): qs[(m, p / 100)] for p in q})
+    return pd.DataFrame(cols)
+
+
+def withdrawal_table(results: pd.DataFrame) -> pd.DataFrame:
+    """Rows: variant x rule. How often and how soon the plan ran out across windows.
+
+    Columns: windows, success (share that never ran out), failures, shortest (fewest years
+    of withdrawals paid in full), median final value, and the start month of the worst window.
+    """
+    g = results.groupby(["variant", "rule"], sort=False)
+    # worst window: fewest years lasted, then the lowest final value
+    worst = (results.sort_values(["years_lasted", "final_value"], kind="stable")
+             .drop_duplicates(["variant", "rule"]).set_index(["variant", "rule"]))
+    out = pd.DataFrame({
+        "windows": g.size(),
+        "success": g["success"].mean(),
+        "failures": g["success"].agg(lambda x: int((x == 0).sum())),
+        "shortest": g["years_lasted"].min(),
+        "final_p50": g["final_value"].median(),
+        "final_p5": g["final_value"].quantile(0.05),
+    })
+    out["worst_start"] = worst["start"].reindex(out.index)
+    return out
+
+
+def success_by_rate(
+    market: MarketData,
+    portfolios: dict[str, dict[str, float]],
+    rules: list[Rule],
+    window_years: int,
+    schedule: ContributionSchedule,
+    rates,
+    *,
+    real: bool = False,
+    costs: dict[str, float] | None = None,
+    max_elems: int = 6_000_000,
+) -> pd.DataFrame:
+    """Share of windows that never ran out, for each withdrawal rate (one row per variant x rule x rate).
+
+    Every (window, rate) pair is one run of a single batched simulation (chunked to stay under
+    ~`max_elems` floats of returns), so a sweep costs a few simulations, not one per rate.
+    """
+    if not schedule.withdraws:
+        raise ValueError("success_by_rate needs a schedule with withdrawal years")
+    market = market.for_mode(real)
+    n = int(window_years * 12)
+    rates = np.asarray(rates, dtype=float)
+    rows = []
+    for variant, weights in portfolios.items():
+        funds, targets = normalize_targets(weights)
+        starts, _, R = window_tensor(market, funds, n)
+        if len(starts) == 0:
+            continue
+        lev = market.leverage[funds].to_numpy()
+        rate = cost_vector(costs, funds)
+        infl = withdrawal_inflation(market, schedule, starts, n)
+        n_s = len(starts)
+        per_chunk = max(1, max_elems // max(1, n_s * n * len(funds)))  # rates per simulation
+        first = None
+        for rule in rules:
+            if len(funds) == 1 and first is not None:  # every rule gives the same result
+                rows += [{**r, "rule": repr(rule)} for r in first]
+                continue
+            out = []
+            for a in range(0, len(rates), per_chunk):
+                chunk = rates[a:a + per_chunk]
+                m = len(chunk)
+                res = simulate(np.tile(R, (m, 1, 1)), targets, schedule, rule, lev, check=False, costs=rate,
+                               inflation=None if infl is None else np.tile(infl, (m, 1)), real=market.is_real,
+                               withdraw_rate=np.repeat(chunk, n_s))
+                ok = ~res.depleted.reshape(m, n_s)
+                out += [{"variant": variant, "rule": repr(rule), "rate": float(x), "windows": n_s,
+                         "success": float(o.mean())} for x, o in zip(chunk, ok)]
+            rows += out
+            first = out
+    return pd.DataFrame(rows, columns=["variant", "rule", "rate", "windows", "success"])
+
+
+def value_paths(
+    market: MarketData,
+    weights: dict[str, float],
+    rule: Rule,
+    window_years: int,
+    schedule: ContributionSchedule,
+    *,
+    real: bool = False,
+    costs: dict[str, float] | None = None,
+) -> tuple[pd.DatetimeIndex, RunResult]:
+    """Every window's run for one portfolio and rule: (start dates, batched RunResult)."""
+    market = market.for_mode(real)
+    n = int(window_years * 12)
+    funds, targets = normalize_targets(weights)
+    starts, _, R = window_tensor(market, funds, n)
+    res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, check=False,
+                   costs=cost_vector(costs, funds), inflation=withdrawal_inflation(market, schedule, starts, n),
+                   real=market.is_real)
+    res.starts, res.real = starts, market.is_real
+    return starts, res
 
 
 def crash_overlap(
@@ -259,7 +384,14 @@ def _main() -> None:
     ap.add_argument("--no-daily-dd", action="store_true", help="skip the exact daily drawdown")
     ap.add_argument("--real", action="store_true", help="inflation-adjusted (start-date dollars)")
     ap.add_argument("--no-costs", action="store_true", help="free trading (no bid/ask spreads or commissions)")
+    ap.add_argument("--withdraw", action="store_true",
+                    help="withdrawal plan from settings.yaml defaults.withdraw: success rates per portfolio and rule")
+    ap.add_argument("--rate", type=float, help="with --withdraw: withdrawal rate, e.g. 0.04")
+    ap.add_argument("--strategy", choices=["fixed_rate", "percent_of_value"], help="with --withdraw")
     args = ap.parse_args()
+    if args.withdraw:
+        _withdraw_report(args)
+        return
     if not args.bench:
         ap.print_help()
         return
@@ -297,6 +429,28 @@ def _main() -> None:
         shown = ["multiple", "irr", "max_drawdown", "peak_leverage"] + ([] if costs is None else ["cost_share"])
         tab = percentile_table(res, shown, (5, 50, 95))
         print(tab.round(3).to_string())
+
+
+def _withdraw_report(args) -> None:
+    from bt.config import load_portfolios, load_settings
+    from bt.engine import load_market
+
+    settings = load_settings()
+    d, w = settings["defaults"], settings["defaults"]["withdraw"]
+    market = load_market(settings)
+    sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], withdraw_years=w["years"],
+                                 withdraw_strategy=args.strategy or w["strategy"],
+                                 withdraw_rate=w["rate"] if args.rate is None else args.rate)
+    years = int(w["accumulate_years"]) + int(w["years"])
+    costs = None if args.no_costs else cost_rates(settings)
+    t0 = time.perf_counter()
+    res = run_rolling(market, load_portfolios(), default_rules(settings), years, sched, real=args.real, costs=costs)
+    print(f"{w['accumulate_years']} years contributing, then {sched.withdraw_years} years withdrawing "
+          f"{sched.withdraw_rate:.2%} ({sched.withdraw_strategy}); "
+          f"{'real' if args.real else 'nominal'} dollars; {time.perf_counter() - t0:.2f}s")
+    pd.set_option("display.width", 250)
+    tab = withdrawal_table(res)
+    print(tab.round({c: 3 for c in tab.select_dtypes("number")}).to_string())
 
 
 if __name__ == "__main__":

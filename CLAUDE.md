@@ -28,6 +28,7 @@ pip install -r requirements.txt
 
 streamlit run app.py              # run the app (tabs compute lazily; results cached)
 python -m bt.rolling --bench      # rolling-window timing + summary tables
+python -m bt.rolling --withdraw   # success rates of the default withdrawal plan (--rate, --strategy, --real)
 pytest                            # offline unit tests (default)
 pytest -m network                 # tests that download real data
 python -m bt.data --refresh       # force-refresh the price cache
@@ -39,7 +40,7 @@ python -m bt.letf --validate      # every simulated fund vs. its real fund (or -
 ```
 app.py                  Streamlit entry: CSS, init_state, sidebar "Your plan", st.navigation
 ui/state.py             shared session state, cached computation, cross-page widgets
-ui/page_*.py            one file per page (Portfolios, What if…, start dates, Leverage creep, Data)
+ui/page_*.py            one file per page (Portfolios, What if…, start dates, Will it last?, Leverage creep, Data)
 ui/style.css            "Engineering paper" CSS; .streamlit/config.toml holds the theme
 bt/charts.py            Plotly figure builders + table/HTML formatters (no Streamlit imports)
 bt/glossary.py          plain-language help for metrics, terms, rules (no Streamlit)
@@ -49,9 +50,9 @@ config/portfolios.yaml  named allocations (weights in percent, must sum to 100)
 config/settings.yaml    tickers, proxy chains, fund categories, dividend-yield fallbacks, LETF costs, trading costs, crash windows, defaults
 bt/data.py              download, parquet cache, proxy splicing (+ splice boundaries), blends, T-bill splice, CPI / monthly inflation
 bt/letf.py              leveraged / inverse ETF simulation (any L) + validation of every simulated fund
-bt/engine.py            monthly portfolio simulation (batched over start dates)
+bt/engine.py            monthly portfolio simulation (batched over start dates), withdrawal phase
 bt/rules.py             rebalancing rules: none, calendar, band, buy_only, hybrid
-bt/rolling.py           rolling-window runner + percentile stats + crash-overlap counts
+bt/rolling.py           rolling-window runner + percentile stats + crash-overlap counts + withdrawal-rate sweep
 bt/metrics.py           CAGR, IRR, max drawdown, effective leverage, etc.
 data/cache/             parquet cache (gitignored)
 tests/                  pytest; offline by default, synthetic fixtures
@@ -61,15 +62,16 @@ tests/                  pytest; offline by default, synthetic fixtures
 
 - **Returns, not prices, are the internal currency.** Splicing works on daily total-return series: proxy returns before the real fund's first date, real returns after. Every spliced series carries its boundary dates so the UI can draw them.
 - **Monthly engine, daily data.** Contributions and rebalancing happen on month-end steps. Daily data is used to build monthly returns and intra-month drawdowns (units held are fixed within a month).
-- **Order of operations each month:** apply the month's market returns → add the contribution → rule computes trades → engine applies trading costs → execute trades. At t=0 the initial lump sum plus the first monthly contribution are invested at target weights. The final month-end is valuation only (no contribution, no trades), so there are exactly 12 contributions per year. Calendar rules count from the start date (anniversaries).
+- **Order of operations each month:** apply the month's market returns → add the contribution (or take the withdrawal) → rule computes trades → engine applies trading costs → execute trades. At t=0 the initial lump sum plus the first monthly contribution are invested at target weights. The final month-end is valuation only (no contribution, no trades), so there are exactly 12 contributions per year. Calendar rules count from the start date (anniversaries).
+- **Withdrawals** (Phase 11): `ContributionSchedule(withdraw_years=W, withdraw_strategy, withdraw_rate)`; the last 12W steps before the final month-end withdraw instead of contributing (rule gets negative cash), so callers pass run length = accumulation + W years. With no accumulation years, the first withdrawal is netted out of the lump sum at t=0. Amounts are actual dollars; real mode restates them via `withdrawal_factors` (needs CPI for `fixed_rate` and for real mode). With costs, `apply_costs(..., holdings)` grosses up sales so the net is the withdrawal. A run that can't pay a withdrawal takes what's left and is depleted (`RunResult.depleted_step`): value 0, NAV frozen, units 0, weights NaN. `RunResult.withdrawn` feeds IRR cash flows (`schedule.cashflows(final, n, withdrawn)`). `W = 0` must stay bit-identical (tested). `RunResult.sold` = rebalancing sales only (sales beyond a withdrawal), so turnover ignores withdrawal sales.
 - **Rules** are small classes with `apply(holdings, targets, cash, ctx) -> trades` (`ctx` = `StepContext`, the step number). Arrays have a leading batch axis `(n_runs, n_assets)` so the rolling runner can simulate all start dates at once. No per-start-date Python loops in hot paths.
-- `buy_only` must never emit a negative trade. `hybrid` may sell only funds whose weight exceeds `k × target`.
-- Weights sum to 1 (within `1e-9`) after every step. Holdings never go negative. No cash drag: all cash is invested each step.
+- `buy_only` never sells while contributing and never buys while withdrawing (`reverse_water_fill`). While contributing, `hybrid` may sell only funds whose weight exceeds `k × target`.
+- Weights sum to 1 (within `1e-9`) after every step for live runs (not after a run has run out). Holdings never go negative. No cash drag: all cash is invested each step, and a withdrawal is raised exactly.
 - **Drawdown is measured on the time-weighted unit index**, not raw portfolio value, so contributions don't mask losses. Value is still reported separately.
 - Effective leverage = Σ weightᵢ × leverageᵢ (from config: TQQQ = 3, SH = −1, unlevered = 1). It is *net* and can be < 1 or < 0. Gross exposure = Σ weightᵢ × |leverageᵢ| (`RunResult.gross_leverage`, `peak_gross_leverage`); show it only when a portfolio holds an inverse fund (otherwise it equals net). Inverse funds are held long: holdings never go negative.
 - LETF formula for any L: `L·r − ER/252 + (1 − L)·T-bill/252 − |1 − L|·spread/252`, floored at −100% (a wiped-out fund stays at 0). Each simulated fund has its own `letf` entry (`underlying` = a source, or `underlying_fund` = a fund chain) and a calibrated `borrow_spread`. T-bill = DTB3, with monthly TB3MS before 1954.
 - Adding a fund = `settings.yaml` entries only (`sources`, `funds` with `category`/`label`/`leverage`, plus `letf` if simulated). `SERIES` has one color per configured fund; extend it (keeping the contrast test) if funds outgrow it.
-- **Real (inflation-adjusted) mode deflates the inputs, not the engine.** `MarketData.real()` returns a memoized copy with monthly returns `(r − π)/(1 + π)` and daily returns deflated by `(1 + π)^(1/n_days)`; `run_single` / `run_rolling` take `real=`, and `RunResult.real` tells `daily_path` which daily returns to use. Engine and rules never see inflation. Nominal is the default and must stay bit-identical (tested with zero inflation). Real results are in start-date dollars. UI labels come from `glossary.metric(key, real)` / `glossary.dollars(real)`, and every cached computation takes `real` in its key.
+- **Real (inflation-adjusted) mode deflates the inputs, not the engine.** `MarketData.real()` returns a memoized copy with monthly returns `(r − π)/(1 + π)` and daily returns deflated by `(1 + π)^(1/n_days)`; `run_single` / `run_rolling` take `real=`, and `RunResult.real` tells `daily_path` which daily returns to use. Rules never see inflation; the engine sees it only to size withdrawals (`withdrawal_factors`). Nominal is the default and must stay bit-identical (tested with zero inflation). Real results are in start-date dollars. UI labels come from `glossary.metric(key, real)` / `glossary.dollars(real)`, and every cached computation takes `real` in its key.
 - **Trading costs** (Phase 10): a cost per dollar traded per fund, `(commission_bps + half_spread_bps) / 1e4` (`costs` in settings, `bt.engine.cost_rates`). Rules stay cost-unaware; `bt.engine.apply_costs` runs after `rule.apply`: sales pay `c_i`, buys are scaled by one factor per run so buys × (1 + c) = cash + net proceeds. Costs also apply to the t=0 purchase. They lower holdings/NAV, never contributions. `costs=None` or all-zero skips the step, so results are bit-identical (tested). `RunResult.costs` / `sold` feed `costs_paid`, `cost_share`, `turnover`. No taxes yet (Phase 13).
 - All assumptions (proxies, yields, expense ratios, borrow spread, crash dates) live in `config/settings.yaml`, never hard-coded.
 - Use pandas month-end alias `"ME"` (not the deprecated `"M"`). Month labels are calendar month-ends (`bt.engine.month_end_label`).
@@ -79,8 +81,9 @@ tests/                  pytest; offline by default, synthetic fixtures
 
 - Rolling: the 3 example portfolios × 5 rules × 20- and 30-yr windows take about 3.2 s (`python -m bt.rolling --bench`); about 2 s of that is the lazy scipy import for `100_tqqq`'s IRR fallback. Keep new code batched over runs; avoid per-start-date Python loops.
 - `intramonth_max_drawdown` chunk size is tuned for CPU cache (40k elements). Bigger is slower.
+- `success_by_rate` (the "Will it last?" rate sweep) stacks every (window, rate) pair as runs of one simulation, chunked at ~6M floats of returns: 4 portfolios × 5 rules × 13 rates over 30-yr windows take about 2.6 s. Don't loop simulations over rates.
 - Don't import scipy at module level (about 2 s at app start); import it inside the rare fallbacks that need it.
-- The app is multipage (`st.navigation`): only the open page runs. Inputs shared across pages are listed in `ui.state.PERSISTED` and re-assigned every run so page switches don't reset them; widgets for them pass `key=` only (no `value=`). Per-fund LETF costs live under `letf_er::<FUND>` / `letf_spread::<FUND>`; `letf_key()` bundles them into every cache key. Trading costs live under `costs_on`, `cost_commission` and `cost_spread::<FUND>` (bp); `cost_key(funds)` adds the held funds' rates to every simulation cache key.
+- The app is multipage (`st.navigation`): only the open page runs. Inputs shared across pages are listed in `ui.state.PERSISTED` and re-assigned every run so page switches don't reset them; widgets for them pass `key=` only (no `value=`). Per-fund LETF costs live under `letf_er::<FUND>` / `letf_spread::<FUND>`; `letf_key()` bundles them into every cache key. Trading costs live under `costs_on`, `cost_commission` and `cost_spread::<FUND>` (bp); `cost_key(funds)` adds the held funds' rates to every simulation cache key. The withdrawal phase lives under `withdraw_on`, `plan_accumulate`, `plan_withdraw_years`, `withdraw_strategy`, `withdraw_rate` (%); `schedule()` carries it into every cache key, and when it's on `start_horizon` / `window_picker` return `plan_years()` instead of their own inputs. Pages call `check_plan()` before simulating.
 - The Portfolios page must work offline without market data: fund start dates come from `bt.data.cached_first_date` (reads the cache, never downloads).
 - `ui/style.css` is read once at import: restart `streamlit run` after editing it.
 

@@ -6,6 +6,13 @@ Timeline for a run of n months starting at month-end t=0:
     t = n       apply final month's returns (valuation only: no contribution, no trades)
 So there are exactly 12 contributions per year of horizon.
 
+Withdrawals (optional, decisions D21-D24): with `withdraw_years` W > 0 the last W years of the
+run are a withdrawal phase. From step s = n - 12W on, contributions stop and each step takes a
+withdrawal instead (negative cash for the rule); with s = 0 the first withdrawal comes out of the
+lump sum on the start date. Units are redeemed at NAV. If a withdrawal is more than what's left,
+it takes whatever is left: the run is depleted, its value stays 0, NAV is frozen and weights are
+NaN from then on.
+
 The engine is batched: returns are shaped (n_runs, n_months, n_assets) so the
 rolling runner can simulate every start date in one pass.
 
@@ -30,10 +37,13 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from numpy.lib.stride_tricks import sliding_window_view
+
 from bt.data import SplicedSeries, month_end_label, monthly_inflation
 from bt.rules import Rule, StepContext
 
 TOL = 1e-9
+WITHDRAW_STRATEGIES = ("fixed_rate", "percent_of_value")
 
 
 # ---------------------------------------------------------------------------
@@ -41,32 +51,101 @@ TOL = 1e-9
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ContributionSchedule:
-    """Initial lump sum, then a monthly amount that rises by `yearly_step` on each anniversary."""
+    """The plan: an initial lump sum, then a monthly amount that rises by `yearly_step` on each
+    anniversary; optionally followed by a withdrawal phase.
+
+    With `withdraw_years` W > 0 the last W years of a run are withdrawals (decision D21): a run
+    of n months has n - 12W accumulation steps, then 12W withdrawal steps, then the valuation-only
+    final month-end. The accumulation years are therefore the run length minus W.
+    Withdrawal amounts (decision D22), with `withdraw_rate` x a year:
+      fixed_rate        x of the value when withdrawals start, paid monthly (x / 12), and raised
+                        by CPI on each anniversary (the "4% rule").
+      percent_of_value  x of the value at the last anniversary, paid in 12 equal monthly parts.
+    Both are actual-dollar amounts; in real mode they are restated in start-date dollars.
+    """
 
     initial: float
     monthly: float
     yearly_step: float = 0.0
+    withdraw_years: int = 0
+    withdraw_strategy: str = "fixed_rate"
+    withdraw_rate: float = 0.04
+
+    def __post_init__(self):
+        if self.withdraw_strategy not in WITHDRAW_STRATEGIES:
+            raise ValueError(f"withdraw_strategy must be one of {WITHDRAW_STRATEGIES}")
+        if self.withdraw_years < 0 or int(self.withdraw_years) != self.withdraw_years:
+            raise ValueError("withdraw_years must be a whole number of years >= 0")
+        if not self.withdraw_rate >= 0:
+            raise ValueError("withdraw_rate must be >= 0")
+
+    @property
+    def withdraws(self) -> bool:
+        return self.withdraw_years > 0
+
+    def withdraw_start(self, n_months: int) -> int:
+        """First withdrawal step: n_months - 12 x withdraw_years (n_months when there are no withdrawals)."""
+        s = n_months - 12 * int(self.withdraw_years)
+        if s < 0:
+            raise ValueError(f"a {n_months}-month run is shorter than {self.withdraw_years} withdrawal years")
+        return s
 
     def amounts(self, n_months: int) -> np.ndarray:
-        """Monthly contribution at steps t = 0..n_months-1 (step 0 is added to the initial lump sum)."""
+        """Monthly contribution at steps t = 0..n_months-1 (step 0 is added to the initial lump sum).
+
+        Zero from the first withdrawal step on.
+        """
         t = np.arange(n_months)
-        return np.maximum(self.monthly + (t // 12) * self.yearly_step, 0.0)
+        c = np.maximum(self.monthly + (t // 12) * self.yearly_step, 0.0)
+        if self.withdraws:
+            c[self.withdraw_start(n_months):] = 0.0
+        return c
 
     def total(self, n_months: int) -> float:
         """Closed-form total contributed over n_months (assumes the monthly amount never hits the 0 floor)."""
-        y, rem = divmod(n_months, 12)
+        y, rem = divmod(self.withdraw_start(n_months), 12)
         m, s = self.monthly, self.yearly_step
         return self.initial + 12 * (y * m + s * y * (y - 1) / 2) + rem * (m + y * s)
 
-    def cashflows(self, final_value: np.ndarray, n_months: int) -> np.ndarray:
-        """Investor cash flows (n_runs, n_months+1): contributions negative, final value positive."""
+    def cashflows(self, final_value: np.ndarray, n_months: int, withdrawn: np.ndarray | None = None) -> np.ndarray:
+        """Investor cash flows (n_runs, n_months+1): contributions negative, withdrawals and final value positive.
+
+        withdrawn: (n_runs, n_months+1) amounts paid out at each step (`RunResult.withdrawn`).
+        """
         final_value = np.atleast_1d(final_value)
         cf = np.zeros((len(final_value), n_months + 1))
         c = self.amounts(n_months)
-        cf[:, 0] = -(self.initial + c[0])
+        cf[:, 0] = -(self.initial + (c[0] if n_months else 0.0))
         cf[:, 1:n_months] = -c[1:]
+        if withdrawn is not None:
+            cf += withdrawn
         cf[:, n_months] += final_value
         return cf
+
+
+def withdrawal_factors(schedule: ContributionSchedule, n_months: int, inflation: np.ndarray | None,
+                       real: bool, n_runs: int) -> np.ndarray:
+    """(n_runs, n_months+1) multiplier on each step's base withdrawal (rate x reference value / 12).
+
+    inflation: (n_runs, n_months) or (n_months,) monthly CPI change for months 1..n (None = no inflation).
+    With P the CPI level relative to the start and a the last withdrawal anniversary:
+      fixed_rate:       P(a) / P(s)   (raised by CPI each anniversary; s = first withdrawal step)
+      percent_of_value: 1             (reference value = the value at the last anniversary)
+    In real mode every amount is also divided by P(t) / P(reference step), restating the actual
+    dollars paid in start-date dollars. Values before the first withdrawal step are unused.
+    """
+    s = schedule.withdraw_start(n_months)
+    t = np.arange(n_months + 1)
+    anniv = np.maximum(s + ((t - s) // 12) * 12, 0)
+    if inflation is None:
+        P = np.ones((n_runs, n_months + 1))
+    else:
+        pi = np.broadcast_to(np.asarray(inflation, dtype=float), (n_runs, n_months))
+        P = np.concatenate([np.ones((n_runs, 1)), np.cumprod(1.0 + pi, axis=1)], axis=1)
+    if schedule.withdraw_strategy == "fixed_rate":
+        factor = P[:, anniv] / P[:, [s]]
+        return factor * (P[:, [s]] / P) if real else factor
+    return P[:, anniv] / P if real else np.ones((n_runs, n_months + 1))
 
 
 # ---------------------------------------------------------------------------
@@ -88,13 +167,19 @@ def cost_rates(settings: dict, funds=None, commission_bps: float | None = None,
     return {f: (commission + float(table.get(f, default))) / 1e4 for f in funds}
 
 
-def apply_costs(trades: np.ndarray, cash: np.ndarray, rate: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Execute a rule's cost-free trades with proportional costs (decision D20). Batched over runs.
+def apply_costs(trades: np.ndarray, cash: np.ndarray, rate: np.ndarray,
+                holdings: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Execute a rule's cost-free trades with proportional costs (decisions D20, D23). Batched over runs.
 
-    Sales go through in full and their proceeds shrink by rate_i. Buys are scaled by one factor
-    per run so that buys x (1 + rate_i) = cash + net proceeds. Signs are kept (a rule that never
-    sells still never sells). Returns (executed trades, costs paid); the executed trades sum to
-    cash - costs, and costs = sum(rate_i x |executed trade_i|).
+    Contributions (cash >= 0): sales go through in full and their proceeds shrink by rate_i. Buys
+    are scaled by one factor per run so that buys x (1 + rate_i) = cash + net proceeds.
+    Withdrawals (cash < 0, needs `holdings`): buys go through in full and the sales are grossed up
+    by one factor per run so that net proceeds - buys x (1 + rate_i) = the withdrawal. If that would
+    sell more of a fund than is held (only when a rule sells nearly all of a fund), the run sells
+    pro rata to its holdings instead. The withdrawal must not exceed sum(holdings x (1 - rate)).
+    Signs are kept (a rule that never sells still never sells, a sell-only rule never buys).
+    Returns (executed trades, costs paid); the executed trades sum to cash - costs, and
+    costs = sum(rate_i x |executed trade_i|).
     """
     buys = np.maximum(trades, 0.0)
     sells = np.maximum(-trades, 0.0)
@@ -103,6 +188,20 @@ def apply_costs(trades: np.ndarray, cash: np.ndarray, rate: np.ndarray) -> tuple
     scale = np.divide(budget, need, out=np.ones_like(budget, dtype=float), where=need > 0)
     executed = buys * scale[:, None] - sells
     paid = sells @ rate + scale * (buys @ rate)
+    neg = cash < 0
+    if neg.any():
+        if holdings is None:
+            raise ValueError("withdrawals need the holdings to gross up sales")
+        proceeds = sells @ (1.0 - rate)
+        gross = np.divide(need - cash, proceeds, out=np.ones_like(proceeds), where=proceeds > 0)
+        out = buys - sells * gross[:, None]
+        over = neg & ((holdings + out) < -1e-9).any(axis=1)
+        if over.any():
+            liquid = holdings @ (1.0 - rate)
+            frac = np.divide(-cash, liquid, out=np.zeros_like(liquid), where=liquid > 0)
+            out = np.where(over[:, None], -holdings * np.minimum(frac, 1.0)[:, None], out)
+        executed = np.where(neg[:, None], out, executed)
+        paid = np.where(neg, np.abs(out) @ rate, paid)
     return executed, paid
 
 
@@ -161,6 +260,16 @@ class MarketData:
 
     def for_mode(self, real: bool) -> MarketData:
         return self.real() if real else self
+
+    def inflation_windows(self, starts, n_months: int) -> np.ndarray:
+        """(n_starts, n_months) monthly CPI change for the n_months after each month-end start."""
+        if self.inflation is None:
+            raise ValueError("no inflation data loaded")
+        pos = self.monthly.index.get_indexer(month_end_label(np.atleast_1d(pd.to_datetime(starts))))
+        if (pos < 0).any() or (pos + n_months >= len(self.monthly.index)).any():
+            raise ValueError("start dates outside the data range")
+        pi = self.inflation.reindex(self.monthly.index).to_numpy()
+        return sliding_window_view(pi[1:], n_months)[pos]
 
     def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
         """CPI rise over the n_months after each month-end start (e.g. 0.8 = prices up 80%)."""
@@ -282,11 +391,39 @@ class RunResult:
     starts: pd.DatetimeIndex | None = None  # (n_runs,) start labels, batched runs
     real: bool = False  # True: values are in start-date dollars (inflation-adjusted)
     costs: np.ndarray | None = None  # (n_runs, n+1) trading costs paid at each step (0 without costs)
-    sold: np.ndarray | None = None  # (n_runs, n+1) dollars sold at each step (rebalancing sales)
+    sold: np.ndarray | None = None  # (n_runs, n+1) dollars sold to rebalance (sales beyond what a withdrawal needs)
+    withdrawn: np.ndarray | None = None  # (n_runs, n+1) amount paid out at each step; None without withdrawals
+    withdraw_start: int | None = None  # first withdrawal step (None without withdrawals)
+    depleted_step: np.ndarray | None = None  # (n_runs,) step at which the run ran out, -1 if it never did
+    retire_value: np.ndarray | None = None  # (n_runs,) value at the first withdrawal step, before it is taken
 
     @property
     def n_months(self) -> int:
         return self.value.shape[1] - 1
+
+    @property
+    def withdraws(self) -> bool:
+        return self.withdrawn is not None
+
+    @property
+    def depleted(self) -> np.ndarray:
+        """(n_runs,) True for runs that ran out of money."""
+        if self.depleted_step is None:
+            return np.zeros(self.value.shape[0], dtype=bool)
+        return self.depleted_step >= 0
+
+    @property
+    def alive(self) -> np.ndarray:
+        """(n_runs, n+1) True up to (not including) the step at which a run ran out."""
+        steps = np.arange(self.n_months + 1)
+        if self.depleted_step is None:
+            return np.ones(self.value.shape, dtype=bool)
+        return (self.depleted_step[:, None] < 0) | (steps[None, :] < self.depleted_step[:, None])
+
+    @property
+    def total_withdrawn(self) -> np.ndarray:
+        """(n_runs,) everything paid out over the run (0 without withdrawals)."""
+        return np.zeros(self.value.shape[0]) if self.withdrawn is None else self.withdrawn.sum(axis=1)
 
     @property
     def total_costs(self) -> np.ndarray:
@@ -313,7 +450,9 @@ class RunResult:
 
     @property
     def weights(self) -> np.ndarray:
-        return self.holdings / self.value[..., None]
+        """(n_runs, n+1, k); NaN once a run has run out (value 0)."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return self.holdings / self.value[..., None]
 
     def frame(self, run: int = 0) -> pd.DataFrame:
         """One run as a DataFrame indexed by date (or step)."""
@@ -326,6 +465,7 @@ class RunResult:
                 "effective_leverage": self.effective_leverage[run],
                 "gross_leverage": self.gross[run],
                 "costs_paid": self.cumulative_costs[run],
+                **({"withdrawn": np.cumsum(self.withdrawn[run])} if self.withdraws else {}),
             },
             index=idx,
         )
@@ -352,10 +492,19 @@ def simulate(
     keep_trades: bool = False,
     funds: list[str] | None = None,
     costs: np.ndarray | None = None,
+    inflation: np.ndarray | None = None,
+    real: bool = False,
+    withdraw_rate: np.ndarray | float | None = None,
 ) -> RunResult:
     """Simulate one or many runs. `returns` is (n_months, k) or (n_runs, n_months, k).
 
     costs: (k,) cost per dollar traded for each fund (0.0005 = 5 bp), or None for free trading.
+    Withdrawals only (the schedule has withdrawal years):
+      inflation: (n_runs, n_months) or (n_months,) monthly CPI change for months 1..n, used to raise
+                 fixed_rate amounts and, with real=True, to restate amounts in start-date dollars.
+                 None means no inflation.
+      real:      the returns are CPI-deflated (start-date dollars).
+      withdraw_rate: per-run override of schedule.withdraw_rate, shape (n_runs,) or scalar.
     """
     R = np.asarray(returns, dtype=float)
     if R.ndim == 2:
@@ -375,7 +524,9 @@ def simulate(
         if not rate.any():
             rate = None  # free trading: skip the cost step so results are bit-identical
     contrib = schedule.amounts(n)
-    cash0 = schedule.initial + (contrib[0] if n else 0.0)
+    s = schedule.withdraw_start(n)  # first withdrawal step; n when there are no withdrawals
+    withdrawing = s < n
+    cash0 = schedule.initial + (contrib[0] if s > 0 else 0.0)
     if cash0 <= 0:
         raise ValueError("initial lump sum + first contribution must be positive")
 
@@ -388,10 +539,35 @@ def simulate(
     paid = np.zeros((n_runs, n + 1))
     sold = np.zeros((n_runs, n + 1))
 
-    h = np.tile(cash0 * targets, (n_runs, 1))
-    if rate is not None:
-        h, paid[:, 0] = apply_costs(h, np.full(n_runs, cash0), rate)
-    units = np.full(n_runs, cash0)  # NAV starts at 1
+    wd = None
+    if withdrawing:
+        wrate = schedule.withdraw_rate if withdraw_rate is None else withdraw_rate
+        wd = _Withdrawals(
+            rate=np.broadcast_to(np.asarray(wrate, dtype=float), (n_runs,)).copy(),
+            factor=withdrawal_factors(schedule, n, inflation, real, n_runs),
+            percent=schedule.withdraw_strategy == "percent_of_value",
+            start=s,
+            n_runs=n_runs,
+            n=n,
+        )
+        if (wd.rate < 0).any():
+            raise ValueError("withdraw_rate must be >= 0")
+
+    if withdrawing and s == 0:
+        # No accumulation years: the first withdrawal comes straight out of the lump sum.
+        w0 = wd.amount(0, np.full(n_runs, cash0))
+        invest = cash0 - w0
+        wd.withdrawn[:, 0] = w0
+        wd.retire_value[:] = cash0
+        h = invest[:, None] * targets[None, :]
+        if rate is not None:
+            h, paid[:, 0] = apply_costs(h, invest, rate)
+        units = invest.copy()  # NAV starts at 1
+    else:
+        h = np.tile(cash0 * targets, (n_runs, 1))
+        if rate is not None:
+            h, paid[:, 0] = apply_costs(h, np.full(n_runs, cash0), rate)
+        units = np.full(n_runs, cash0)  # NAV starts at 1
     total_in = cash0
     holdings[:, 0], value[:, 0], nav[:, 0], units_hist[:, 0], contributed[0] = h, h.sum(1), 1.0, units, total_in
     if keep_trades:
@@ -400,8 +576,12 @@ def simulate(
     for t in range(1, n + 1):
         h = h * (1.0 + R[:, t - 1, :])
         pre = h.sum(axis=1)
-        nav[:, t] = pre / units
-        if t < n:
+        if wd is not None and not wd.live.all():
+            with np.errstate(divide="ignore", invalid="ignore"):
+                nav[:, t] = np.where(wd.live, pre / units, nav[:, t - 1])  # frozen once a run is out
+        else:
+            nav[:, t] = pre / units
+        if t < s:
             c = contrib[t]
             cash = np.full(n_runs, c)
             tr = rule.apply(h, targets, cash, StepContext(step=t))
@@ -416,16 +596,23 @@ def simulate(
             total_in += c
             if keep_trades:
                 trades_hist[:, t] = tr
+        elif t < n:
+            h, units, tr, paid[:, t], sold[:, t] = wd.step(t, h, pre, units, nav[:, t], targets, rule, rate, check)
+            if keep_trades:
+                trades_hist[:, t] = tr
         holdings[:, t], value[:, t], units_hist[:, t], contributed[t] = h, h.sum(axis=1), units, total_in
 
+    alive = np.ones((n_runs, n + 1), dtype=bool)
+    if wd is not None:
+        alive = (wd.depleted_step[:, None] < 0) | (np.arange(n + 1)[None, :] < wd.depleted_step[:, None])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = holdings / value[..., None]  # NaN once a run is out
     if check:
         if (holdings < -1e-7).any():
             raise AssertionError(f"{rule}: negative holdings")
-        w = holdings / value[..., None]
-        if not np.allclose(w.sum(axis=2), 1.0, atol=1e-9):
+        if not np.allclose(w.sum(axis=2)[alive], 1.0, atol=1e-9):
             raise AssertionError(f"{rule}: weights do not sum to 1")
 
-    w = holdings / value[..., None]
     eff = w @ lev
     gross = w @ np.abs(lev) if (lev < 0).any() else eff
     return RunResult(
@@ -440,7 +627,63 @@ def simulate(
         trades=trades_hist,
         costs=paid,
         sold=sold,
+        withdrawn=None if wd is None else wd.withdrawn,
+        withdraw_start=None if wd is None else s,
+        depleted_step=None if wd is None else wd.depleted_step,
+        retire_value=None if wd is None else wd.retire_value,
     )
+
+
+class _Withdrawals:
+    """State of the withdrawal phase for a batch of runs (decisions D22-D24)."""
+
+    def __init__(self, rate, factor, percent, start, n_runs, n):
+        self.rate, self.factor, self.percent, self.start = rate, factor, percent, start
+        self.base = np.zeros(n_runs)  # rate x reference value / 12
+        self.live = np.ones(n_runs, dtype=bool)
+        self.withdrawn = np.zeros((n_runs, n + 1))
+        self.depleted_step = np.full(n_runs, -1)
+        self.retire_value = np.zeros(n_runs)
+
+    def amount(self, t: int, pre: np.ndarray) -> np.ndarray:
+        """This step's withdrawal per run. The base is reset from the pre-trade value on the first
+        withdrawal step (fixed_rate) or on every withdrawal anniversary (percent_of_value)."""
+        if t == self.start or (self.percent and (t - self.start) % 12 == 0):
+            self.base = np.where(self.live, self.rate * pre / 12.0, 0.0)
+        if t == self.start:
+            self.retire_value = pre.copy()
+        return np.where(self.live, self.base * self.factor[:, t], 0.0)
+
+    def step(self, t, h, pre, units, nav_t, targets, rule, rate, check):
+        """One withdrawal step. Returns (holdings, units, executed trades, costs, rebalancing sales)."""
+        w = self.amount(t, pre)
+        liquid = pre if rate is None else h @ (1.0 - rate)
+        # Runs out now: the withdrawal takes whatever is left. "Left" allows for float dust, so a
+        # withdrawal that would leave less than a millionth of a dollar empties the run cleanly.
+        out = self.live & (w >= liquid - (1e-6 + 1e-12 * pre))
+        cash = -np.where(out, 0.0, w)
+        tr = rule.apply(h, targets, cash, StepContext(step=t))
+        if check:
+            _check_trades(tr, h, cash, rule)
+        sold = np.maximum(tr, 0.0).sum(axis=1)  # sales beyond the withdrawal = the rule's purchases
+        paid = np.zeros(len(h))
+        if rate is not None:
+            tr, paid = apply_costs(tr, cash, rate, h)
+        if out.any():
+            tr = np.where(out[:, None], -h, tr)
+            if rate is not None:
+                paid = np.where(out, h @ rate, paid)
+            w = np.where(out, liquid, w)
+            sold = np.where(out, 0.0, sold)
+            self.depleted_step[out] = t
+        h = h + tr
+        h[np.abs(h) < 1e-9] = 0.0
+        h[out] = 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            units = np.where(self.live & ~out, units - w / nav_t, 0.0)  # redeemed at NAV
+        self.withdrawn[:, t] = w
+        self.live = self.live & ~out
+        return h, units, tr, paid, sold
 
 
 def cost_vector(costs: dict[str, float] | None, funds: list[str]) -> np.ndarray | None:
@@ -471,6 +714,7 @@ def run_single(
 ) -> RunResult:
     """Simulate one portfolio from month-end `start` for `years` years.
 
+    years is the whole run: with withdrawals, the accumulation years plus `schedule.withdraw_years`.
     real=True runs on CPI-deflated returns (results in start-date dollars).
     costs: fund -> cost per dollar traded (see `cost_rates`); missing funds trade free.
     """
@@ -478,13 +722,29 @@ def run_single(
     funds, targets = normalize_targets(weights)
     n = int(round(years * 12))
     R = market.window(funds, start, n)
+    infl = withdrawal_inflation(market, schedule, [start], n)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
-                   costs=cost_vector(costs, funds), **kwargs)
+                   costs=cost_vector(costs, funds), inflation=infl, real=market.is_real, **kwargs)
     res.real = market.is_real
     start = month_end_label([start])[0]
     i = market.monthly.index.get_loc(start)
     res.dates = market.monthly.index[i : i + n + 1]
     return res
+
+
+def withdrawal_inflation(market: MarketData, schedule: ContributionSchedule, starts, n_months: int):
+    """CPI changes a withdrawal plan needs ((n_starts, n_months)), or None when it needs none.
+
+    fixed_rate amounts rise with CPI, and real mode restates amounts in start-date dollars;
+    both need CPI. percent_of_value in nominal dollars doesn't.
+    """
+    if not schedule.withdraws:
+        return None
+    if schedule.withdraw_strategy == "percent_of_value" and not market.is_real:
+        return None
+    if market.inflation is None:
+        raise ValueError("withdrawals raised with inflation need CPI data, and none is loaded")
+    return market.inflation_windows(starts, n_months)
 
 
 def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFrame:
@@ -504,7 +764,9 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     growth = (1.0 + d).groupby(label).cumprod().to_numpy()
     h_prev = result.holdings[run][step - 1]  # holdings after the previous month-end's trades
     value = (h_prev * growth).sum(axis=1)
-    nav = value / result.units[run][step - 1]
+    units = result.units[run][step - 1]
+    with np.errstate(divide="ignore", invalid="ignore"):  # no units left once a run is out: NAV frozen
+        nav = np.where(units > 0, value / units, result.nav[run][step])
     out = pd.DataFrame({"value": value, "nav": nav}, index=d.index)
     first = pd.DataFrame({"value": [result.value[run, 0]], "nav": [1.0]}, index=[dates[0]])
     return pd.concat([first, out])

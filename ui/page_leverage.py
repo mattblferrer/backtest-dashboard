@@ -40,6 +40,7 @@ if inverse:
             f"market exposure it carries. Gross exposure is {gross_target:.2f}×. {g.help} {inv.help}",
             icon=":material/swap_vert:")
 
+S.check_plan()
 real = S.real_mode()  # leverage doesn't depend on it, but sharing the mode reuses cached runs
 out = S.single_runs(variant, weights, start, horizon, specs, real)
 if out:

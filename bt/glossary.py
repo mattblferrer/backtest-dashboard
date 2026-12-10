@@ -54,7 +54,34 @@ METRICS: dict[str, Term] = {
     "turnover": Term(
         "Turnover",
         "Dollars sold per year as a share of the portfolio's average value. Buying with new contributions "
-        "doesn't count, so a rule that never sells has 0% turnover.",
+        "doesn't count, and neither does selling to pay a withdrawal, so a rule that never sells to "
+        "rebalance has 0% turnover.",
+    ),
+    "success": Term(
+        "Success rate",
+        "Share of start months in which the money never ran out: every withdrawal was paid in full to the "
+        "end of the plan.",
+    ),
+    "years_lasted": Term(
+        "Years lasted",
+        "Years of withdrawals paid in full before the money ran out, or the whole withdrawal period if it "
+        "never did.",
+    ),
+    "retire_value": Term(
+        "Value at first withdrawal",
+        "Portfolio value on the month-end the withdrawals began, before the first one was taken.",
+    ),
+    "lowest_value": Term(
+        "Lowest value",
+        "Lowest month-end value from the first withdrawal on. 0 if the money ran out.",
+    ),
+    "total_withdrawn": Term(
+        "Total withdrawn",
+        "Everything the plan paid out to you over the withdrawal years.",
+    ),
+    "depleted_at": Term(
+        "Ran out",
+        "The month the money ran out: that month's withdrawal took whatever was left. A dash means it lasted.",
     ),
 }
 
@@ -155,9 +182,33 @@ TERMS: dict[str, Term] = {
         "Dollars with the buying power they had in the run's start month. $1M in start-date dollars buys "
         "what $1M bought then.",
     ),
+    "withdrawals": Term(
+        "Withdrawals",
+        "After the contribution years, the plan pays you an amount at every month-end instead of taking one "
+        "in. Contributions stop when withdrawals begin, and each rebalancing rule decides which funds to sell.",
+    ),
+    "fixed_rate": Term(
+        "Fixed, raised with inflation (the \"4% rule\")",
+        "The first year's withdrawals are the rate times the value when withdrawals begin, paid monthly. On "
+        "each anniversary the amount is raised by that year's inflation (CPI), whatever the market did.",
+    ),
+    "percent_of_value": Term(
+        "Percent of value",
+        "Each year's withdrawals are the rate times the value on that anniversary, paid in 12 equal monthly "
+        "parts. Payments shrink after a bad year, so the money only runs out if the portfolio loses nearly "
+        "everything within a single year.",
+    ),
+    "depleted": Term(
+        "Ran out",
+        "A withdrawal was more than what was left, so it took everything. From then on the value is 0 and "
+        "nothing more is paid.",
+    ),
 }
 
-DOLLAR_METRICS = {"final_value", "contributed", "costs_paid"}  # amounts whose unit changes with the dollar mode
+WITHDRAW_STRATEGY_LABELS = {"fixed_rate": "Fixed, raised with inflation", "percent_of_value": "Percent of value"}
+
+DOLLAR_METRICS = {"final_value", "contributed", "costs_paid", "retire_value", "lowest_value",
+                  "total_withdrawn"}  # amounts whose unit changes with the dollar mode
 RATE_METRICS = {"irr", "twr_cagr"}  # rates that become real rates
 
 
@@ -183,6 +234,8 @@ def metric(key: str, real: bool = False) -> Term:
         elif key == "contributed":
             help_text = base.help + (" Read as start-date dollars: in actual dollars each contribution "
                                      "rises with inflation." if real else "")
+        elif key in {"retire_value", "lowest_value", "total_withdrawn"}:
+            help_text = base.help + (" In start-date dollars." if real else " In nominal dollars.")
         else:
             help_text = base.help + (" Each cost is counted in start-date dollars." if real else "")
         return Term(label, help_text)
@@ -193,7 +246,22 @@ def metric(key: str, real: bool = False) -> Term:
                                             "with inflation.")
     return base
 
+def withdraw_phrase(strategy: str, rate: float, years: int) -> str:
+    """'4% a year, raised with inflation, for 30 years' / '4% of the value each year for 30 years'."""
+    if strategy == "fixed_rate":
+        return f"{rate:.4g}% of the starting value a year, raised with inflation, for {years} years"
+    return f"{rate:.4g}% of the value each year for {years} years"
+
+
 RULE_NAMES = {"none": "None", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}
+
+WITHDRAW_HINTS = {
+    "none": "Each withdrawal is sold pro rata to what you hold, so the mix keeps drifting.",
+    "calendar": "Withdrawals are sold pro rata; on each due date the whole portfolio is reset to target.",
+    "band": "Withdrawals are sold pro rata; once a fund drifts out of its band, everything is reset to target.",
+    "buy_only": "Never buys: each withdrawal is sold from the most overweight funds first.",
+    "hybrid": "Funds above k × target are sold back to target first; the rest comes from the most overweight funds.",
+}
 
 _FREQ_WORDS = {"monthly": "every month", "quarterly": "every quarter", "yearly": "on each anniversary of the start"}
 

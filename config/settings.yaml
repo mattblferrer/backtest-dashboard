@@ -224,3 +224,13 @@ defaults:
     calendar: {freq: yearly}          # monthly | quarterly | yearly
     band: {abs_band: 0.05, rel_band: null}
     hybrid: {k: 1.5}
+  # Withdrawal phase (decisions D21-D24), off by default. A plan contributes for
+  # `accumulate_years`, then withdraws for `years`; runs and rolling windows are the sum.
+  #   fixed_rate:       `rate` x the value when withdrawals start, paid monthly, raised by CPI each anniversary
+  #   percent_of_value: `rate` x the value at the last anniversary, paid in 12 equal monthly parts
+  withdraw:
+    accumulate_years: 0
+    years: 30
+    strategy: fixed_rate              # fixed_rate | percent_of_value
+    rate: 0.04
+    sweep_rates: [0.02, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05, 0.055, 0.06, 0.065, 0.07, 0.08]  # "Will it last?" chart

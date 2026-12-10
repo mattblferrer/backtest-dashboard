@@ -55,3 +55,18 @@ def test_cost_terms_and_labels():
     assert glossary.metric("costs_paid", real=True).label == "Costs paid (start-date $)"
     assert "start-date dollars" in glossary.metric("costs_paid", real=True).help
     assert "inflation" in glossary.metric("contributed", real=True).help
+
+
+def test_withdrawal_terms_and_labels():
+    for key in ["withdrawals", "fixed_rate", "percent_of_value", "depleted"]:
+        assert key in glossary.TERMS
+    for key in ["success", "years_lasted", "retire_value", "lowest_value", "total_withdrawn", "depleted_at"]:
+        assert key in glossary.METRICS and key in charts.FORMATTERS
+    assert glossary.metric("total_withdrawn", real=True).label == "Total withdrawn (start-date $)"
+    assert "start-date dollars" in glossary.metric("lowest_value", real=True).help
+    assert glossary.metric("success", real=True) == glossary.METRICS["success"]
+    assert glossary.withdraw_phrase("fixed_rate", 4.0, 30) == (
+        "4% of the starting value a year, raised with inflation, for 30 years")
+    assert glossary.withdraw_phrase("percent_of_value", 3.5, 25) == "3.5% of the value each year for 25 years"
+    assert set(glossary.WITHDRAW_HINTS) == set(glossary.RULE_NAMES)
+    assert set(glossary.WITHDRAW_STRATEGY_LABELS) == {"fixed_rate", "percent_of_value"}

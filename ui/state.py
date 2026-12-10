@@ -20,7 +20,7 @@ from bt.data import build_fund, cached_first_date
 from bt.engine import ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, run_single
 from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
-from bt.rolling import crash_overlap, run_rolling
+from bt.rolling import crash_overlap, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
 
 SETTINGS = load_settings()
@@ -34,6 +34,7 @@ DEFAULTS = SETTINGS["defaults"]
 CSS = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
 
 _RD = DEFAULTS["rules"]
+_WD = DEFAULTS["withdraw"]
 _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
 FREQS = ["monthly", "quarterly", "yearly"]
@@ -45,6 +46,12 @@ PERSISTED = {
     "plan_monthly": int(DEFAULTS["monthly"]),
     "plan_step": int(DEFAULTS["yearly_step"]),
     "dollars": "nominal",  # "nominal" | "real" (start-date dollars)
+    # withdrawal phase: contribute for plan_accumulate years, then withdraw for plan_withdraw_years
+    "withdraw_on": False,
+    "plan_accumulate": int(_WD["accumulate_years"]),
+    "plan_withdraw_years": int(_WD["years"]),
+    "withdraw_strategy": _WD["strategy"],
+    "withdraw_rate": round(float(_WD["rate"]) * 100, 4),  # percent a year
     "rules": list(charts.RULE_KINDS),
     "cal_freq": _RD["calendar"]["freq"],
     "band_abs": float((_RD["band"]["abs_band"] or 0) * 100),
@@ -194,9 +201,61 @@ def run_inflation(start: pd.Timestamp, years: int) -> float:
     return float(market().cumulative_inflation([start], int(years) * 12)[0])
 
 
-def schedule() -> tuple[float, float, float]:
+def withdrawing() -> bool:
+    """True when the plan has a withdrawal phase ("Then withdraw" in the sidebar)."""
+    return bool(st.session_state["withdraw_on"])
+
+
+def plan_years() -> int:
+    """Run length set by the plan when it withdraws: contribution years plus withdrawal years."""
     s = st.session_state
-    return (float(s["plan_initial"]), float(s["plan_monthly"]), float(s["plan_step"]))
+    return int(s["plan_accumulate"]) + int(s["plan_withdraw_years"])
+
+
+def withdraw_phrase() -> str:
+    s = st.session_state
+    return glossary.withdraw_phrase(s["withdraw_strategy"], float(s["withdraw_rate"]), int(s["plan_withdraw_years"]))
+
+
+def schedule() -> tuple:
+    """ContributionSchedule arguments; part of every simulation's cache key.
+
+    With withdrawals and no contribution years, the monthly amounts are never used, so they are
+    left out (editing them then doesn't throw away cached results).
+    """
+    s = st.session_state
+    base = (float(s["plan_initial"]), float(s["plan_monthly"]), float(s["plan_step"]))
+    if not withdrawing():
+        return base
+    if int(s["plan_accumulate"]) == 0:
+        base = (base[0], 0.0, 0.0)
+    return base + (int(s["plan_withdraw_years"]), s["withdraw_strategy"], float(s["withdraw_rate"]) / 100)
+
+
+def plan_problem() -> str | None:
+    """Why the plan can't run, in plain words, or None."""
+    s = st.session_state
+    first = float(s["plan_initial"]) + (float(s["plan_monthly"]) if not withdrawing() or s["plan_accumulate"] else 0)
+    if first <= 0:
+        if withdrawing() and not s["plan_accumulate"]:
+            return ("With no contribution years, withdrawals come out of the initial lump sum: set one in "
+                    "**Your plan**.")
+        return "Set an initial lump sum or a monthly contribution in **Your plan**."
+    if withdrawing() and (s["withdraw_strategy"] == "fixed_rate" or real_requested()) and market().inflation is None:
+        return "Inflation data (CPI) couldn't be loaded, and these withdrawals need it."
+    return None
+
+
+def real_requested() -> bool:
+    return st.session_state["dollars"] == "real"
+
+
+def check_plan() -> None:
+    """Stop the page with a warning when the plan can't run."""
+    problem = plan_problem()
+    if problem:
+        st.warning(problem, icon=":material/edit_note:")
+        st.stop()
 
 
 def rule_specs() -> tuple:
@@ -282,6 +341,10 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
     frame = res.frame()
     path = daily_path(mkt, res)
     summary = summarize(res, plan).iloc[0].to_dict()
+    if res.withdraws:
+        dep = int(res.depleted_step[0])
+        summary["depleted_at"] = res.dates[dep] if dep >= 0 else pd.NaT
+        summary["withdraw_start"] = res.dates[res.withdraw_start]
     summary["max_drawdown_monthly"] = summary["max_drawdown"]
     nav = path["nav"]
     summary["max_drawdown"] = float(max_drawdown(nav.to_numpy()))
@@ -293,6 +356,36 @@ def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int
     funds = {f for w in ports.values() for f in w}
     return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
                        specs, int(years), schedule(), real, cost_key(funds))
+
+
+@st.cache_data(show_spinner="Trying every withdrawal rate…", max_entries=8)
+def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
+                        costs: tuple, rates: tuple) -> pd.DataFrame:
+    mkt = get_market(letf, stamp)
+    weights = {name: dict(w) for name, w in ports}
+    return success_by_rate(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched),
+                           list(rates), real=real, costs=dict(costs) or None)
+
+
+@st.cache_data(show_spinner="Running every start date…", max_entries=8)
+def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
+                    costs: tuple = ()):
+    _, res = value_paths(get_market(letf, stamp), dict(weights), build_rule(spec), years,
+                         ContributionSchedule(*sched), real=real, costs=dict(costs) or None)
+    return res
+
+
+def success_sweep(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool) -> pd.DataFrame:
+    funds = {f for w in ports.values() for f in w}
+    rates = tuple(float(r) for r in sorted(set(DEFAULTS["withdraw"]["sweep_rates"])
+                                           | {st.session_state["withdraw_rate"] / 100}))
+    return get_success_by_rate(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
+                               specs, int(years), schedule(), real, cost_key(funds), rates)
+
+
+def paths(weights: dict[str, float], spec: tuple, years: int, real: bool):
+    return get_value_paths(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
+                           cost_key(weights))
 
 
 def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
@@ -355,6 +448,24 @@ def plan_sidebar() -> None:
         format_func={"nominal": "Nominal", "real": "Real (start-date $)"}.get,
         help=f"**Nominal**: {t['nominal'].help}\n\n**Real**: {t['real'].help}",
     )
+    sb.toggle("Then withdraw", key="withdraw_on", help=t["withdrawals"].help)
+    if withdrawing():
+        c1, c2 = sb.columns(2)
+        c1.number_input("Contribute for (years)", 0, 60, step=1, key="plan_accumulate",
+                        help="Years of contributions before withdrawals begin. 0 = start withdrawing from the "
+                             "initial lump sum straight away.")
+        c2.number_input("Withdraw for (years)", 1, 60, step=1, key="plan_withdraw_years",
+                        help="How long the withdrawals have to last.")
+        sb.selectbox("Withdrawals", list(glossary.WITHDRAW_STRATEGY_LABELS), key="withdraw_strategy",
+                     format_func=glossary.WITHDRAW_STRATEGY_LABELS.get,
+                     help=f"**{t['fixed_rate'].label}**: {t['fixed_rate'].help}\n\n"
+                          f"**{t['percent_of_value'].label}**: {t['percent_of_value'].help}")
+        sb.number_input("Withdrawal rate (% a year)", 0.0, 30.0, step=0.25, format="%.2f", key="withdraw_rate",
+                        help="A year's withdrawals as a share of the value they are based on, paid monthly.")
+        s = st.session_state
+        sb.caption(f"Every page now runs {plan_years()} years: {s['plan_accumulate']} contributing, then "
+                   f"{s['plan_withdraw_years']} withdrawing."
+                   + (" The monthly contribution isn't used." if not s["plan_accumulate"] else ""))
 
 
 def choose(label: str, options: list[str], key: str, default: str | None = None, **kw) -> str:
@@ -364,14 +475,28 @@ def choose(label: str, options: list[str], key: str, default: str | None = None,
     return st.selectbox(label, options, key=key, **kw)
 
 
+def _plan_length_note(container, label: str) -> None:
+    s = st.session_state
+    t = glossary.TERMS["withdrawals"]
+    container.markdown(f"**{label}**  \n{plan_years()} years: {s['plan_accumulate']} contributing + "
+                       f"{s['plan_withdraw_years']} withdrawing", help=f"Set by **Then withdraw** in Your plan. "
+                       f"{t.help}")
+
+
 def start_horizon(col_start, col_horizon) -> tuple[pd.Timestamp, int]:
     col_start.date_input("Start month", min_value=dt.date(1926, 8, 1), max_value=dt.date.today(), key="start",
                          format="YYYY/MM/DD", help="Any day works: the run starts at that month's end.")
+    if withdrawing():
+        _plan_length_note(col_horizon, "Horizon")
+        return month_end_label([st.session_state["start"]])[0], plan_years()
     col_horizon.slider("Horizon (years)", 1, 60, key="horizon", help="How long you keep contributing and holding.")
     return month_end_label([st.session_state["start"]])[0], int(st.session_state["horizon"])
 
 
 def window_picker(container=st) -> int:
+    if withdrawing():
+        _plan_length_note(container, "Window length")
+        return plan_years()
     container.segmented_control(
         "Window length", DEFAULTS["window_years"], key="window_years", required=True,
         format_func=lambda n: f"{n} years", help=glossary.TERMS["window"].help,

@@ -49,14 +49,19 @@ def real_note_rolling(inflation: pd.Series, window_years: int) -> str:
 
 def single_run(
     variant: str, start, end, sums: dict[str, dict], target_leverage: float | None = None,
-    inflation: float | None = None,
+    inflation: float | None = None, withdraw: str | None = None,
 ) -> str:
     """sums: rule name -> summary dict with final_value, contributed, multiple, irr,
-    max_drawdown, peak_leverage and trough (date of the deepest drawdown).
+    max_drawdown, peak_leverage and trough (date of the deepest drawdown). With a withdrawal
+    phase they also hold success, years_lasted, lowest_value, total_withdrawn and depleted_at.
 
     inflation: cumulative CPI change over the run, given in real mode only.
+    withdraw: the plan's withdrawals in words (`glossary.withdraw_phrase`), given with a withdrawal phase.
     """
-    text = _single_run(variant, start, end, sums, target_leverage)
+    if withdraw is not None:
+        text = _single_run_withdraw(variant, start, end, sums, withdraw)
+    else:
+        text = _single_run(variant, start, end, sums, target_leverage)
     text += costs_note_single(sums)
     if inflation is not None:
         text += real_note_single(start, inflation)
@@ -80,16 +85,62 @@ def _single_run(variant: str, start, end, sums: dict[str, dict], target_leverage
         text += f" but let leverage climb to {peak:.2f}× (target {target_leverage:.2f}×)"
     text += "."
 
+    return text + _drawdowns(rows)
+
+
+def _drawdowns(rows: pd.DataFrame) -> str:
     dd = rows["max_drawdown"].astype(float)
     troughs = {month(t) for t in rows["trough"]}
     if len(troughs) == 1:
-        text += f" Every rule lost at least {abs(dd.max()):.0%} at its worst point, bottoming in {troughs.pop()}."
-    else:
-        mild, deep = dd.idxmax(), dd.idxmin()
-        text += (f" Worst drops ranged from {abs(dd[mild]):.0%} ({rule_label(mild)}) "
-                 f"to {abs(dd[deep]):.0%} ({rule_label(deep)}).")
-    return text
+        return f" Every rule lost at least {abs(dd.max()):.0%} at its worst point, bottoming in {troughs.pop()}."
+    mild, deep = dd.idxmax(), dd.idxmin()
+    return (f" Worst drops ranged from {abs(dd[mild]):.0%} ({rule_label(mild)}) "
+            f"to {abs(dd[deep]):.0%} ({rule_label(deep)}).")
 
+
+def _rules_list(rules) -> str:
+    names = [rule_label(r) for r in rules]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _single_run_withdraw(variant: str, start, end, sums: dict[str, dict], withdraw: str) -> str:
+    """One run with a withdrawal phase: did the money last, and under which rules."""
+    rows = pd.DataFrame(sums).T
+    contrib = float(rows["contributed"].iloc[0])
+    lasted = rows["success"].astype(float) > 0
+    out = rows["total_withdrawn"].astype(float)
+    straight_away = "withdraw_start" in rows and pd.Timestamp(rows["withdraw_start"].iloc[0]) == pd.Timestamp(start)
+    took = f"started with {money(contrib)}" if straight_away else f"took in {money(contrib)} of contributions"
+    text = f"From {month(start)} to {month(end)}, {variant} {took} and then withdrew {withdraw}."
+    if len(rows) == 1 or np.allclose(rows["final_value"].astype(float), float(rows["final_value"].iloc[0])):
+        r = rows.iloc[0]
+        if r.success:
+            text += (f" The money lasted: it paid out {money(r.total_withdrawn)} and ended at {money(r.final_value)}, "
+                     f"with a low of {money(r.lowest_value)} after withdrawals began.")
+        else:
+            text += (f" It ran out in {month(r.depleted_at)}, {r.years_lasted:.1f} years into withdrawals, "
+                     f"after paying out {money(r.total_withdrawn)}.")
+        return text + f" Its worst drop was {abs(r.max_drawdown):.0%}, bottoming in {month(r.trough)}."
+    if lasted.all():
+        fv, low = rows["final_value"].astype(float), rows["lowest_value"].astype(float)
+        top, close = fv.idxmax(), low.idxmin()
+        text += f" The money lasted under every rule. {rule_label(top)} ended highest, at {money(fv.max())}"
+        text += (f", though it also came closest to running out, dipping to {money(low.min())}." if close == top else
+                 f"; {rule_label(close)} came closest to running out, dipping to {money(low.min())}.")
+    elif not lasted.any():
+        dep = pd.to_datetime(rows["depleted_at"])
+        first, last = dep.idxmin(), dep.idxmax()
+        text += (f" The money ran out under every rule: first under {rule_label(first)} in {month(dep[first])}, "
+                 f"{float(rows.loc[first, 'years_lasted']):.1f} years into withdrawals")
+        text += "." if first == last or dep[first] == dep[last] else f", last under {rule_label(last)} in {month(dep[last])}."
+    else:
+        failed = rows[~lasted]
+        dep = pd.to_datetime(failed["depleted_at"])
+        text += (f" It ran out under {_rules_list(failed.index)} (first in {month(dep.min())}) but lasted under "
+                 f"{_rules_list(rows.index[lasted])}.")
+    if not np.allclose(out, out.iloc[0]):
+        text += f" Payouts ranged from {money(out.min())} to {money(out.max())}."
+    return text + _drawdowns(rows)
 
 def costs_note_single(sums: dict[str, dict]) -> str:
     """Trading-cost sentence for one run: which rule traded the most and what costs came to.
@@ -102,15 +153,19 @@ def costs_note_single(sums: dict[str, dict]) -> str:
     paid = rows["costs_paid"].astype(float)
     share = rows["cost_share"].astype(float)
     turnover = rows["turnover"].astype(float)
+    withdraws = "success" in rows
     if len(rows) == 1 or np.allclose(paid, paid.iloc[0]):
         r = rows.index[0]
-        return f" Trading costs came to {money(paid[r])} ({share[r]:.2%} of the final value)."
+        of_final = f" ({share[r]:.2%} of the final value)" if np.isfinite(share[r]) else ""
+        return f" Trading costs came to {money(paid[r])}{of_final}."
     if turnover.max() <= 0:
-        return (f" No rule sold anything, so trading costs came only from buying: {money(paid.min())} to "
-                f"{money(paid.max())}.")
+        how = ("No rule sold anything to rebalance, so trading costs came only from buying and from selling to pay "
+               "withdrawals" if withdraws else "No rule sold anything, so trading costs came only from buying")
+        return f" {how}: {money(paid.min())} to {money(paid.max())}."
     busy, cheap = turnover.idxmax(), paid.idxmin()
     text = (f" {rule_label(busy)} traded the most (turnover {turnover[busy]:.0%} a year) and paid "
-            f"{money(paid[busy])} in trading costs, {share[busy]:.2%} of its final value")
+            f"{money(paid[busy])} in trading costs"
+            + (f", {share[busy]:.2%} of its final value" if np.isfinite(share[busy]) else ""))
     if cheap != busy:
         text += f"; {rule_label(cheap)} paid the least, {money(paid[cheap])}"
     return text + "."
@@ -125,6 +180,9 @@ def costs_note_rolling(results: pd.DataFrame) -> str:
     if len(share) == 1:
         return f" Trading costs took a median {share.iloc[0]:.2%} of the final value."
     if turnover.max() <= 0:
+        if "success" in results:
+            return (" Nothing was sold to rebalance, so trading costs came only from buying and from selling to "
+                    f"pay withdrawals: a median {share.min():.2%} to {share.max():.2%} of the final value.")
         return (f" Nothing was ever sold, so trading costs came only from buying: a median {share.min():.2%} "
                 f"to {share.max():.2%} of the final value.")
     busy, cheap = turnover.idxmax(), share.idxmin()
@@ -144,18 +202,72 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     lo, hi = int(counts.min()), int(counts.max())
     starts = f"{lo:,}" if lo == hi else f"{lo:,}–{hi:,}"
     (bv, br), (sv, sr) = med.idxmax(), p5.idxmax()
+    withdraws = "success" in results
     text = (f"Across {starts} start months per portfolio, {_combo(bv, br)} had the best median "
-            f"{window_years}-year outcome: {med.max():.2f}× what you put in.")
+            f"{window_years}-year outcome: {med.max():.2f}× what you put in"
+            + (" left at the end, after withdrawals." if withdraws else "."))
     if (bv, br) == (sv, sr):
         text += f" It also held up best in the worst 5% of windows, at {p5.max():.2f}×."
     else:
         text += f" In the worst 5% of windows, {_combo(sv, sr)} held up best, at {p5.max():.2f}×."
     worst = p5.idxmin()
     text += f" The weakest bad case was {_combo(*worst)}, at {p5.min():.2f}×."
+    if withdraws:  # whether the money lasted matters more than what was left
+        text = withdraw_note_rolling(results).strip() + " " + text
     text += costs_note_rolling(results)
     if "inflation" in results:  # real mode: one inflation figure per start month
         per_start = results.drop_duplicates("start")["inflation"] if "start" in results else results["inflation"]
         text += real_note_rolling(per_start, window_years)
+    return text
+
+
+def withdraw_note_rolling(results: pd.DataFrame) -> str:
+    """Success-rate sentence across windows (empty when the plan has no withdrawal phase)."""
+    if "success" not in results:
+        return ""
+    rate = results.groupby(["variant", "rule"], sort=False)["success"].mean()
+    if (rate == 1).all():
+        return " With withdrawals, the money lasted in every window."
+    best, worst = rate.idxmax(), rate.idxmin()
+    if len(rate) == 1 or rate[best] == rate[worst]:
+        return f" With withdrawals, the money lasted in {rate[best]:.0%} of windows."
+    return (f" With withdrawals, {_combo(*best)} lasted most often ({rate[best]:.0%} of windows) and "
+            f"{_combo(*worst)} least often ({rate[worst]:.0%}).")
+
+
+def withdrawals(results: pd.DataFrame, withdraw: str) -> str:
+    """Takeaway for the 'Will it last?' page. results: rolling rows with success, years_lasted,
+    final_value and start (plus inflation in real mode); withdraw: the plan in words."""
+    g = results.groupby(["variant", "rule"], sort=False)
+    rate = g["success"].mean()
+    counts = results.groupby("variant")["start"].nunique()
+
+    def of_starts(combo) -> str:
+        return f"{rate[combo]:.0%} of its {int(counts[combo[0]]):,} start months"
+
+    best = rate.idxmax()
+    text = f"Withdrawing {withdraw}, "
+    if len(rate) == 1:
+        text += f"{_combo(*best)} lasted in {of_starts(best)}."
+    elif (rate == rate[best]).all():
+        n = int(counts.min()) if counts.min() == counts.max() else None
+        text += (f"every portfolio and rule lasted in {rate[best]:.0%} of "
+                 + (f"its {n:,} start months." if n is not None else "their start months."))
+    else:
+        worst = rate.idxmin()
+        text += f"{_combo(*best)} lasted most often, in {of_starts(best)}; {_combo(*worst)} lasted in {of_starts(worst)}."
+    failed = results[results["success"] == 0]
+    if len(failed):
+        f = failed.sort_values(["years_lasted", "start"]).iloc[0]
+        text += (f" The quickest failure started in {month(f.start)}: {_combo(f.variant, f.rule)} ran out after "
+                 f"{f.years_lasted:.1f} years of withdrawals.")
+    else:
+        f = results.sort_values("final_value").iloc[0]
+        text += (f" No window ran out; the lowest ending value was {money(f.final_value)} "
+                 f"({_combo(f.variant, f.rule)}, starting in {month(f.start)}).")
+    if "inflation" in results:
+        window_years = int(round((results["end"].iloc[0] - results["start"].iloc[0]).days / 365.25))
+        text += real_note_rolling(results.drop_duplicates("start")["inflation"], window_years)
     return text
 
 

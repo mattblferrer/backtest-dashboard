@@ -3,10 +3,16 @@
 Every rule implements `apply(holdings, targets, cash, ctx) -> trades`, batched:
     holdings: (n_runs, n_assets) dollar holdings after this month's market move
     targets:  (n_assets,) target weights summing to 1
-    cash:     (n_runs,) new money to invest this step (may be 0)
+    cash:     (n_runs,) new money to invest this step (may be 0), or a withdrawal to raise (negative)
     ctx:      StepContext (step number etc.)
     returns trades (n_runs, n_assets): dollars bought (+) / sold (-) per fund.
-Trades always sum to `cash` per run, so all cash is invested and nothing is withdrawn.
+Trades always sum to `cash` per run: a contribution is fully invested, and a withdrawal
+(cash < 0, never more than the holdings) is raised exactly.
+
+Withdrawals (decision D23): `none` sells pro rata to current holdings; `calendar` and `band`
+rebalance to target on the reduced total when due or breached, and otherwise sell pro rata;
+`buy_only` becomes sell-only (`reverse_water_fill`: trim the most overweight fund first, never
+buy); `hybrid` makes its k x target sales first, then reverse water-fills the rest.
 """
 from __future__ import annotations
 
@@ -36,11 +42,16 @@ def _rebalance_to_target(holdings: np.ndarray, targets: np.ndarray, cash: np.nda
 
 
 def _split_by_target(holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray) -> np.ndarray:
-    return cash[:, None] * targets[None, :] + np.zeros_like(holdings)
+    """A contribution split by target weight; a withdrawal (cash < 0) taken pro rata to current holdings."""
+    out = cash[:, None] * targets[None, :] + np.zeros_like(holdings)
+    neg = cash < 0
+    if neg.any():
+        out = np.where(neg[:, None], cash[:, None] * _weights(holdings), out)
+    return out
 
 
 class NoRebalance(Rule):
-    """Contributions split by target weight; never sells."""
+    """Contributions split by target weight and withdrawals taken pro rata; never rebalances."""
 
     name = "none"
 
@@ -49,7 +60,10 @@ class NoRebalance(Rule):
 
 
 class Calendar(Rule):
-    """Full rebalance to target every `freq` months, counted from the start date."""
+    """Full rebalance to target every `freq` months, counted from the start date.
+
+    Between rebalances, contributions are split by target and withdrawals taken pro rata.
+    """
 
     PERIODS = {"monthly": 1, "quarterly": 3, "yearly": 12}
 
@@ -73,7 +87,8 @@ def _weights(holdings: np.ndarray) -> np.ndarray:
 
 
 class Band(Rule):
-    """Full rebalance to target when any fund drifts outside its band; otherwise split cash by target.
+    """Full rebalance to target when any fund drifts outside its band; otherwise split a contribution
+    by target (or take a withdrawal pro rata).
 
     abs_band: absolute drift in weight (0.05 = 5 percentage points)
     rel_band: drift relative to the fund's target (0.25 = 25% of target)
@@ -144,20 +159,75 @@ def water_fill(holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray) -> n
     return buys * scale[:, None]
 
 
+def reverse_water_fill(holdings: np.ndarray, targets: np.ndarray, amount: np.ndarray) -> np.ndarray:
+    """Sell-only allocation of a withdrawal `amount` (>= 0) that trims the most overweight funds first.
+
+    The mirror of `water_fill`. Funds are ranked by holdings / target; the highest is lowered to
+    the next-highest, then both together, and so on, until the amount is raised. A fund with a
+    zero target counts as the most overweight, so those are sold first (pro rata among them).
+    Never returns a positive trade; the trades sum to -amount. `amount` must not exceed the
+    holdings. Vectorized over runs: (n_runs, k) holdings, (k,) targets, (n_runs,) amount.
+    """
+    n, k = holdings.shape
+    t = np.broadcast_to(targets, (n, k))
+    pos = t > 0
+    # Zero-target funds first, pro rata among them.
+    loose = np.where(pos, 0.0, holdings)
+    loose_sum = loose.sum(axis=1)
+    from_loose = np.minimum(amount, loose_sum)
+    share = np.divide(from_loose, loose_sum, out=np.zeros_like(loose_sum), where=loose_sum > 0)
+    sells = loose * share[:, None]
+    rest = amount - from_loose
+
+    # Then lower the highest holdings / target levels together.
+    h = np.where(pos, holdings, 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(pos, h / np.where(pos, t, 1.0), -np.inf)
+    order = np.argsort(-ratio, axis=1, kind="stable")  # most overweight first
+    q = np.take_along_axis(ratio, order, axis=1)
+    tc = np.cumsum(np.take_along_axis(np.where(pos, t, 0.0), order, axis=1), axis=1)
+    hc = np.cumsum(np.take_along_axis(h, order, axis=1), axis=1)
+    # Amount raised by lowering the first m funds to level q[m] (m = 0..k-1, 0-based).
+    need = np.zeros((n, k))
+    with np.errstate(invalid="ignore"):
+        need[:, 1:] = hc[:, :-1] - q[:, 1:] * tc[:, :-1]
+    need = np.where(np.isfinite(need), need, np.inf)
+    active = (need <= rest[:, None] + 1e-12).sum(axis=1)  # funds sharing the final level (>= 1)
+    j = active - 1
+    tc_j = np.take_along_axis(tc, j[:, None], axis=1)[:, 0]
+    hc_j = np.take_along_axis(hc, j[:, None], axis=1)[:, 0]
+    level = np.maximum(np.divide(hc_j - rest, tc_j, out=np.zeros_like(rest), where=tc_j > 0), 0.0)
+    cut = np.where(pos, np.maximum(h - level[:, None] * t, 0.0), 0.0)
+    # Remove float drift so the sales raise exactly `rest`, without selling more than is held.
+    c = cut.sum(axis=1)
+    scale = np.divide(rest, c, out=np.zeros_like(rest), where=c > 0)
+    sells = sells + np.minimum(cut * scale[:, None], h)
+    return -sells
+
+
 class BuyOnly(Rule):
-    """Route each contribution to the most underweight funds (water-filling); never sell."""
+    """Route each contribution to the most underweight funds (water-filling); never sell.
+
+    While withdrawing it becomes sell-only: trim the most overweight funds first; never buy.
+    """
 
     name = "buy_only"
 
     def apply(self, holdings, targets, cash, ctx):
-        return water_fill(holdings, targets, cash)
+        neg = cash < 0
+        if not neg.any():
+            return water_fill(holdings, targets, cash)
+        return (water_fill(holdings, targets, np.maximum(cash, 0.0))
+                + reverse_water_fill(holdings, targets, np.maximum(-cash, 0.0)))
 
 
 class Hybrid(Rule):
     """Buy-only, plus a sell-down to target for any fund whose weight exceeds k x target.
 
     The check uses weights after the month's market move and before the contribution.
-    Sale proceeds join the contribution in the buy-only water-fill.
+    Sale proceeds join the contribution in the buy-only water-fill. While withdrawing, the sales
+    go toward the withdrawal first; any surplus is water-filled, and any shortfall is raised
+    sell-only (reverse water-fill).
     """
 
     def __init__(self, k: float = 1.5):
@@ -170,8 +240,13 @@ class Hybrid(Rule):
         total = holdings.sum(axis=1, keepdims=True)
         over = (_weights(holdings) > self.k * targets[None, :]) & (targets[None, :] > 0)
         sells = np.where(over, np.maximum(holdings - total * targets[None, :], 0.0), 0.0)
-        buys = water_fill(holdings - sells, targets, cash + sells.sum(axis=1))
-        return buys - sells
+        rest = cash + sells.sum(axis=1)  # money to place (>= 0) or still to raise (< 0)
+        short = rest < 0
+        if not short.any():
+            return water_fill(holdings - sells, targets, rest) - sells
+        left = holdings - sells
+        return (water_fill(left, targets, np.maximum(rest, 0.0))
+                + reverse_water_fill(left, targets, np.maximum(-rest, 0.0)) - sells)
 
 
 RULES = {"none": NoRebalance, "calendar": Calendar, "band": Band, "buy_only": BuyOnly, "hybrid": Hybrid}

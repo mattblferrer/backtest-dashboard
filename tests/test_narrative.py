@@ -127,3 +127,90 @@ def test_rolling_names_the_busiest_and_cheapest_combination():
     text = narrative.rolling(pd.DataFrame(rows), 20)
     assert ("mix with Calendar (monthly) traded the most (median turnover 30% a year), and its trading costs took "
             "a median 0.40% of the final value, against 0.02% for mix with Buy-only.") in text
+
+
+# ---------------------------------------------------------------------------
+# Withdrawals (Phase 11)
+# ---------------------------------------------------------------------------
+PLAN = "4% of the starting value a year, raised with inflation, for 30 years"
+
+
+def with_withdrawals(s, lasted, years=30.0, out=1_500_000.0, low=600_000.0, dep=None, start=START):
+    return dict(s, success=float(lasted), years_lasted=years, total_withdrawn=out, lowest_value=low,
+                depleted_at=pd.NaT if lasted else dep, withdraw_start=start)
+
+
+def test_single_run_withdrawals_lasted():
+    sums = {charts.ANY_RULE: with_withdrawals(summary(2_000_000, -0.5, 1.0, contributed=1e6), True)}
+    text = narrative.single_run("100_voo", START, END, sums, withdraw=PLAN)
+    assert text.startswith(f"From Dec 1996 to Dec 2016, 100_voo started with $1.00M and then withdrew {PLAN}.")
+    assert "The money lasted: it paid out $1.50M and ended at $2.00M, with a low of $600,000" in text
+
+
+def test_single_run_withdrawals_ran_out_after_contributing():
+    dep = pd.Timestamp("2009-03-31")
+    sums = {charts.ANY_RULE: with_withdrawals(summary(0.0, -0.6, 1.0), False, years=12.3, out=900_000, low=0.0,
+                                              dep=dep, start=pd.Timestamp("2001-12-31"))}
+    text = narrative.single_run("mix", START, END, sums, withdraw=PLAN)
+    assert "took in $400,000 of contributions" in text
+    assert "It ran out in Mar 2009, 12.3 years into withdrawals, after paying out $900,000." in text
+
+
+def test_single_run_withdrawals_some_rules_ran_out():
+    sums = {
+        "none": with_withdrawals(summary(0.0, -0.6, 1.0), False, 20.0, 1.2e6, 0.0, pd.Timestamp("2010-06-30")),
+        "buy_only": with_withdrawals(summary(0.0, -0.6, 1.0), False, 18.0, 1.1e6, 0.0, pd.Timestamp("2008-06-30")),
+        "calendar_yearly": with_withdrawals(summary(500_000, -0.5, 1.0), True, 30.0, 1.6e6, 90_000),
+    }
+    text = narrative.single_run("mix", START, END, sums, withdraw=PLAN)
+    assert "It ran out under None and Buy-only (first in Jun 2008) but lasted under Calendar (yearly)." in text
+    assert "Payouts ranged from $1.10M to $1.60M." in text
+
+
+def test_single_run_withdrawals_lasted_under_every_rule():
+    sums = {"none": with_withdrawals(summary(900_000, -0.5, 1.0), True, low=300_000),
+            "buy_only": with_withdrawals(summary(1_100_000, -0.5, 1.0), True, low=250_000)}
+    text = narrative.single_run("mix", START, END, sums, withdraw=PLAN)
+    assert ("The money lasted under every rule. Buy-only ended highest, at $1.10M, though it also came closest "
+            "to running out, dipping to $250,000.") in text
+
+
+def wd_rows():
+    rows = []
+    starts = pd.date_range("1930-01-31", periods=10, freq="ME")
+    for variant, rule, fails in [("voo", charts.ANY_RULE, 3), ("mix", "buy_only", 1), ("mix", "none", 0)]:
+        for i, st in enumerate(starts):
+            ok = i >= fails
+            rows.append(dict(variant=variant, rule=rule, start=st, end=st + pd.offsets.MonthEnd(360),
+                             multiple=2.0 if ok else 0.0, success=float(ok), years_lasted=30.0 if ok else 10.0 + i,
+                             final_value=1e6 * (1 + i) if ok else 0.0))
+    return pd.DataFrame(rows)
+
+
+def test_withdrawals_takeaway():
+    text = narrative.withdrawals(wd_rows(), PLAN)
+    assert text.startswith(f"Withdrawing {PLAN}, mix with None lasted most often, in 100% of its 10 start months; "
+                           "voo lasted in 70% of its 10 start months.")
+    assert "The quickest failure started in Jan 1930: voo ran out after 10.0 years of withdrawals." in text
+
+
+def test_withdrawals_takeaway_when_nothing_ran_out():
+    df = wd_rows()
+    df = df[df["variant"] == "mix"].assign(success=1.0, final_value=lambda d: 1e6 + d.index)
+    text = narrative.withdrawals(df[df["rule"] == "none"], PLAN)
+    assert "mix with None lasted in 100% of its 10 start months." in text
+    assert "No window ran out; the lowest ending value was" in text
+
+
+def test_rolling_takeaway_leads_with_success_when_withdrawing():
+    text = narrative.rolling(wd_rows(), 30)
+    assert text.startswith("With withdrawals, mix with None lasted most often (100% of windows) and voo least "
+                           "often (70%).")
+    assert "what you put in left at the end, after withdrawals." in text
+    assert "With withdrawals" not in narrative.rolling(wd_rows().drop(columns="success"), 30)
+
+
+def test_costs_note_when_the_money_ran_out():
+    s = with_costs(summary(1.0, -0.5, 1.0), 12.0, 0.0)
+    s["final_value"], s["cost_share"] = 0.0, float("nan")
+    assert narrative.costs_note_single({"none": s}) == " Trading costs came to $12."

@@ -107,7 +107,8 @@ def test_real_mode_on_real_data():
     market = load_market()
     assert market.inflation is not None and not market.inflation.isna().any()
     assert len(market.inflation_filled) <= 3  # only the latest, unpublished months
-    assert market.inflation_filled.min() > pd.Timestamp.today() - pd.DateOffset(months=4)
+    filled = market.inflation_filled  # empty right after a CPI release covers the last market month
+    assert len(filled) == 0 or filled.min() > pd.Timestamp.today() - pd.DateOffset(months=4)
     assert pd.Timestamp("2025-10-31") in market.inflation_interpolated  # never published (shutdown)
     sched = ContributionSchedule(10_000, 0, 0)
     nom = run_single(market, {"VOO": 100}, "1996-12-31", 20, sched, make_rule("none"))
@@ -293,3 +294,79 @@ def test_streamlit_app_runs_without_errors():
     at.date_input(key="start").set_value(dt.date(1980, 1, 1)).run()  # before most funds exist
     ok(at, "invalid start")
     assert any("can't start" in w.value for w in at.warning)
+
+
+def test_four_percent_rule_on_real_data():
+    """30-year 4% rule from a lump sum: S&P 500 fails only in the known bad start years (1929, mid-1960s),
+    and real-dollar mode gives the same answer as nominal (it only restates the dollars)."""
+    import pandas as pd
+
+    from bt.config import load_settings
+    from bt.engine import ContributionSchedule, load_market
+    from bt.rolling import run_rolling
+    from bt.rules import make_rule
+
+    market = load_market(load_settings())
+    sched = ContributionSchedule(1_000_000, 0, 0, withdraw_years=30, withdraw_rate=0.04)
+    nominal = run_rolling(market, {"voo": {"VOO": 100}}, [make_rule("none")], 30, sched)
+    real = run_rolling(market, {"voo": {"VOO": 100}}, [make_rule("none")], 30, sched, real=True)
+    assert len(nominal) > 700 and 0.8 < nominal["success"].mean() < 1.0
+    failed_years = set(nominal.loc[nominal["success"] == 0, "start"].dt.year)
+    assert {1929, 1966} <= failed_years and not failed_years & set(range(1975, 1997))
+    assert (real["success"] == nominal["success"]).all()
+    assert (real["depleted_at"].fillna(pd.Timestamp(0)) == nominal["depleted_at"].fillna(pd.Timestamp(0))).all()
+
+
+def test_withdrawal_pages_run_without_errors():
+    """Headless run of the withdrawal flow: turn it on from 'Will it last?', then every page uses the plan."""
+    import datetime as dt
+
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def takeaway(at):
+        return next(h.value for h in at.get("html") if 'class="ep-takeaway"' in h.value)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    at.switch_page("ui/page_last.py").run()
+    ok(at, "will it last, off")
+    assert at.title[0].value == "Will it last?"
+    assert any("Then withdraw" in i.value for i in at.info)
+    next(b for b in at.button if b.label == "Turn on withdrawals").click().run()
+    ok(at, "will it last, on")
+    assert at.session_state["withdraw_on"] is True
+    assert len(at.get("plotly_chart")) == 2  # success rate by withdrawal rate, every window's path
+    assert "lasted" in takeaway(at) and len(at.dataframe) == 1
+
+    at.switch_page("ui/page_what_if.py").run()
+    at.selectbox(key="single_variant").set_value("100_voo").run()
+    at.date_input(key="start").set_value(dt.date(1966, 1, 31)).run()
+    ok(at, "what if 1966")
+    assert any("0 contributing + 30 withdrawing" in m.value for m in at.markdown)
+    assert any("Ran out" in h.value and "Total withdrawn" in h.value for h in at.get("html"))
+    assert "It ran out in" in takeaway(at)
+
+    at.number_input(key="plan_accumulate").set_value(10).run()
+    at.selectbox(key="withdraw_strategy").set_value("percent_of_value").run()
+    next(w for w in at.get("segmented_control") if w.key == "dollars").set_value("real").run()
+    ok(at, "contribute 10 years, % of value, real")
+    for path in ["ui/page_start_dates.py", "ui/page_leverage.py", "ui/page_last.py", "ui/page_data.py"]:
+        at.switch_page(path).run()
+        ok(at, path)
+    at.switch_page("ui/page_start_dates.py").run()
+    assert "ep-takeaway\">With withdrawals," in takeaway(at)
+
+    at.number_input(key="plan_accumulate").set_value(0).run()
+    at.number_input(key="plan_initial").set_value(0).run()
+    ok(at, "nothing to withdraw from")
+    assert any("initial lump sum" in w.value for w in at.warning)
+
+    at.number_input(key="plan_initial").set_value(1000).run()
+    at.toggle(key="withdraw_on").set_value(False).run()
+    at.switch_page("ui/page_what_if.py").run()
+    ok(at, "withdrawals off")
+    assert at.slider(key="horizon").value == 20  # the page's own horizon is back

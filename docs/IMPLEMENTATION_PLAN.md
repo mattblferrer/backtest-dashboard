@@ -475,32 +475,34 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 11: Withdrawals
 
 ### 11a. Schedule and engine
-- [ ] Extend `ContributionSchedule` (or add a `Plan`) with `accumulate_years`, `withdraw_years`, `withdraw_strategy` and `withdraw_rate` (D21, D22)
-- [ ] `fixed_rate`: the amount is set from the value at the first withdrawal step, then raised by CPI each anniversary (from Phase 8, in both modes)
-- [ ] The engine passes negative cash to the rule during withdrawal steps. Units are redeemed at NAV. The investor cash flows used for IRR become positive.
-- [ ] Depletion (D24): take whatever is left, mark the run depleted, record the month, freeze NAV, and set weights to NaN afterwards
-- [ ] With costs on, gross up sales so the net equals the withdrawal (D23)
+- [x] Extend `ContributionSchedule` (or add a `Plan`) with `accumulate_years`, `withdraw_years`, `withdraw_strategy` and `withdraw_rate` (D21, D22) *(`ContributionSchedule` gains `withdraw_years`, `withdraw_strategy` and `withdraw_rate`. The accumulation years are the run length minus the withdrawal years, so they can't disagree with `years` / `window_years`; the UI passes A + W. Withdrawal steps are n − 12W … n − 1, and with A = 0 the first withdrawal is netted out of the lump sum on the start date.)*
+- [x] `fixed_rate`: the amount is set from the value at the first withdrawal step, then raised by CPI each anniversary (from Phase 8, in both modes) *(Amounts are actual dollars in both strategies; real mode restates them in start-date dollars, so with A = 0 a real run is the nominal run divided by the CPI path. `fixed_rate` without CPI is refused.)*
+- [x] The engine passes negative cash to the rule during withdrawal steps. Units are redeemed at NAV. The investor cash flows used for IRR become positive.
+- [x] Depletion (D24): take whatever is left, mark the run depleted, record the month, freeze NAV, and set weights to NaN afterwards *(A withdrawal that would leave less than $1e-6 + 1e-12 × value counts as running out, so float dust never leaves an empty live run. With costs, "what's left" is the net liquidation value.)*
+- [x] With costs on, gross up sales so the net equals the withdrawal (D23) *(One factor per run on the rule's sales; if that would sell more of a fund than is held, the run sells pro rata instead. `RunResult.sold` now means rebalancing sales: while withdrawing, the sales beyond the withdrawal. So turnover doesn't count selling to pay withdrawals.)*
 
 ### 11b. Rules (`bt/rules.py`)
-- [ ] Each rule handles negative cash as in D23. Add `reverse_water_fill` (sell the most overweight fund first, never buy), vectorized like `water_fill`.
-- [ ] Update the `CLAUDE.md` invariants: `buy_only` never sells while contributing and never buys while withdrawing, and weights sum to 1 for live runs only
+- [x] Each rule handles negative cash as in D23. Add `reverse_water_fill` (sell the most overweight fund first, never buy), vectorized like `water_fill`. *(Zero-target funds count as the most overweight and are sold first. The contribution path is untouched and bit-identical.)*
+- [x] Update the `CLAUDE.md` invariants: `buy_only` never sells while contributing and never buys while withdrawing, and weights sum to 1 for live runs only
 
 ### 11c. Rolling, metrics, UI
-- [ ] New metrics: success rate (share of windows not depleted), years lasted, terminal value, lowest value, total withdrawn
-- [ ] Rolling percentile tables include the new metrics when the plan has a withdrawal phase
-- [ ] "Your plan" sidebar: a "Then withdraw" section (years, strategy, rate)
-- [ ] A new page, "Will it last?": success rate by withdrawal rate across start dates, and value paths with depleted runs highlighted
-- [ ] Glossary and narrative entries for withdrawals, success rate and depletion
+- [x] New metrics: success rate (share of windows not depleted), years lasted, terminal value, lowest value, total withdrawn *(`success`, `years_lasted`, `lowest_value`, `total_withdrawn`, plus `retire_value` (value at the first withdrawal) and `depleted_at`. The terminal value is the existing `final_value`.)*
+- [x] Rolling percentile tables include the new metrics when the plan has a withdrawal phase *(`success` is a 0/1 per window, so its column is the share of windows, not percentiles.)*
+- [x] "Your plan" sidebar: a "Then withdraw" section (years, strategy, rate) *(Also the contribution years A, since D21 puts both in the plan. When it's on, the horizon slider and the window-length picker are replaced by the plan's A + W.)*
+- [x] A new page, "Will it last?": success rate by withdrawal rate across start dates, and value paths with depleted runs highlighted *(Plus a success table per portfolio and rule. The rate sweep (`defaults.withdraw.sweep_rates`) stacks every (window, rate) pair into one batched simulation: `bt.rolling.success_by_rate`.)*
+- [x] Glossary and narrative entries for withdrawals, success rate and depletion
 
 ### 11d. Tests
-- [ ] Zero withdrawal years reproduce the current results exactly
-- [ ] Rules with negative cash: trades sum to the withdrawal, holdings stay non-negative, and sell-only never buys (randomized, many seeds)
-- [ ] `percent_of_value` never depletes
-- [ ] Depletion: the right month is recorded, value stays 0, and the IRR cash flows are correct
-- [ ] `fixed_rate` amounts rise exactly with CPI
-- [ ] Total withdrawn equals the sum of the schedule for runs that never deplete
+- [x] Zero withdrawal years reproduce the current results exactly *(Also checked against a snapshot taken before the change: every rule with and without costs, and rolling runs on real data in both dollar modes, are bit-identical.)*
+- [x] Rules with negative cash: trades sum to the withdrawal, holdings stay non-negative, and sell-only never buys (randomized, many seeds)
+- [x] `percent_of_value` never depletes *(On falling, volatile random markets. It can run out only on a near-total loss within one year, which is tested too.)*
+- [x] Depletion: the right month is recorded, value stays 0, and the IRR cash flows are correct
+- [x] `fixed_rate` amounts rise exactly with CPI
+- [x] Total withdrawn equals the sum of the schedule for runs that never deplete
 
 **Gate 11:** run `pytest`, report 4% rule success rates for the example portfolios over 30-year windows, wait for go-ahead.
+
+- [x] Gate 11 run (2026-12-11): 760 offline + 23 network tests pass. 4% rule from a lump sum, 30-year windows (nominal and real give the same rates): 100_voo 88.9% of 827 windows, 100_qqq 100% of 134, 100_tqqq 20.1% of 134 (`python -m bt.rolling --withdraw`). Details in the phase summary.
 
 ---
 

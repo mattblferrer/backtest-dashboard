@@ -10,6 +10,7 @@ from html import escape
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from bt.data import SplicedSeries
 from bt.glossary import RULE_NAMES, dollars, metric
@@ -25,6 +26,7 @@ SERIES = [
     "#A46041", "#AF6AF2", "#B87A6F", "#6774FC", "#6B6FA3", "#519C03",
 ]
 NEUTRAL = "#8c8c8c"  # mid-gray: legible on light and dark surfaces
+RAN_OUT = SERIES[7]  # red: windows where the money ran out
 GRID = "rgba(46,134,171,0.20)"  # drafting-blue gridlines
 AXIS = "rgba(46,134,171,0.50)"
 
@@ -137,14 +139,24 @@ def _line(x, y, name, color, *, dash=None, width=2, hover="%{y:,.0f}", **kw) -> 
 # ---------------------------------------------------------------------------
 # Single run
 # ---------------------------------------------------------------------------
-def value_chart(frames: dict[str, pd.DataFrame], log: bool = False, real: bool = False) -> go.Figure:
-    """Portfolio value per rule, plus cumulative contributions, in nominal or start-date dollars."""
+def value_chart(frames: dict[str, pd.DataFrame], log: bool = False, real: bool = False,
+                withdraw_start=None) -> go.Figure:
+    """Portfolio value per rule, plus cumulative contributions, in nominal or start-date dollars.
+
+    withdraw_start: the date withdrawals begin (a dashed marker); a run that runs out drops to 0,
+    which a log axis can't show, so its line ends there.
+    """
     fig = go.Figure()
     first = next(iter(frames.values()))
     for rule, f in frames.items():
-        fig.add_trace(_line(f.index, f["value"], rule_label(rule), rule_color(rule), hover="$%{y:,.0f}"))
+        y = f["value"].where(f["value"] > 0) if log else f["value"]
+        fig.add_trace(_line(f.index, y, rule_label(rule), rule_color(rule), hover="$%{y:,.0f}"))
     fig.add_trace(_line(first.index, first["contributed"], "Contributed", NEUTRAL, dash="dash", hover="$%{y:,.0f}"))
     _layout(fig, "Portfolio value, inflation-adjusted" if real else "Portfolio value", f"Value ({dollars(real)})")
+    if withdraw_start is not None and withdraw_start > first.index[0]:
+        fig.add_vline(x=withdraw_start, line=dict(color=NEUTRAL, width=1, dash="dot"))
+        fig.add_annotation(x=withdraw_start, y=1, yref="paper", text="withdrawals begin", showarrow=False,
+                           xanchor="left", yanchor="top", font=dict(size=11))
     if log:
         _set_log_axis(fig, [f["value"] for f in frames.values()] + [first["contributed"]], _money_tick)
     else:
@@ -305,6 +317,93 @@ def peak_leverage_box(results: pd.DataFrame, variant: str, metric_key: str = "pe
 
 
 # ---------------------------------------------------------------------------
+# Withdrawals
+# ---------------------------------------------------------------------------
+def success_rate_chart(sweep: pd.DataFrame, variant_order: list[str], plan_rate: float | None = None,
+                       cols: int = 3) -> go.Figure:
+    """Success rate (y) against the withdrawal rate (x): one panel per portfolio, one line per rule.
+
+    sweep: rows of variant, rule, rate (decimal) and success (share of windows that lasted).
+    plan_rate (decimal) is marked on every panel.
+    """
+    variants = [v for v in variant_order if v in set(sweep["variant"])]
+    cols = max(1, min(cols, len(variants)))
+    rows = -(-len(variants) // cols)
+    fig = make_subplots(rows=rows, cols=cols, subplot_titles=variants, shared_yaxes=True,
+                        horizontal_spacing=0.04, vertical_spacing=0.18 / max(rows, 1))
+    shown = set()
+    for i, v in enumerate(variants):
+        r, c = divmod(i, cols)
+        sub = sweep[sweep["variant"] == v]
+        for rule in sub["rule"].drop_duplicates():
+            pts = sub[sub["rule"] == rule].sort_values("rate")
+            label = rule_label(rule)
+            fig.add_trace(go.Scatter(
+                x=pts["rate"], y=pts["success"], name=label, mode="lines+markers", legendgroup=rule,
+                showlegend=rule not in shown, line=dict(color=rule_color(rule), width=2), marker=dict(size=5),
+                hovertemplate=f"%{{x:.1%}} a year: %{{y:.0%}} lasted<extra>{v}, {label}</extra>",
+            ), row=r + 1, col=c + 1)
+            shown.add(rule)
+        if plan_rate is not None:
+            fig.add_vline(x=plan_rate, line=dict(color=NEUTRAL, width=1, dash="dash"), row=r + 1, col=c + 1)
+    _layout(fig, "Success rate by withdrawal rate (share of start months where the money lasted)", "",
+            height=300 * rows + 90, unified=False)
+    # legend on the right, so it can't collide with the panel titles along the top
+    fig.update_layout(legend=dict(orientation="v", x=1.01, xanchor="left", y=1, yanchor="top",
+                                  title=dict(text="Rule")), margin=dict(r=170, t=80))
+    fig.update_xaxes(tickformat=".1%", showgrid=True, gridcolor=GRID, title="Withdrawal rate (a year)")
+    fig.update_yaxes(tickformat=".0%", range=[-0.03, 1.03])
+    fig.update_yaxes(title="Lasted", col=1)
+    fig.update_annotations(font=dict(size=13))
+    return fig
+
+
+def value_paths_chart(result, rule: str, log: bool = True, real: bool = False, max_paths: int = 250,
+                      step: int = 3) -> go.Figure:
+    """Every window's portfolio value by years since its start: windows that lasted in gray, windows
+    that ran out highlighted, and the median across windows in the rule's color.
+
+    result: a batched RunResult (one run per start date) with a withdrawal phase. For readability at
+    most `max_paths` windows of each kind are drawn (evenly spaced) at every `step`-th month; the
+    median uses every window and month.
+    """
+    value = result.value
+    n = result.n_months
+    years = np.arange(n + 1) / 12.0
+    pts = np.unique(np.r_[np.arange(0, n + 1, step), n])
+    ran_out = result.depleted
+    fig = go.Figure()
+    for mask, name, color, opacity in [(~ran_out, "Lasted", NEUTRAL, 0.25), (ran_out, "Ran out", RAN_OUT, 0.55)]:
+        idx = np.flatnonzero(mask)
+        if not len(idx):
+            continue
+        keep = idx[np.unique(np.linspace(0, len(idx) - 1, min(max_paths, len(idx))).round().astype(int))]
+        y = value[keep][:, pts]
+        if log:
+            y = np.where(y > 0, y, np.nan)
+        x = np.tile(np.r_[years[pts], np.nan], len(keep))
+        y = np.c_[y, np.full(len(keep), np.nan)].ravel()
+        fig.add_trace(go.Scattergl(x=x, y=y, mode="lines", name=f"{name} ({mask.sum():,})", opacity=opacity,
+                                   line=dict(color=color, width=1), hoverinfo="skip"))
+    med = np.median(value, axis=0)
+    fig.add_trace(_line(years, np.where(med > 0, med, np.nan) if log else med, f"Median, {rule_label(rule)}",
+                        rule_color(rule), width=2.5, hover="$%{y:,.0f}"))
+    s = result.withdraw_start
+    if s:
+        fig.add_vline(x=s / 12, line=dict(color=NEUTRAL, width=1, dash="dot"))
+        fig.add_annotation(x=s / 12, y=1, yref="paper", text="withdrawals begin", showarrow=False,
+                           xanchor="left", yanchor="top", font=dict(size=11))
+    _layout(fig, "Portfolio value in every window" + (", inflation-adjusted" if real else ""),
+            f"Value ({dollars(real)})", height=460, unified=False)
+    fig.update_xaxes(title="Years since the start", showgrid=True, gridcolor=GRID)
+    if log:
+        _set_log_axis(fig, [value[value > 0]], _money_tick)
+    else:
+        fig.update_yaxes(tickprefix="$", tickformat="~s", rangemode="tozero")
+    return fig
+
+
+# ---------------------------------------------------------------------------
 # Data check
 # ---------------------------------------------------------------------------
 def spliced_chart(s: SplicedSeries) -> go.Figure:
@@ -416,6 +515,12 @@ FORMATTERS = {
     "costs_paid": fmt_money,
     "cost_share": lambda x: f"{x:.2%}",
     "turnover": lambda x: f"{x:.1%}",
+    "success": lambda x: f"{x:.0%}",
+    "years_lasted": lambda x: f"{x:.1f} yrs",
+    "retire_value": fmt_money,
+    "lowest_value": fmt_money,
+    "total_withdrawn": fmt_money,
+    "depleted_at": lambda d: "-" if pd.isna(d) else f"{pd.Timestamp(d):%b %Y}",
 }
 
 

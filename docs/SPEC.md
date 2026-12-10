@@ -87,6 +87,19 @@ backtest-dashboard/
 - **Off switch**: with costs off (or all zero) the cost step is skipped and results equal the free-trading engine exactly.
 - **UI**: the Data page has an on/off toggle, a commission input and an editable half-spread table per fund; all are part of every cache key. Results tables add a "Costs paid" column, and the takeaways say which rule traded the most.
 
+## Withdrawals (`bt/engine.py`, `bt/rules.py`, `bt/rolling.py`)
+
+- **Plan**: contribute for A years, then withdraw for W years (either may be 0; W = 0 is the original behaviour, bit-identical). Contributions stop when withdrawals begin, and a single run or rolling window is A + W years long. A withdrawal is taken at each month-end step in place of the contribution, so there are 12 a year; the final month-end stays valuation only. With A = 0 the first withdrawal comes straight out of the lump sum on the start date.
+- **Amounts** (rate x a year):
+  - `fixed_rate` (default 4%, the "4% rule"): x of the value when withdrawals start, paid monthly, and raised by CPI on each anniversary whatever the market did.
+  - `percent_of_value`: x of the value at the last anniversary, paid in 12 equal monthly parts. It runs out only if the portfolio loses nearly everything within a year (e.g. a 3x fund in 2000-01).
+  - Both are actual-dollar amounts. In real mode they are restated in start-date dollars, so with A = 0 a real run is exactly the nominal run divided by the CPI path (same depletion month). Both modes need CPI for `fixed_rate`.
+- **Selling** (rules get negative cash; rules stay cost-unaware): `none` sells pro rata to current holdings; `calendar` / `band` rebalance to target on the reduced total when due or breached, and otherwise sell pro rata; `buy_only` becomes sell-only (a reverse water-fill that trims the most overweight fund first and never buys); `hybrid` makes its k x target sales first, then reverse water-fills the rest. Units are redeemed at NAV.
+- **Costs**: sales are grossed up by one factor so the net is exactly the withdrawal. If that would sell more of a fund than is held (a rule selling nearly all of a fund), the run sells pro rata instead. Turnover counts only rebalancing (sales beyond what a withdrawal needs).
+- **Running out**: if a withdrawal is more than what's left (after the costs of selling everything), it takes whatever is left; the run is marked depleted and its month recorded. Value stays 0, NAV is frozen and weights are NaN afterwards. Weights sum to 1 for live runs only.
+- **Outputs**: per-step withdrawals; IRR cash flows count withdrawals as positive. Summaries and every rolling window add success (never ran out), years lasted, value at the first withdrawal, lowest value from then on, total withdrawn, and the month it ran out. The final value is the terminal value.
+- **UI**: "Your plan" has a **Then withdraw** section (contribution years, withdrawal years, strategy, rate). When it's on, every page runs A + W years and the horizon and window pickers show that length. A **Will it last?** page shows success rates per portfolio and rule, success rate by withdrawal rate across every start month (a sweep of rates from config), and every window's value path with the ones that ran out highlighted.
+
 ## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
 
 - Inflation comes from FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913), cached like the other downloads. FRED labels each month by its first day; that value is used for the month's month-end label. Months CPI hasn't been published for yet are filled at a config fallback rate (2.5%/yr) and listed in the UI.
@@ -114,11 +127,12 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
 
 ## UI (`app.py`)
 
-- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule, nominal or real dollars, window length, LETF assumptions.
+- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule, an optional withdrawal phase, nominal or real dollars, window length, LETF assumptions.
 - Tabs:
   1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area.
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.
   3. **Leverage drift**: effective leverage over time per rule, highlighting how buy-only lets TQQQ grow.
+  3b. **Will it last?** (with a withdrawal phase): success rates, success rate by withdrawal rate, and every window's value path with depleted runs highlighted.
   4. **Data check**: spliced series with proxy boundaries, simulated vs. actual for every leveraged and inverse fund, and yearly CPI inflation.
 - A small footer: "Historical simulation, not a forecast or advice."
 
