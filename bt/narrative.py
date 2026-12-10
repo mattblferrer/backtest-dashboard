@@ -271,6 +271,39 @@ def withdrawals(results: pd.DataFrame, withdraw: str) -> str:
     return text
 
 
+def contribution_days(sums: dict[str, dict]) -> str:
+    """One plan, start month and rule on several contribution days.
+
+    sums: day label ('Month-end', 'Day 15') -> summary dict with final_value and irr (plus success
+    with a withdrawal phase).
+    """
+    rows = pd.DataFrame(sums).T
+    if len(rows) < 2:
+        return ""
+    fv, irr_ = rows["final_value"].astype(float), rows["irr"].astype(float)
+    lo, hi = fv.idxmin(), fv.idxmax()
+    if np.isclose(fv[lo], fv[hi], rtol=5e-4, atol=0.5):
+        text = f"The contribution day made almost no difference: every day ended near {money(fv[hi])}"
+    else:
+        text = (f"Changing only the contribution day moved the final value from {money(fv[lo])} ({lo}) "
+                f"to {money(fv[hi])} ({hi})")
+        if fv[lo] > 0:
+            text += f", {fv[hi] / fv[lo] - 1:.1%} apart"
+    text += f", with IRRs from {irr_.min():.1%} to {irr_.max():.1%}."
+    if "success" in rows:
+        failed = [d for d in rows.index if float(rows.loc[d, "success"]) == 0]
+        if failed and len(failed) < len(rows):
+            text += f" The money ran out with {_and(failed)} but lasted with the other days."
+        elif failed:
+            text += " The money ran out whichever day was used."
+    return text + (" Each run also starts and ends on its own day, so part of any gap is the market's moves "
+                   "in those few weeks.")
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def leverage(
     variant: str, target: float, frames: dict[str, pd.DataFrame], fund: str, fund_target: float,
     gross_target: float | None = None,

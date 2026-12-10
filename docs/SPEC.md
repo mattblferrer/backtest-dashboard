@@ -53,7 +53,7 @@ backtest-dashboard/
 
 ## Engine (`bt/engine.py`, `bt/rules.py`)
 
-- Monthly time step for contributions and rebalancing checks. Daily data is used only to build the monthly total-return series and intra-month drawdowns.
+- Monthly time step for contributions and rebalancing checks: month-end by default, or a chosen day of the month (see "Contribution timing" below). Daily data is used only to build the monthly total-return series and intra-month drawdowns.
 - Inputs: target weights, start date, horizon in years, initial lump sum, monthly contribution, yearly step increase, rebalancing rule.
 - Rebalancing rules (each a small class with one method `apply(holdings, targets, cash) -> trades`):
   - `none`: contributions split by target weight, never rebalance
@@ -100,6 +100,17 @@ backtest-dashboard/
 - **Outputs**: per-step withdrawals; IRR cash flows count withdrawals as positive. Summaries and every rolling window add success (never ran out), years lasted, value at the first withdrawal, lowest value from then on, total withdrawn, and the month it ran out. The final value is the terminal value.
 - **UI**: "Your plan" has a **Then withdraw** section (contribution years, withdrawal years, strategy, rate). When it's on, every page runs A + W years and the horizon and window pickers show that length. A **Will it last?** page shows success rates per portfolio and rule, success rate by withdrawal rate across every start month (a sweep of rates from config), and every window's value path with the ones that ran out highlighted.
 
+## Contribution timing within the month (`bt/engine.py`, `bt/rolling.py`)
+
+- **Contribution day**: `month_end` (the default, unchanged and bit-identical) or day N, 1–28. With day N, each month's step is the first trading day on or after the Nth, so a weekend or holiday pushes it later. In February a day-27 or day-28 step can land on 1–3 March; it still counts as February's step.
+- **The whole step moves**: market returns, then the contribution or withdrawal, then the rule's trades, all on the step date. There are still 12 steps a year and one per calendar month. Calendar rules, the yearly raise and withdrawal anniversaries still count steps, and a run of Y years has 12Y steps.
+- **Step returns** compound the daily returns between consecutive step dates: after one step's close, up to and including the next step's close. Steps are labelled by their actual date. A fund's return for a span counts only if the fund had data by the previous step. The trading calendar is the union of every fund's dates. A month whose step can't be known yet is left out: its day N comes before the data starts, or the data ends before the step. Days after the last step (an unfinished span) are dropped, as the unfinished last month is now.
+- **Start dates**: runs and rolling windows start on a step date. Picking a start month means that month's step.
+- **Drawdowns**: daily paths and the rolling runner's daily drawdowns hold units fixed within each span between steps, so they still match.
+- **Inflation**: each calendar month's CPI change is spread evenly (geometrically) across its trading days, as in real mode's daily returns. A span's inflation compounds those daily rates, so a span across two months gets each month's inflation pro rata by trading days. Real mode and the CPI raise of fixed-rate withdrawals use the span inflation. For the data's unfinished last month, the daily rate assumes at least as many trading days as weekdays.
+- **UI**: "Your plan" has a Contribution day selector (Month-end, Day 1 … Day 28) that applies to every page and every cache key. The What if… page compares the same plan with month-end, day-1 and day-15 contributions, plus the plan's own day if it is different.
+- Semi-monthly or bi-weekly schedules are out of scope.
+
 ## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
 
 - Inflation comes from FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913), cached like the other downloads. FRED labels each month by its first day; that value is used for the month's month-end label. Months CPI hasn't been published for yet are filled at a config fallback rate (2.5%/yr) and listed in the UI.
@@ -127,9 +138,9 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
 
 ## UI (`app.py`)
 
-- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule, an optional withdrawal phase, nominal or real dollars, window length, LETF assumptions.
+- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule and contribution day, an optional withdrawal phase, nominal or real dollars, window length, LETF assumptions.
 - Tabs:
-  1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area.
+  1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area, and the same run with month-end, day-1 and day-15 contributions.
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.
   3. **Leverage drift**: effective leverage over time per rule, highlighting how buy-only lets TQQQ grow.
   3b. **Will it last?** (with a withdrawal phase): success rates, success rate by withdrawal rate, and every window's value path with depleted runs highlighted.

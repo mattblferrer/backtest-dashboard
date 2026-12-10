@@ -44,12 +44,12 @@ The first page load takes a few seconds. Each page computes only when you open i
 
 ### The pages
 
-The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, nominal or real dollars, and an optional **Then withdraw** phase), which every page uses. Each page has its own controls at the top, opens with a one-paragraph takeaway written from the results, and keeps technical terms (IRR, TWR CAGR, max drawdown…) as labels: hover or tab to one for a plain-language explanation.
+The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, contribution day, nominal or real dollars, and an optional **Then withdraw** phase), which every page uses. Each page has its own controls at the top, opens with a one-paragraph takeaway written from the results, and keeps technical terms (IRR, TWR CAGR, max drawdown…) as labels: hover or tab to one for a plain-language explanation.
 
 | Page | Shows |
 |---|---|
 | **Portfolios** | Edit one portfolio at a time: each fund with a plain description and a weight, a fund picker grouped by category (with leverage and the year real data starts), the mix as a bar, effective leverage (plus gross exposure when an inverse fund is held), and a check that weights add up to 100% (with a one-click rescale). New, Duplicate, Rename and Delete. Edits apply to every page at once; **Save to portfolios.yaml** keeps them. |
-| **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. |
+| **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. **Does the contribution day matter?** reruns the same plan with month-end, day-1 and day-15 contributions (plus your plan's day). |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Will it last?** | With **Then withdraw** on: how often the money lasted from every start month (per portfolio and rule), success rate by withdrawal rate, and every window's value path with the ones that ran out highlighted. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
@@ -65,6 +65,7 @@ python -m bt.letf --validate      # every simulated fund vs. its real fund (+ sa
 python -m bt.letf --validate SQQQ # one fund
 python -m bt.rolling --bench      # time all portfolios x rules x window lengths, print summary tables (--real: inflation-adjusted)
 python -m bt.rolling --withdraw   # success rates of the withdrawal plan in settings.yaml (--rate 0.035, --strategy, --real)
+                                  # both take --day 15: contributions on the first trading day on or after the 15th
 pytest                            # offline tests (synthetic data, ~15 s)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
 ```
@@ -102,7 +103,7 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 
 **Inflation**: `inflation` in `config/settings.yaml`: the FRED CPI series (`CPIAUCNS`) and the fallback rate (2.5%/yr) used for months CPI hasn't been published for yet.
 
-**Defaults** (contributions, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
+**Defaults** (contributions, contribution day, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
 
 ## Rules
 
@@ -116,7 +117,7 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 
 Withdrawals: `none` sells pro rata to what you hold; `calendar` and `band` rebalance to target on the reduced total when due or breached, and otherwise sell pro rata; `buy_only` becomes sell-only, trimming the most overweight fund first and never buying; `hybrid` sells funds above k × target first, then trims the most overweight.
 
-Timing: the initial lump sum and first monthly contribution are invested at target weights on the start date. Each later month applies market returns, adds the contribution, then applies the rule, then pays trading costs on the rule's trades. The final month-end is valuation only. That gives exactly 12 contributions per year. With a withdrawal phase, the last W years take a withdrawal at each month-end instead (with no contribution years, the first one comes out of the lump sum on the start date).
+Timing: the initial lump sum and first monthly contribution are invested at target weights on the start date. Each later month applies market returns, adds the contribution, then applies the rule, then pays trading costs on the rule's trades. The run's last step is valuation only. That gives exactly 12 contributions per year. With a withdrawal phase, the last W years take a withdrawal at each step instead (with no contribution years, the first one comes out of the lump sum on the start date). Each month's step is its last trading day by default. With a **contribution day** N (1–28), it is the first trading day on or after the Nth instead. The whole step moves (returns since the last step, then the contribution or withdrawal, then the rule's trades), so a weekend or holiday pushes it later, and a day-28 February step can land on 1 or 2 March.
 
 ## Assumptions and limitations
 
@@ -135,7 +136,7 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
   - CPI for the latest month or two isn't published yet; those months use the 2.5%/yr fallback. October 2025 was never published (US government shutdown), so October and November 2025 are interpolated across the gap. The **Data and assumptions** page lists both.
   - Leveraged-fund borrowing costs use nominal T-bill rates, as in reality; the deflation happens after the fund's returns are built.
 - **Withdrawals are monthly, in actual dollars.** **Fixed, raised with inflation** (the "4% rule") pays the rate times the value when withdrawals begin, monthly, raised by CPI on each anniversary. **Percent of value** pays the rate times the value on the last anniversary, in 12 monthly parts; it runs out only on a near-total loss within a year. In real mode the same withdrawals are shown in start-date dollars. If a withdrawal is more than what's left it takes the rest, the run is marked as having run out, and nothing more is paid. With costs on, sales are grossed up so you receive the full withdrawal. The 4% rule from a lump sum over 30-year windows: 100% S&P 500 (VOO chain, from 1928) lasted in 89% of 827 start months, failing in 1928–31, 1936–37, 1964–69 and 1972–73 starts. The usual quoted figure is ~95%: the constant 3% dividend yield assumed before 1988 understates the 4–6% the S&P paid before 1960, which makes the early windows pessimistic.
-- **Monthly decisions.** Rebalancing, contributions and withdrawals happen at month-ends. Drawdowns are still measured on daily data.
+- **Monthly decisions.** Rebalancing, contributions and withdrawals happen once a month, at month-end unless you pick a contribution day. Drawdowns are still measured on daily data, holding the funds fixed between steps. With a contribution day, each month's inflation is spread evenly over its trading days, so a step that spans two months gets each month's share. The day hardly matters for a single fund or an unlevered mix: over 20-year windows, 100% VOO's median final value moves less than 0.4% against month-end (day 1, 15 or 28), and 60/40 VOO/BND's less than 1%. Individual windows move more (100% VOO: 90% of them within about ±7% for day 1 and ±2% for day 28), because each run also starts and ends on a different day. Rules that react to thresholds on leveraged funds are much more sensitive: a 55/45 UPRO/TMF band rule ends a median 17% higher with day-1 contributions over 20-year windows, almost all of it from where the rebalances fell around the March 2009 bottom. Windows overlap so heavily that one event like that shifts nearly all of them.
 - **Leveraged-fund tracking varies with interest rates.** The simulation runs about 1–2%/yr behind the real fund in low-rate years and ahead in high-rate years. The constant spread only zeroes the full-period average. Simulations before 1954 use monthly T-bill averages, and before 1934 a flat 3%.
 - **Inverse funds are held like any other fund.** Holdings can't go negative, and the most a fund can lose is what's in it. Effective leverage is the net Σ weight × leverage, which can fall below 1× or 0× with an inverse fund; gross exposure (Σ weight × |leverage|) is shown next to it. If a simulated fund ever fell 100% in a day it would stay at 0. No history here does: the worst simulated days are UPRO −61% (19 Oct 1987), SQQQ −56% (3 Jan 2001) and SPXU −50% (15 Mar 1933). Over decades, though, daily resets take the 3× and inverse funds through drawdowns of 98–100%.
 

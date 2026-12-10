@@ -220,6 +220,11 @@ defaults:
   yearly_step: 10
   window_years: [20, 30]
   percentiles: [5, 25, 50, 75, 95]
+  # Contribution day (decision D25): month_end, or a day of the month 1-28. With day N, each
+  # month's step (returns -> contribution or withdrawal -> trades) is the first trading day on
+  # or after day N; still 12 steps a year. The What if page compares `compare_days` with the plan's own day.
+  contribution_day: month_end
+  compare_days: [month_end, 1, 15]
   rules:
     calendar: {freq: yearly}          # monthly | quarterly | yearly
     band: {abs_band: 0.05, rel_band: null}

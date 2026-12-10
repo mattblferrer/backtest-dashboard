@@ -67,10 +67,51 @@ if S.withdrawing():  # what matters once you withdraw: did it last, what it paid
 st.html(charts.results_table_html(rows, table_metrics, real=real))
 plan_note = (f" Withdrawals of {S.withdraw_phrase()} began in {first['withdraw_start']:%b %Y}."
              if S.withdrawing() else "")
+plan_day = S.contribution_day()
+day_note = f" Contributions go in {glossary.contribution_day_phrase(plan_day)}." if plan_day is not None else ""
 st.caption(
-    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(first['contributed'])} in total.{plan_note} Amounts "
-    f"are in {glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it means."
+    f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(first['contributed'])} in total.{plan_note}{day_note} "
+    f"Amounts are in {glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it "
+    f"means."
 )
+
+
+def day_hint(day: int | None) -> str:
+    return glossary.contribution_day_hint(day) + (" (your plan)" if day == plan_day else "")
+
+
+with st.expander("Does the contribution day matter?", icon=":material/event_repeat:"):
+    names = list(sums)
+    rule = names[0]
+    if len(names) > 1:
+        rule = st.segmented_control("For rule", names, format_func=charts.rule_label, default=names[0],
+                                    required=True, key="timing_rule")
+    spec = specs[names.index(rule)]
+    runs, missing = {}, []
+    for day in S.compare_days():
+        out = S.single_runs(variant, weights, start, horizon, (spec,), real, day=day, warn=False)
+        if out:
+            runs[day] = next(iter(out[2].values()))
+        else:
+            missing.append(glossary.contribution_day_label(day))
+    base = runs.get(None, {}).get("final_value")
+    day_rows = [dict(name=glossary.contribution_day_label(d), hint=day_hint(d), **r,
+                     vs_month_end=(r["final_value"] / base - 1) if base else float("nan")) for d, r in runs.items()]
+    day_metrics = (["final_value", "vs_month_end", "years_lasted", "total_withdrawn", "irr"] if S.withdrawing()
+                   else ["final_value", "vs_month_end", "irr", "max_drawdown"])
+    if base is None:
+        day_metrics.remove("vs_month_end")
+    if len(runs) > 1:
+        S.takeaway(narrative.contribution_days({glossary.contribution_day_label(d): r for d, r in runs.items()}))
+    st.html(charts.results_table_html(day_rows, day_metrics, real=real, first_col="Contribution day"))
+    same = "plan and start month" if single_fund else f"plan, start month and rule ({charts.rule_label(rule)})"
+    st.caption(
+        f"The same {same}; only the day of the month the "
+        f"contribution, any withdrawal and the rebalancing happen changes. Day N is the first trading day on or "
+        f"after the Nth, so a weekend or holiday pushes it later. Pick your plan's day under **Your plan**."
+        + (f" Left out: {', '.join(missing)}, which can't start in {start:%b %Y} for {horizon} years."
+           if missing else "")
+    )
 
 _, c2 = st.columns([4, 1])
 log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)

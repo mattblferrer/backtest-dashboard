@@ -8,7 +8,7 @@ from ui import state as S
 
 S.page_header(
     "How do all start dates compare?",
-    "Your plan, run from every month-end with enough history, so you see the range of outcomes "
+    "Your plan, run from every start month with enough history, so you see the range of outcomes "
     "instead of one lucky or unlucky start.",
 )
 S.broken_portfolios_note()

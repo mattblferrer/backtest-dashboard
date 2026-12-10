@@ -521,6 +521,7 @@ FORMATTERS = {
     "lowest_value": fmt_money,
     "total_withdrawn": fmt_money,
     "depleted_at": lambda d: "-" if pd.isna(d) else f"{pd.Timestamp(d):%b %Y}",
+    "vs_month_end": lambda x: "-" if pd.isna(x) else ("same" if abs(x) < 5e-4 else f"{x:+.1%}"),
 }
 
 
@@ -551,23 +552,23 @@ def mix_bar_html(weights: dict[str, float], fund_order: list[str], labels: dict[
             f'<div class="ep-keys">{"".join(keys)}</div></div>')
 
 
-def results_table_html(rows: list[dict], metrics: list[str], real: bool = False) -> str:
+def results_table_html(rows: list[dict], metrics: list[str], real: bool = False, first_col: str = "Rule") -> str:
     """Rule-by-rule results: name, plain hint and color swatch, then large tabular numerals.
 
-    rows: dicts with "name", "hint", "color" and one value per metric key.
+    rows: dicts with "name", "hint", optionally "color" (no swatch without it) and one value per metric key.
     Column headers keep the technical term and say which dollars they show (`real`);
-    the plain explanation is the hover tip.
+    the plain explanation is the hover tip. `first_col` heads the name column.
     """
-    head = ['<th class="ep-rule-col" scope="col">Rule</th>']
+    head = [f'<th class="ep-rule-col" scope="col">{escape(first_col)}</th>']
     for i, m in enumerate(metrics):
         t = metric(m, real)
         head.append(f'<th scope="col">{term_html(t.label, t.help, align="right" if i >= len(metrics) - 2 else "center")}</th>')
     body = []
     for r in rows:
         cells = [
-            f'<th scope="row" class="ep-rule-col"><span class="ep-rule-cell">'
-            f'<span class="ep-swatch" style="background:{r["color"]}"></span>'
-            f'<span><span class="ep-rule-name">{escape(r["name"])}</span>'
+            '<th scope="row" class="ep-rule-col"><span class="ep-rule-cell">'
+            + (f'<span class="ep-swatch" style="background:{r["color"]}"></span>' if r.get("color") else "")
+            + f'<span><span class="ep-rule-name">{escape(r["name"])}</span>'
             f'<span class="ep-hint">{escape(r["hint"])}</span></span></span></th>'
         ]
         for m in metrics:

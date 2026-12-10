@@ -30,17 +30,18 @@ METRICS: dict[str, Term] = {
         "don't hide losses.",
     ),
     "max_drawdown_monthly": Term(
-        "Max drawdown (month-end)", "Worst fall from a peak, using month-end values only."
+        "Max drawdown (monthly)", "Worst fall from a peak, using only the value on each month's contribution "
+        "date (month-end by default)."
     ),
     "peak_leverage": Term(
         "Peak leverage",
-        "Highest effective leverage at any month-end. Effective leverage is the sum of each fund's "
-        "weight times its leverage, so a 3× fund counts three times and a −1× inverse fund counts minus once.",
+        "Highest effective leverage on any monthly contribution date. Effective leverage is the sum of each "
+        "fund's weight times its leverage, so a 3× fund counts three times and a −1× inverse fund counts minus once.",
     ),
     "peak_gross_leverage": Term(
         "Peak gross exposure",
-        "Highest gross exposure at any month-end: each fund's weight times the size of its leverage, ignoring "
-        "direction, so long and inverse funds both add to it.",
+        "Highest gross exposure on any monthly contribution date: each fund's weight times the size of its "
+        "leverage, ignoring direction, so long and inverse funds both add to it.",
     ),
     "costs_paid": Term(
         "Costs paid",
@@ -69,11 +70,11 @@ METRICS: dict[str, Term] = {
     ),
     "retire_value": Term(
         "Value at first withdrawal",
-        "Portfolio value on the month-end the withdrawals began, before the first one was taken.",
+        "Portfolio value on the day the withdrawals began, before the first one was taken.",
     ),
     "lowest_value": Term(
         "Lowest value",
-        "Lowest month-end value from the first withdrawal on. 0 if the money ran out.",
+        "Lowest value on a monthly withdrawal date from the first withdrawal on. 0 if the money ran out.",
     ),
     "total_withdrawn": Term(
         "Total withdrawn",
@@ -82,6 +83,11 @@ METRICS: dict[str, Term] = {
     "depleted_at": Term(
         "Ran out",
         "The month the money ran out: that month's withdrawal took whatever was left. A dash means it lasted.",
+    ),
+    "vs_month_end": Term(
+        "vs. month-end",
+        "Final value compared with the same plan contributing at each month-end instead. The run also starts "
+        "and ends on a different day, so part of the gap is just the market's moves in those weeks.",
     ),
 }
 
@@ -110,8 +116,8 @@ TERMS: dict[str, Term] = {
     ),
     "window": Term(
         "Rolling window",
-        "One run of your plan for a fixed number of years. A window starts at every month-end with "
-        "enough data, so neighbouring windows share most of their history.",
+        "One run of your plan for a fixed number of years. A window starts in every month with "
+        "enough data (on its contribution day), so neighbouring windows share most of their history.",
     ),
     "percentiles": Term(
         "p5 … p95",
@@ -184,8 +190,9 @@ TERMS: dict[str, Term] = {
     ),
     "withdrawals": Term(
         "Withdrawals",
-        "After the contribution years, the plan pays you an amount at every month-end instead of taking one "
-        "in. Contributions stop when withdrawals begin, and each rebalancing rule decides which funds to sell.",
+        "After the contribution years, the plan pays you an amount every month, on the contribution day, "
+        "instead of taking one in. Contributions stop when withdrawals begin, and each rebalancing rule decides "
+        "which funds to sell.",
     ),
     "fixed_rate": Term(
         "Fixed, raised with inflation (the \"4% rule\")",
@@ -197,6 +204,13 @@ TERMS: dict[str, Term] = {
         "Each year's withdrawals are the rate times the value on that anniversary, paid in 12 equal monthly "
         "parts. Payments shrink after a bad year, so the money only runs out if the portfolio loses nearly "
         "everything within a single year.",
+    ),
+    "contribution_day": Term(
+        "Contribution day",
+        "When in each month the plan acts: the market's moves since last time, then the contribution (or "
+        "withdrawal), then any rebalancing. Month-end is the month's last trading day. Day N is the first "
+        "trading day on or after the Nth, so a weekend or holiday pushes it a little later (a day-28 "
+        "February step can land on 1 or 2 March). Either way there are 12 a year.",
     ),
     "depleted": Term(
         "Ran out",
@@ -251,6 +265,29 @@ def withdraw_phrase(strategy: str, rate: float, years: int) -> str:
     if strategy == "fixed_rate":
         return f"{rate:.4g}% of the starting value a year, raised with inflation, for {years} years"
     return f"{rate:.4g}% of the value each year for {years} years"
+
+
+def contribution_day_label(day: int | None) -> str:
+    """'Month-end' / 'Day 15'."""
+    return "Month-end" if day is None else f"Day {day}"
+
+
+def ordinal(n: int) -> str:
+    """1st, 2nd, 3rd, 11th, 22nd."""
+    suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def contribution_day_phrase(day: int | None) -> str:
+    """'at each month-end' / 'on the first trading day on or after the 15th of each month'."""
+    if day is None:
+        return "at each month-end"
+    return f"on the first trading day on or after the {ordinal(day)} of each month"
+
+
+def contribution_day_hint(day: int | None) -> str:
+    """'The month's last trading day' / 'First trading day on or after the 15th'."""
+    return "The month's last trading day" if day is None else f"First trading day on or after the {ordinal(day)}"
 
 
 RULE_NAMES = {"none": "None", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}

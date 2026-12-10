@@ -17,7 +17,8 @@ from bt import charts, glossary
 from bt import portfolios as pf
 from bt.config import cache_dir, load_portfolios, load_settings
 from bt.data import build_fund, cached_first_date
-from bt.engine import ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, run_single
+from bt.engine import (ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, parse_step_day,
+                       run_single)
 from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
 from bt.rolling import crash_overlap, run_rolling, success_by_rate, value_paths
@@ -38,6 +39,7 @@ _WD = DEFAULTS["withdraw"]
 _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
 FREQS = ["monthly", "quarterly", "yearly"]
+DAY_OPTIONS = ["month_end", *range(1, 29)]  # contribution day choices (decision D25)
 
 # Inputs that several pages share. They live in session state under these keys and are
 # re-assigned at the top of every run, so switching pages never resets them.
@@ -46,6 +48,7 @@ PERSISTED = {
     "plan_monthly": int(DEFAULTS["monthly"]),
     "plan_step": int(DEFAULTS["yearly_step"]),
     "dollars": "nominal",  # "nominal" | "real" (start-date dollars)
+    "contribution_day": DEFAULTS.get("contribution_day", "month_end"),  # "month_end" | 1-28
     # withdrawal phase: contribute for plan_accumulate years, then withdraw for plan_withdraw_years
     "withdraw_on": False,
     "plan_accumulate": int(_WD["accumulate_years"]),
@@ -197,8 +200,8 @@ def real_mode() -> bool:
 
 
 def run_inflation(start: pd.Timestamp, years: int) -> float:
-    """Cumulative CPI change over a run (0.85 = prices up 85%)."""
-    return float(market().cumulative_inflation([start], int(years) * 12)[0])
+    """Cumulative CPI change over a run on the plan's contribution day (0.85 = prices up 85%)."""
+    return float(day_market(contribution_day()).cumulative_inflation([start], int(years) * 12)[0])
 
 
 def withdrawing() -> bool:
@@ -306,7 +309,24 @@ def get_market(letf: tuple, stamp: float):
 
 
 def market():
+    """The month-end market (data and assumptions; the Data page)."""
     return get_market(letf_key(), data_stamp())
+
+
+def contribution_day() -> int | None:
+    """The plan's contribution day: None for month-end, else 1-28. Part of every simulation's cache key."""
+    return parse_step_day(st.session_state["contribution_day"])
+
+
+def compare_days() -> list[int | None]:
+    """Contribution days the What if page compares: settings' `compare_days` plus the plan's own day."""
+    days = {parse_step_day(d) for d in DEFAULTS.get("compare_days", ["month_end", 1, 15])} | {contribution_day()}
+    return sorted(days, key=lambda d: 0 if d is None else d)
+
+
+def day_market(day: int | None):
+    """The market with each month's step on `day` (built once per day from the month-end market)."""
+    return market().for_day(day)
 
 
 @st.cache_resource(show_spinner=False, max_entries=8)
@@ -323,8 +343,8 @@ def get_tracking(letf: tuple, stamp: float) -> dict:
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
 def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
-                costs: tuple = ()):
-    mkt = get_market(letf, stamp)
+                costs: tuple = (), day: int | None = None):
+    mkt = get_market(letf, stamp).for_day(day)
     weights = {name: dict(w) for name, w in ports}
     res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched), real=real,
                       costs=dict(costs) or None)
@@ -334,8 +354,8 @@ def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: in
 
 @st.cache_data(show_spinner="Simulating…", max_entries=64)
 def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple,
-               real: bool, costs: tuple = ()):
-    mkt = get_market(letf, stamp)
+               real: bool, costs: tuple = (), day: int | None = None):
+    mkt = get_market(letf, stamp).for_day(day)
     plan = ContributionSchedule(*sched)
     res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real, costs=dict(costs) or None)
     frame = res.frame()
@@ -355,13 +375,13 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
 def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool):
     funds = {f for w in ports.values() for f in w}
     return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                       specs, int(years), schedule(), real, cost_key(funds))
+                       specs, int(years), schedule(), real, cost_key(funds), contribution_day())
 
 
 @st.cache_data(show_spinner="Trying every withdrawal rate…", max_entries=8)
 def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
-                        costs: tuple, rates: tuple) -> pd.DataFrame:
-    mkt = get_market(letf, stamp)
+                        costs: tuple, rates: tuple, day: int | None = None) -> pd.DataFrame:
+    mkt = get_market(letf, stamp).for_day(day)
     weights = {name: dict(w) for name, w in ports}
     return success_by_rate(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched),
                            list(rates), real=real, costs=dict(costs) or None)
@@ -369,8 +389,8 @@ def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, y
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
 def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
-                    costs: tuple = ()):
-    _, res = value_paths(get_market(letf, stamp), dict(weights), build_rule(spec), years,
+                    costs: tuple = (), day: int | None = None):
+    _, res = value_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
                          ContributionSchedule(*sched), real=real, costs=dict(costs) or None)
     return res
 
@@ -380,35 +400,48 @@ def success_sweep(ports: dict[str, dict[str, float]], specs: tuple, years: int, 
     rates = tuple(float(r) for r in sorted(set(DEFAULTS["withdraw"]["sweep_rates"])
                                            | {st.session_state["withdraw_rate"] / 100}))
     return get_success_by_rate(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                               specs, int(years), schedule(), real, cost_key(funds), rates)
+                               specs, int(years), schedule(), real, cost_key(funds), rates, contribution_day())
 
 
 def paths(weights: dict[str, float], spec: tuple, years: int, real: bool):
     return get_value_paths(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
-                           cost_key(weights))
+                           cost_key(weights), contribution_day())
+
+
+def start_problem(weights: dict[str, float], month: pd.Timestamp, horizon: int, day: int | None) -> str | None:
+    """Why a run of `horizon` years can't start in `month` on contribution day `day`, or None."""
+    mkt = day_market(day)
+    valid = mkt.valid_starts(list(weights), horizon * 12)
+    if mkt.step_label([month])[0] in valid:
+        return None
+    if not len(valid):
+        return f"there isn't enough history for a {horizon}-year run"
+    first, last = (mkt.step_month[mkt.monthly.index.get_indexer(valid[[0, -1]])] if day is not None
+                   else valid[[0, -1]])
+    return (f"it can't start in {month:%b %Y} for {horizon} years: its funds' history (including proxies) allows "
+            f"start months from {first:%b %Y} to {last:%b %Y}")
 
 
 def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
-                real: bool):
-    """Run every selected rule for one portfolio; None (with a warning shown) if the start is invalid."""
-    mkt = market()
-    valid = mkt.valid_starts(list(weights), horizon * 12)
-    if start not in valid:
-        if len(valid):
-            st.warning(
-                f"**{variant}** can't start in {start:%b %Y} for {horizon} years: its funds' history "
-                f"(including proxies) allows start months from {valid[0]:%b %Y} to {valid[-1]:%b %Y}.",
-                icon=":material/event_busy:",
-            )
-        else:
-            st.warning(f"There isn't enough history for a {horizon}-year run of **{variant}**.")
+                real: bool, day="plan", warn: bool = True):
+    """Run every selected rule for one portfolio, starting on the step of `start`'s month.
+
+    day: "plan" (the plan's contribution day), or None / "month_end" / 1-28.
+    None (with a warning shown if `warn`) if the portfolio can't start then.
+    """
+    day = contribution_day() if day == "plan" else parse_step_day(day)
+    problem = start_problem(weights, start, horizon, day)
+    if problem:
+        if warn:
+            st.warning(f"**{variant}**: {problem}.", icon=":material/event_busy:")
         return None
+    step = day_market(day).step_label([start])[0]
     frames, paths, sums = {}, {}, {}
     costs = cost_key(weights)
     for spec in specs:
         name = rule_name(spec)
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule(), real, costs
+            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(), real, costs, day
         )
     return frames, paths, sums
 
@@ -439,10 +472,14 @@ def plan_sidebar() -> None:
     sb.number_input("Initial lump sum ($)", 0, 10_000_000, step=1000, key="plan_initial",
                     help="Invested on the start date, together with the first monthly contribution.")
     sb.number_input("Monthly contribution ($)", 0, 1_000_000, step=50, key="plan_monthly",
-                    help="Added at every month-end after the start; the final month-end is valuation only.")
+                    help="Added once a month on the contribution day after the start; the run's last day is "
+                         "valuation only.")
     sb.number_input("Yearly raise to the monthly amount ($)", 0, 100_000, step=25, key="plan_step",
                     help="The monthly amount grows by this much on each anniversary of the start date.")
     t = glossary.TERMS
+    sb.selectbox("Contribution day", DAY_OPTIONS, key="contribution_day",
+                 format_func=lambda d: glossary.contribution_day_label(parse_step_day(d)),
+                 help=t["contribution_day"].help)
     sb.segmented_control(
         "Dollars", ["nominal", "real"], key="dollars", required=True,
         format_func={"nominal": "Nominal", "real": "Real (start-date $)"}.get,
@@ -485,7 +522,8 @@ def _plan_length_note(container, label: str) -> None:
 
 def start_horizon(col_start, col_horizon) -> tuple[pd.Timestamp, int]:
     col_start.date_input("Start month", min_value=dt.date(1926, 8, 1), max_value=dt.date.today(), key="start",
-                         format="YYYY/MM/DD", help="Any day works: the run starts at that month's end.")
+                         format="YYYY/MM/DD",
+                         help="Any day works: the run starts on that month's contribution day (month-end by default).")
     if withdrawing():
         _plan_length_note(col_horizon, "Horizon")
         return month_end_label([st.session_state["start"]])[0], plan_years()

@@ -508,19 +508,21 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 ## Phase 12: Contribution timing within the month
 
-- [ ] `settings.yaml` and "Your plan": `contribution_day: month_end | 1–28` (D25)
-- [ ] `prepare_market(..., step_day=N)`: step dates are the first trading day on or after day N of each month. Step returns are the compounded daily returns between consecutive step dates. Steps are labelled by their actual date.
-- [ ] Generalize `intramonth_growth` / `intramonth_max_drawdown` and `daily_path` from calendar months to the spans between steps
-- [ ] Inflation (Phase 8) is applied per step span, pro-rata by trading days
-- [ ] What if… page: a small comparison of the same plan with month-end, day 1 and day 15 contributions
-- [ ] Tests:
-  - [ ] `month_end` reproduces the current results exactly
-  - [ ] Step dates are trading days on or after day N, with 12 per year
-  - [ ] Step returns equal the product of the daily returns in each span
-  - [ ] Rolling drawdowns still match `daily_path` for single runs
-  - [ ] Benchmark within budget
+- [x] `settings.yaml` and "Your plan": `contribution_day: month_end | 1–28` (D25) *(`defaults.contribution_day`, plus `defaults.compare_days: [month_end, 1, 15]` for the What if comparison. Sidebar: a "Contribution day" selector, persisted and in every simulation cache key.)*
+- [x] `prepare_market(..., step_day=N)`: step dates are the first trading day on or after day N of each month. Step returns are the compounded daily returns between consecutive step dates. Steps are labelled by their actual date. *(Built by `MarketData.for_day(N)` from the month-end market's daily data, which now keeps the unfinished last month (`_daily_all`), and memoized per day; `prepare_market(..., step_day=N)` is the same thing. A span's return counts only if the fund had data by the previous step, as a month-end return needs the previous month-end's price. Months whose step can't be known (day N before the data starts, or not reached yet) are left out, and days after the last step are dropped. `step_month` maps each step to its month: a day-27/28 February step can land on 1–3 March and still counts as February's. `step_label` / `span_labels` replace `month_end_label` wherever a step is meant. The month-end path is untouched.)*
+- [x] Generalize `intramonth_growth` / `intramonth_max_drawdown` and `daily_path` from calendar months to the spans between steps *(Both use `market.span_labels`. `RunResult.step_day` lets `daily_path` pick the right market whichever one it's given. `crash_overlap` takes window ends from the step index instead of adding `MonthEnd(n)`.)*
+- [x] Inflation (Phase 8) is applied per step span, pro-rata by trading days *(Each calendar month's CPI change is spread evenly (geometrically) over its trading days (`daily_inflation`); a span's inflation is the product over its days, so real step returns and real daily returns stay consistent, and fixed-rate withdrawals rise with span inflation. For the data's unfinished last month the daily rate assumes at least as many trading days as weekdays.)*
+- [x] What if… page: a small comparison of the same plan with month-end, day 1 and day 15 contributions *(An expander, "Does the contribution day matter?": one rule (picker when several are selected), a row per day plus the plan's own day, with final value, change vs. month-end, IRR and max drawdown (years lasted and total withdrawn with withdrawals), and a takeaway from `narrative.contribution_days`. The start month is the same, so each run starts on that month's step.)*
+- [x] Tests: *(`tests/test_timing.py`, 66 tests, plus a network AppTest scenario)*
+  - [x] `month_end` reproduces the current results exactly *(Golden values computed with the Phase 11 engine (commit 5ad4897) on the synthetic data: rolling with costs, withdrawals, real and nominal, single runs and daily drawdowns. Also checked against a snapshot of real-data results taken before the change: 55 frames, all bit-identical.)*
+  - [x] Step dates are trading days on or after day N, with 12 per year *(Plus: February spilling into March, months that can't be known, a long market closure, the unfinished span dropped.)*
+  - [x] Step returns equal the product of the daily returns in each span *(And the ratio of price levels at the two steps; a fund's first span; a wiped-out fund stays at 0.)*
+  - [x] Rolling drawdowns still match `daily_path` for single runs *(Day 1, 15 and 28, nominal and real, every rule; the daily path also lands on the engine's NAV on every step date. Withdrawals, rate sweep, value paths and crash overlap on a contribution day too.)*
+  - [x] Benchmark within budget *(`python -m bt.rolling --bench`: 1.5 s at month-end, 0.8 s with `--day 15` (separate processes; the scipy import lands in whichever runs first). Building a day's market takes 0.03 s.)*
 
 **Gate 12:** run `pytest` and the benchmark, report how much the contribution day changes outcomes, wait for go-ahead.
+
+- [x] Gate 12 run (2026-12-11): 826 offline + 24 network tests pass. Over 20- and 30-year windows the contribution day moves the median final value of single funds and unlevered mixes by less than 1% (100% VOO: −0.4% to +0.1% for day 1, 15 and 28). Single windows move more (100% VOO: 5th–95th percentile ±6–7% for day 1, ±2% for day 28) because the start and end dates move too. Threshold rules on 3× mixes are sensitive: 55/45 UPRO/TMF with the band rule ends a median 11–26% higher on day 1 or 28 than at month-end, nearly all from 2008–09. The 4% rule (30-year, 100% VOO) lasts in 88.3–88.9% of windows on every day. Rule rankings by median multiple only swap close neighbours. Details in the phase summary.
 
 ---
 

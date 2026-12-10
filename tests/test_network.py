@@ -370,3 +370,60 @@ def test_withdrawal_pages_run_without_errors():
     at.switch_page("ui/page_what_if.py").run()
     ok(at, "withdrawals off")
     assert at.slider(key="horizon").value == 20  # the page's own horizon is back
+
+
+def test_contribution_day_pages_run_without_errors():
+    """Headless run with a contribution day: the What if page compares days, every page uses the plan's day."""
+    import datetime as dt
+
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def day_table(at):
+        return next((h.value for h in at.get("html") if ">Contribution day</th>" in h.value), None)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    ok(at, "default page")
+    table = day_table(at)  # the comparison sits in an expander, rendered either way
+    assert table and "Month-end" in table and "Day 1" in table and "Day 15" in table and "your plan" in table
+    assert any("Changing only the contribution day" in h.value or "almost no difference" in h.value
+               for h in at.get("html"))
+
+    at.selectbox(key="contribution_day").set_value(10).run()
+    ok(at, "day 10")
+    assert at.session_state["contribution_day"] == 10
+    assert any("on or after the 10th of each month" in c.value for c in at.caption)
+    table = day_table(at)
+    assert "Day 10" in table and "Day 1<" in table  # the plan's day joins month-end, day 1 and day 15
+
+    # a multi-fund portfolio: the comparison runs one rule, picked next to the table
+    at.switch_page("ui/page_portfolios.py").run()
+    next(b for b in at.button if b.label == "New").click().run()
+    at.selectbox(key="add_fund").set_value("VOO").run()
+    at.selectbox(key="add_fund").set_value("TQQQ").run()
+    at.number_input(key="w::new portfolio::VOO").set_value(85.0).run()
+    at.number_input(key="w::new portfolio::TQQQ").set_value(15.0).run()
+    at.switch_page("ui/page_what_if.py").run()
+    at.selectbox(key="single_variant").set_value("new portfolio").run()
+    ok(at, "what if, two funds, day 10")
+    next(w for w in at.get("segmented_control") if w.key == "timing_rule").set_value("buy_only").run()
+    ok(at, "comparison for buy-only")
+    assert any("rule (Buy-only)" in c.value for c in at.caption)
+    for path in ["ui/page_start_dates.py", "ui/page_leverage.py", "ui/page_last.py", "ui/page_data.py"]:
+        at.switch_page(path).run()
+        ok(at, f"day 10, {path}")
+        assert at.session_state["contribution_day"] == 10, path
+
+    # withdrawals and real dollars on a contribution day
+    at.switch_page("ui/page_last.py").run()
+    next(b for b in at.button if b.label == "Turn on withdrawals").click().run()
+    next(w for w in at.get("segmented_control") if w.key == "dollars").set_value("real").run()
+    ok(at, "will it last, day 10, real")
+    at.switch_page("ui/page_what_if.py").run()
+    at.date_input(key="start").set_value(dt.date(1972, 5, 20)).run()
+    ok(at, "what if, withdrawals on day 10")
+    assert "Years lasted" in day_table(at)

@@ -15,6 +15,10 @@ With a withdrawal phase in the schedule, each window is the accumulation years p
 withdrawal years, and the results add `success`, `years_lasted`, `retire_value`,
 `lowest_value`, `total_withdrawn` and `depleted_at`. `success_by_rate` sweeps the withdrawal
 rate across every window; `value_paths` returns every window's value path for charts.
+
+The contribution day comes with the market: pass `market.for_day(N)` to run every window with
+each month's step on the first trading day on or after day N. Windows then start on step dates,
+and "months" below are the spans between steps.
 """
 from __future__ import annotations
 
@@ -32,7 +36,6 @@ from bt.engine import (
     RunResult,
     cost_rates,
     cost_vector,
-    month_end_label,
     normalize_targets,
     simulate,
     withdrawal_inflation,
@@ -74,13 +77,14 @@ def window_tensor(
 
 
 def intramonth_growth(market: MarketData, funds: list[str]) -> np.ndarray:
-    """(n_months_total, max_days, k): cumulative growth of each fund within each calendar month.
+    """(n_months_total, max_days, k): cumulative growth of each fund within each step's span
+    (a calendar month by default; the days after the previous step up to this one with a contribution day).
 
-    Days past a month's last trading day repeat the final value (no effect on min/max).
+    Days past a span's last trading day repeat the final value (no effect on min/max).
     """
     d = market.daily[funds]
     d = d[d.index <= market.monthly.index[-1]].fillna(0.0)
-    labels = month_end_label(d.index)
+    labels = market.span_labels(d.index)
     mpos = market.monthly.index.get_indexer(labels)
     keep = mpos >= 0
     d, labels, mpos = d[keep], labels[keep], mpos[keep]
@@ -114,7 +118,7 @@ def intramonth_max_drawdown(
     for a in range(0, n_runs, chunk):
         b = min(a + chunk, n_runs)
         g = G[pos[a:b, None] + months]  # (r, n, days, k): month t of each run
-        h = result.holdings[a:b, :-1]  # holdings after the previous month-end's trades
+        h = result.holdings[a:b, :-1]  # holdings after the previous step's trades
         units = result.units[a:b, :-1, None]
         if result.depleted[a:b].any():  # no units left once a run is out: NAV frozen
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -158,7 +162,7 @@ def run_rolling(
     """One row per (variant, rule, start date) with outcome metrics for that window.
 
     window_years is the whole window: with withdrawals, the accumulation years plus
-    `schedule.withdraw_years`.
+    `schedule.withdraw_years`. Start and end dates are the market's step labels.
     """
     market = market.for_mode(real)
     n = int(window_years * 12)
@@ -352,7 +356,7 @@ def crash_overlap(
         starts = market.valid_starts(list(weights), n)
         row = {"windows": len(starts)}
         if len(starts):
-            ends = starts + pd.offsets.MonthEnd(n)
+            ends = market.monthly.index[market.monthly.index.get_indexer(starts) + n]
             row["first_start"] = starts[0].date()
             row["last_start"] = starts[-1].date()
             span_months = (len(starts) - 1) + n
@@ -388,6 +392,8 @@ def _main() -> None:
                     help="withdrawal plan from settings.yaml defaults.withdraw: success rates per portfolio and rule")
     ap.add_argument("--rate", type=float, help="with --withdraw: withdrawal rate, e.g. 0.04")
     ap.add_argument("--strategy", choices=["fixed_rate", "percent_of_value"], help="with --withdraw")
+    ap.add_argument("--day", default="month_end",
+                    help="contribution day: month_end (default) or 1-28 (first trading day on or after it)")
     args = ap.parse_args()
     if args.withdraw:
         _withdraw_report(args)
@@ -403,6 +409,9 @@ def _main() -> None:
     t0 = time.perf_counter()
     market = load_market(settings)
     t_load = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    market = market.for_day(args.day)
+    t_day = time.perf_counter() - t0
     portfolios = load_portfolios()
     rules = default_rules(settings)
     d = settings["defaults"]
@@ -410,7 +419,8 @@ def _main() -> None:
     costs = None if args.no_costs else cost_rates(settings)
     print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
           f"{'real (start-date) dollars' if args.real else 'nominal dollars'}; "
-          f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}")
+          f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}; "
+          f"{_day_words(market.step_day)}" + (f" (built in {t_day:.2f}s)" if market.step_day else ""))
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 50)
@@ -437,7 +447,7 @@ def _withdraw_report(args) -> None:
 
     settings = load_settings()
     d, w = settings["defaults"], settings["defaults"]["withdraw"]
-    market = load_market(settings)
+    market = load_market(settings).for_day(args.day)
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], withdraw_years=w["years"],
                                  withdraw_strategy=args.strategy or w["strategy"],
                                  withdraw_rate=w["rate"] if args.rate is None else args.rate)
@@ -447,10 +457,15 @@ def _withdraw_report(args) -> None:
     res = run_rolling(market, load_portfolios(), default_rules(settings), years, sched, real=args.real, costs=costs)
     print(f"{w['accumulate_years']} years contributing, then {sched.withdraw_years} years withdrawing "
           f"{sched.withdraw_rate:.2%} ({sched.withdraw_strategy}); "
-          f"{'real' if args.real else 'nominal'} dollars; {time.perf_counter() - t0:.2f}s")
+          f"{'real' if args.real else 'nominal'} dollars; {_day_words(market.step_day)}; "
+          f"{time.perf_counter() - t0:.2f}s")
     pd.set_option("display.width", 250)
     tab = withdrawal_table(res)
     print(tab.round({c: 3 for c in tab.select_dtypes("number")}).to_string())
+
+
+def _day_words(day: int | None) -> str:
+    return "steps at month-end" if day is None else f"steps on the first trading day on or after day {day}"
 
 
 if __name__ == "__main__":
