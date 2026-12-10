@@ -46,3 +46,12 @@ def test_unknown_rule_raises():
 def test_every_fund_has_a_plain_label():
     for fund, spec in load_settings()["funds"].items():
         assert spec.get("label"), fund
+
+
+def test_cost_terms_and_labels():
+    for key in ["bid_ask_spread", "trading_costs", "commission"]:
+        assert key in glossary.TERMS
+    assert glossary.METRICS["turnover"].label == "Turnover"
+    assert glossary.metric("costs_paid", real=True).label == "Costs paid (start-date $)"
+    assert "start-date dollars" in glossary.metric("costs_paid", real=True).help
+    assert "inflation" in glossary.metric("contributed", real=True).help

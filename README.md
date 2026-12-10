@@ -52,7 +52,7 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, a
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
-| **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
+| **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, trading costs (on/off, commission, an editable half-spread per fund), each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
 The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark mode, Barlow type) is set in `.streamlit/config.toml` and `ui/style.css`. Switch light/dark in Streamlit's Settings menu.
 
@@ -112,7 +112,7 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 | `buy_only` | Each contribution tops up the most underweight fund first, then shares out once funds catch up with each other. Never sells. |
 | `hybrid` | Buy-only, plus selling any fund above k × target back down to target. The proceeds join that month's contribution. |
 
-Timing: the initial lump sum and first monthly contribution are invested at target weights on the start date. Each later month applies market returns, adds the contribution, then applies the rule. The final month-end is valuation only. That gives exactly 12 contributions per year.
+Timing: the initial lump sum and first monthly contribution are invested at target weights on the start date. Each later month applies market returns, adds the contribution, then applies the rule, then pays trading costs on the rule's trades. The final month-end is valuation only. That gives exactly 12 contributions per year.
 
 ## Assumptions and limitations
 
@@ -126,7 +126,7 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
 - **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
-- **No taxes, trading costs or bid/ask spreads.** Rebalancing is free, which flatters frequent rebalancing.
+- **Trading costs are a flat cost per dollar traded; no taxes.** Every buy and sell pays half the fund's bid/ask spread plus a commission (`costs` in `config/settings.yaml`, or live on the **Data and assumptions** page): 0.5 bp for the large, liquid unlevered funds and 3 bp for AVUV, AVDV, VYMI and the leveraged and inverse funds, with no commission. These are starting estimates not yet checked against live quotes. Costs are constant over time, so they are too low for the proxy decades, when spreads and commissions were far wider. The rule picks its trades as if trading were free; the engine then takes the costs out of the sale proceeds and buys a little less. Costs lower the portfolio's value, not what you put in. They also apply to the start date's purchase and to every contribution. At these rates costs are small: over 20-year windows a monthly-rebalanced 55/45 UPRO/TMF mix pays a median 0.15% of its final value, and the rule ranking doesn't change. Switch costs off to get the free-trading results exactly.
 - **Nominal dollars by default; real dollars optional.** The sidebar's **Real (start-date $)** setting takes CPI-U inflation (FRED `CPIAUCNS`, not seasonally adjusted) out of every monthly return before the simulation runs, and spreads each month's inflation evenly over its trading days for daily drawdowns. Results are then in start-date dollars, and the contribution amounts are read as constant purchasing power (in actual dollars they rise with prices). Over the example portfolios' history, a 20-year window saw prices rise 37–245% (median 85%).
   - CPI for the latest month or two isn't published yet; those months use the 2.5%/yr fallback. October 2025 was never published (US government shutdown), so October and November 2025 are interpolated across the gap. The **Data and assumptions** page lists both.
   - Leveraged-fund borrowing costs use nominal T-bill rates, as in reality; the deflation happens after the fund's returns are built.
@@ -143,7 +143,7 @@ ui/page_*.py            one file per page
 ui/style.css            "Engineering paper" details (numerals, hover terms, graph-paper charts)
 .streamlit/config.toml  theme: colors (light and dark), fonts
 config/portfolios.yaml  named allocations (also saved from the Portfolios page)
-config/settings.yaml    data sources, proxy chains, LETF costs, crash dates, defaults
+config/settings.yaml    data sources, proxy chains, LETF costs, trading costs, crash dates, defaults
 bt/data.py              downloads, parquet cache, proxy splicing
 bt/letf.py              leveraged and inverse ETF simulation and validation
 bt/engine.py            monthly portfolio engine (batched over start dates)

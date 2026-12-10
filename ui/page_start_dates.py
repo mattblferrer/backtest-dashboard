@@ -51,8 +51,10 @@ st.warning(
 )
 
 st.subheader("Percentiles across windows")
-metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "peak_gross_leverage", "twr_cagr"]
-metrics = st.multiselect("Metrics", metric_choices, default=["multiple", "irr", "max_drawdown", "peak_leverage"],
+metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "peak_gross_leverage", "twr_cagr",
+                  "costs_paid", "cost_share", "turnover"]
+metrics = st.multiselect("Metrics", metric_choices,
+                         default=["multiple", "irr", "max_drawdown", "peak_leverage", "costs_paid"],
                          format_func=lambda m: glossary.metric(m, real).label, key="roll_metrics")
 if metrics:
     tab = percentile_table(shown, metrics)
@@ -64,8 +66,10 @@ if metrics:
         [("Windows" if m == "windows" else glossary.metric(m, real).label, p) for m, p in tab.columns]
     )
     st.dataframe(tab, width="stretch", height=35 * (len(tab) + 2) + 3)
+    costs_on = bool(S.cost_key({f for v in variants for f in ports[v]}))
     st.caption(f"Amounts are in {glossary.dollars_phrase(real)}"
-               + (", each window in its own start month's dollars." if real else "."))
+               + (", each window in its own start month's dollars" if real else "")
+               + f", {S.costs_phrase(costs_on)}.")
     with st.expander("What these columns mean"):
         lines = [f"**{glossary.TERMS['percentiles'].label}**: {glossary.TERMS['percentiles'].help} "
                  "For max drawdown, p5 is the worst 5% of windows (the deepest losses)."]

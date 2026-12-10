@@ -86,3 +86,44 @@ def test_tracking_takeaway(td, fragment):
     text = narrative.tracking(rep)
     assert text.startswith("Since Feb 2010, the simulated TQQQ grew")
     assert fragment in text
+
+
+# ---------------------------------------------------------------------------
+# Trading costs (Phase 10)
+# ---------------------------------------------------------------------------
+def with_costs(s, paid, turnover):
+    return dict(s, costs_paid=paid, cost_share=paid / s["final_value"], turnover=turnover)
+
+
+def test_single_run_names_the_rule_that_traded_most():
+    sums = {
+        "calendar_monthly": with_costs(summary(1_000_000, -0.5, 1.0), 2_000.0, 0.12),
+        "buy_only": with_costs(summary(1_100_000, -0.5, 1.0), 300.0, 0.0),
+    }
+    text = narrative.single_run("mix", START, END, sums)
+    assert ("Calendar (monthly) traded the most (turnover 12% a year) and paid $2,000 in trading costs, "
+            "0.20% of its final value; Buy-only paid the least, $300.") in text
+
+
+def test_single_run_without_costs_says_nothing_about_them():
+    sums = {r: with_costs(summary(fv, -0.5, 1.0), 0.0, t)
+            for r, fv, t in [("calendar_yearly", 1e6, 0.05), ("buy_only", 1.1e6, 0.0)]}
+    assert "cost" not in narrative.single_run("mix", START, END, sums)
+
+
+def test_single_run_no_sales_costs_only_from_buying():
+    sums = {"none": with_costs(summary(1e6, -0.5, 1.0), 300.0, 0.0),
+            "buy_only": with_costs(summary(1.1e6, -0.5, 1.0), 320.0, 0.0)}
+    assert "No rule sold anything, so trading costs came only from buying: $300 to $320." in \
+        narrative.single_run("mix", START, END, sums)
+
+
+def test_rolling_names_the_busiest_and_cheapest_combination():
+    rows = []
+    for rule, turnover, share in [("calendar_monthly", 0.3, 0.004), ("buy_only", 0.0, 0.0002)]:
+        for i in range(10):
+            rows.append(dict(variant="mix", rule=rule, start=pd.Timestamp("1990-01-31") + pd.offsets.MonthEnd(i),
+                             multiple=2.0 + i / 10, costs_paid=share * 1e6, cost_share=share, turnover=turnover))
+    text = narrative.rolling(pd.DataFrame(rows), 20)
+    assert ("mix with Calendar (monthly) traded the most (median turnover 30% a year), and its trading costs took "
+            "a median 0.40% of the final value, against 0.02% for mix with Buy-only.") in text

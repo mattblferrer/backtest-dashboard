@@ -42,6 +42,20 @@ METRICS: dict[str, Term] = {
         "Highest gross exposure at any month-end: each fund's weight times the size of its leverage, ignoring "
         "direction, so long and inverse funds both add to it.",
     ),
+    "costs_paid": Term(
+        "Costs paid",
+        "Trading costs over the whole run: half the bid/ask spread plus any commission on every dollar "
+        "bought or sold, including each contribution's purchases.",
+    ),
+    "cost_share": Term(
+        "Costs ÷ final",
+        "Trading costs paid over the run as a share of the final value.",
+    ),
+    "turnover": Term(
+        "Turnover",
+        "Dollars sold per year as a share of the portfolio's average value. Buying with new contributions "
+        "doesn't count, so a rule that never sells has 0% turnover.",
+    ),
 }
 
 TERMS: dict[str, Term] = {
@@ -105,6 +119,22 @@ TERMS: dict[str, Term] = {
         "T-bill rate used for dates no FRED series covers (before 1934). Daily DTB3 starts in 1954; monthly "
         "TB3MS fills 1934–1953.",
     ),
+    "bid_ask_spread": Term(
+        "Bid/ask spread",
+        "The gap between the price buyers pay (ask) and the price sellers get (bid). Trading at the ask or bid "
+        "instead of the midpoint costs half the spread on every dollar traded. Shown in basis points: "
+        "1 bp = 0.01%.",
+    ),
+    "trading_costs": Term(
+        "Trading costs",
+        "Half the bid/ask spread plus any commission, paid on every dollar bought or sold. Each rule picks its "
+        "trades as if trading were free; the costs then come out of the sale proceeds and shrink the purchases, "
+        "so they lower the portfolio's value rather than adding to what you put in.",
+    ),
+    "commission": Term(
+        "Commission",
+        "A broker fee per dollar traded, in basis points (1 bp = 0.01%). Most US brokers charge 0 for ETFs.",
+    ),
     "log_scale": Term("Log scale", "Equal distances mean equal percentage changes, so early years stay readable."),
     "nominal": Term(
         "Nominal dollars",
@@ -127,7 +157,7 @@ TERMS: dict[str, Term] = {
     ),
 }
 
-DOLLAR_METRICS = {"final_value", "contributed"}  # amounts whose unit changes with the dollar mode
+DOLLAR_METRICS = {"final_value", "contributed", "costs_paid"}  # amounts whose unit changes with the dollar mode
 RATE_METRICS = {"irr", "twr_cagr"}  # rates that become real rates
 
 
@@ -150,9 +180,11 @@ def metric(key: str, real: bool = False) -> Term:
             help_text = ("Portfolio value at the end of the run, " + (
                 "in start-date dollars: what it would buy at the start month's prices." if real
                 else "in nominal dollars (not adjusted for inflation)."))
-        else:
+        elif key == "contributed":
             help_text = base.help + (" Read as start-date dollars: in actual dollars each contribution "
                                      "rises with inflation." if real else "")
+        else:
+            help_text = base.help + (" Each cost is counted in start-date dollars." if real else "")
         return Term(label, help_text)
     if key in RATE_METRICS and real:
         return Term(f"Real {base.label}", base.help.rstrip(".") + ", after inflation.")

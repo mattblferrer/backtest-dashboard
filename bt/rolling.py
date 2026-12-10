@@ -5,6 +5,9 @@ Max drawdown is measured **daily** (exactly): within each month the holdings are
 so the daily NAV is the start-of-month holdings times each fund's within-month growth.
 The month-end-only drawdown is kept too (`max_drawdown_monthly`).
 
+With `costs` (fund -> cost per dollar traded) every trade pays its bid/ask spread and
+commission; results then include the costs paid and turnover.
+
 With real=True every window runs on CPI-deflated returns (start-date dollars) and the
 results gain an `inflation` column: the CPI rise over each window.
 """
@@ -18,7 +21,16 @@ import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
-from bt.engine import ContributionSchedule, MarketData, RunResult, month_end_label, normalize_targets, simulate
+from bt.engine import (
+    ContributionSchedule,
+    MarketData,
+    RunResult,
+    cost_rates,
+    cost_vector,
+    month_end_label,
+    normalize_targets,
+    simulate,
+)
 from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
 from bt.rules import Rule, make_rule
@@ -128,6 +140,7 @@ def run_rolling(
     daily_drawdown: bool = True,
     timings: RollingTimings | None = None,
     real: bool = False,
+    costs: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """One row per (variant, rule, start date) with outcome metrics for that window."""
     market = market.for_mode(real)
@@ -144,6 +157,7 @@ def run_rolling(
         if len(starts) == 0:
             continue
         lev = market.leverage[funds].to_numpy()
+        rate = cost_vector(costs, funds)
         G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
         ends = market.monthly.index[pos + n]
         single_fund = len(funds) == 1  # every rule gives identical results: simulate once
@@ -156,7 +170,7 @@ def run_rolling(
                 timings.runs += len(starts)
                 continue
             t0 = time.perf_counter()
-            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False)
+            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate)
             res.starts = starts
             t1 = time.perf_counter()
             df = summarize(res, schedule).reset_index()
@@ -244,6 +258,7 @@ def _main() -> None:
     ap.add_argument("--bench", action="store_true", help="time all portfolios x default rules x window lengths")
     ap.add_argument("--no-daily-dd", action="store_true", help="skip the exact daily drawdown")
     ap.add_argument("--real", action="store_true", help="inflation-adjusted (start-date dollars)")
+    ap.add_argument("--no-costs", action="store_true", help="free trading (no bid/ask spreads or commissions)")
     args = ap.parse_args()
     if not args.bench:
         ap.print_help()
@@ -260,8 +275,10 @@ def _main() -> None:
     rules = default_rules(settings)
     d = settings["defaults"]
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"])
+    costs = None if args.no_costs else cost_rates(settings)
     print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
-          f"{'real (start-date) dollars' if args.real else 'nominal dollars'}")
+          f"{'real (start-date) dollars' if args.real else 'nominal dollars'}; "
+          f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}")
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 50)
@@ -269,7 +286,7 @@ def _main() -> None:
         tm = RollingTimings()
         t0 = time.perf_counter()
         res = run_rolling(market, portfolios, rules, years, sched, daily_drawdown=not args.no_daily_dd, timings=tm,
-                          real=args.real)
+                          real=args.real, costs=costs)
         wall = time.perf_counter() - t0
         print(
             f"\n{years}-yr windows: {tm.runs:,} runs in {tm.batches} batches, {wall:.2f}s wall "
@@ -277,7 +294,8 @@ def _main() -> None:
             f"daily drawdown {tm.drawdown:.2f}s)"
         )
         print(crash_overlap(market, portfolios, years, settings["crashes"]).to_string())
-        tab = percentile_table(res, ["multiple", "irr", "max_drawdown", "peak_leverage"], (5, 50, 95))
+        shown = ["multiple", "irr", "max_drawdown", "peak_leverage"] + ([] if costs is None else ["cost_share"])
+        tab = percentile_table(res, shown, (5, 50, 95))
         print(tab.round(3).to_string())
 
 

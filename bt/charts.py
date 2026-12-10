@@ -413,6 +413,9 @@ FORMATTERS = {
     "max_drawdown_monthly": lambda x: f"{x:.0%}",
     "peak_leverage": lambda x: f"{x:.2f}×",
     "peak_gross_leverage": lambda x: f"{x:.2f}×",
+    "costs_paid": fmt_money,
+    "cost_share": lambda x: f"{x:.2%}",
+    "turnover": lambda x: f"{x:.1%}",
 }
 
 

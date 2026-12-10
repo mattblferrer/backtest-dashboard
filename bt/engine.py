@@ -12,6 +12,12 @@ rolling runner can simulate every start date in one pass.
 A time-weighted unit index (`nav`) is tracked alongside dollar value: contributions
 buy units at the current NAV, so drawdowns measured on `nav` aren't masked by new money.
 
+Trading costs (optional) are a proportional cost per dollar traded on each fund. The rule
+picks its trades as if trading were free; the engine then pays the costs: sale proceeds
+are reduced by c_i, and the buys are scaled down so buys x (1 + c_i) = contribution +
+net proceeds. Costs lower holdings and NAV; they are not an investor cash flow. With no
+costs (None or all zero) the cost step is skipped, so results are bit-identical.
+
 Real (inflation-adjusted) mode deflates the market data *before* simulating
 (`MarketData.real()`), so the engine and rules are the same in both modes. Results
 are then in start-date dollars and the contribution amounts are read as constant
@@ -61,6 +67,43 @@ class ContributionSchedule:
         cf[:, 1:n_months] = -c[1:]
         cf[:, n_months] += final_value
         return cf
+
+
+# ---------------------------------------------------------------------------
+# Trading costs
+# ---------------------------------------------------------------------------
+def cost_rates(settings: dict, funds=None, commission_bps: float | None = None,
+               half_spread_bps: dict[str, float] | None = None) -> dict[str, float]:
+    """Cost per dollar traded for each fund: (commission + half-spread) in bps / 10,000.
+
+    Reads `costs` from settings; `commission_bps` / `half_spread_bps` override it (UI inputs).
+    Funds missing from the half-spread table use its `default` entry.
+    """
+    cfg = settings.get("costs", {})
+    table = dict(cfg.get("half_spread_bps", {}))
+    table.update(half_spread_bps or {})
+    default = float(table.get("default", 0.0))
+    commission = float(cfg.get("commission_bps", 0.0) if commission_bps is None else commission_bps)
+    funds = list(settings["funds"]) if funds is None else list(funds)
+    return {f: (commission + float(table.get(f, default))) / 1e4 for f in funds}
+
+
+def apply_costs(trades: np.ndarray, cash: np.ndarray, rate: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Execute a rule's cost-free trades with proportional costs (decision D20). Batched over runs.
+
+    Sales go through in full and their proceeds shrink by rate_i. Buys are scaled by one factor
+    per run so that buys x (1 + rate_i) = cash + net proceeds. Signs are kept (a rule that never
+    sells still never sells). Returns (executed trades, costs paid); the executed trades sum to
+    cash - costs, and costs = sum(rate_i x |executed trade_i|).
+    """
+    buys = np.maximum(trades, 0.0)
+    sells = np.maximum(-trades, 0.0)
+    budget = cash + sells @ (1.0 - rate)
+    need = buys @ (1.0 + rate)
+    scale = np.divide(budget, need, out=np.ones_like(budget, dtype=float), where=need > 0)
+    executed = buys * scale[:, None] - sells
+    paid = sells @ rate + scale * (buys @ rate)
+    return executed, paid
 
 
 # ---------------------------------------------------------------------------
@@ -238,10 +281,30 @@ class RunResult:
     dates: pd.DatetimeIndex | None = None  # (n+1,) month-end labels, single runs only
     starts: pd.DatetimeIndex | None = None  # (n_runs,) start labels, batched runs
     real: bool = False  # True: values are in start-date dollars (inflation-adjusted)
+    costs: np.ndarray | None = None  # (n_runs, n+1) trading costs paid at each step (0 without costs)
+    sold: np.ndarray | None = None  # (n_runs, n+1) dollars sold at each step (rebalancing sales)
 
     @property
     def n_months(self) -> int:
         return self.value.shape[1] - 1
+
+    @property
+    def total_costs(self) -> np.ndarray:
+        """(n_runs,) trading costs paid over the whole run."""
+        return np.zeros(self.value.shape[0]) if self.costs is None else self.costs.sum(axis=1)
+
+    @property
+    def cumulative_costs(self) -> np.ndarray:
+        """(n_runs, n+1) trading costs paid up to and including each step."""
+        return np.zeros_like(self.value) if self.costs is None else np.cumsum(self.costs, axis=1)
+
+    @property
+    def turnover(self) -> np.ndarray:
+        """(n_runs,) yearly sales as a share of average value (the lesser of purchases and sales:
+        contributions keep purchases above sales, so sales are always the lesser)."""
+        if self.sold is None:
+            return np.full(self.value.shape[0], np.nan)
+        return self.sold.sum(axis=1) / (self.n_months / 12) / self.value.mean(axis=1)
 
     @property
     def gross(self) -> np.ndarray:
@@ -262,6 +325,7 @@ class RunResult:
                 "nav": self.nav[run],
                 "effective_leverage": self.effective_leverage[run],
                 "gross_leverage": self.gross[run],
+                "costs_paid": self.cumulative_costs[run],
             },
             index=idx,
         )
@@ -287,8 +351,12 @@ def simulate(
     check: bool = True,
     keep_trades: bool = False,
     funds: list[str] | None = None,
+    costs: np.ndarray | None = None,
 ) -> RunResult:
-    """Simulate one or many runs. `returns` is (n_months, k) or (n_runs, n_months, k)."""
+    """Simulate one or many runs. `returns` is (n_months, k) or (n_runs, n_months, k).
+
+    costs: (k,) cost per dollar traded for each fund (0.0005 = 5 bp), or None for free trading.
+    """
     R = np.asarray(returns, dtype=float)
     if R.ndim == 2:
         R = R[None]
@@ -299,6 +367,13 @@ def simulate(
     if np.isnan(R).any():
         raise ValueError("returns contain NaN")
     lev = np.ones(k) if leverage is None else np.asarray(leverage, dtype=float)
+    rate = None
+    if costs is not None:
+        rate = np.asarray(costs, dtype=float)
+        if rate.shape != (k,) or (rate < 0).any() or (rate >= 1).any() or np.isnan(rate).any():
+            raise ValueError("costs must be k rates per dollar traded, each in [0, 1)")
+        if not rate.any():
+            rate = None  # free trading: skip the cost step so results are bit-identical
     contrib = schedule.amounts(n)
     cash0 = schedule.initial + (contrib[0] if n else 0.0)
     if cash0 <= 0:
@@ -310,8 +385,12 @@ def simulate(
     units_hist = np.empty((n_runs, n + 1))
     contributed = np.empty(n + 1)
     trades_hist = np.zeros((n_runs, n + 1, k)) if keep_trades else None
+    paid = np.zeros((n_runs, n + 1))
+    sold = np.zeros((n_runs, n + 1))
 
     h = np.tile(cash0 * targets, (n_runs, 1))
+    if rate is not None:
+        h, paid[:, 0] = apply_costs(h, np.full(n_runs, cash0), rate)
     units = np.full(n_runs, cash0)  # NAV starts at 1
     total_in = cash0
     holdings[:, 0], value[:, 0], nav[:, 0], units_hist[:, 0], contributed[0] = h, h.sum(1), 1.0, units, total_in
@@ -328,6 +407,9 @@ def simulate(
             tr = rule.apply(h, targets, cash, StepContext(step=t))
             if check:
                 _check_trades(tr, h, cash, rule)
+            sold[:, t] = np.maximum(-tr, 0.0).sum(axis=1)
+            if rate is not None:
+                tr, paid[:, t] = apply_costs(tr, cash, rate)
             h = h + tr
             h[np.abs(h) < 1e-9] = 0.0  # tidy float noise from full rebalances
             units = units + c / nav[:, t]
@@ -356,7 +438,16 @@ def simulate(
         effective_leverage=eff,
         gross_leverage=gross,
         trades=trades_hist,
+        costs=paid,
+        sold=sold,
     )
+
+
+def cost_vector(costs: dict[str, float] | None, funds: list[str]) -> np.ndarray | None:
+    """Per-fund cost rates in `funds` order, or None when there are no costs."""
+    if not costs:
+        return None
+    return np.array([float(costs.get(f, 0.0)) for f in funds])
 
 
 def _check_trades(trades: np.ndarray, holdings: np.ndarray, cash: np.ndarray, rule: Rule) -> None:
@@ -375,17 +466,20 @@ def run_single(
     rule: Rule,
     *,
     real: bool = False,
+    costs: dict[str, float] | None = None,
     **kwargs,
 ) -> RunResult:
     """Simulate one portfolio from month-end `start` for `years` years.
 
     real=True runs on CPI-deflated returns (results in start-date dollars).
+    costs: fund -> cost per dollar traded (see `cost_rates`); missing funds trade free.
     """
     market = market.for_mode(real)
     funds, targets = normalize_targets(weights)
     n = int(round(years * 12))
     R = market.window(funds, start, n)
-    res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, **kwargs)
+    res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
+                   costs=cost_vector(costs, funds), **kwargs)
     res.real = market.is_real
     start = month_end_label([start])[0]
     i = market.monthly.index.get_loc(start)

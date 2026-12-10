@@ -156,6 +156,46 @@ inflation:
   fallback: 0.025
 
 # ---------------------------------------------------------------------------
+# Trading costs (decisions D19, D20)
+#   Cost per dollar traded, on buys and sells: c = (commission_bps + half_spread_bps[fund]) / 10,000.
+#   Constant over time and also charged in proxy periods. The rule picks its trades as if
+#   trading were free; the engine then pays the costs out of the sales and scales the buys
+#   down so buys + costs = contribution + net sale proceeds.
+#   Half-spreads are D19's starting values: 0.5 bp for the large, liquid unlevered funds and
+#   3 bp for the smaller and the leveraged/inverse funds. Not yet checked against live quotes:
+#   on 2026-12-10 the market was closed and Yahoo's after-hours bid/ask was too wide to use.
+#   Re-check during market hours (half-spread = (ask - bid) / 2 / mid).
+#   `default` applies to any fund not listed.
+# ---------------------------------------------------------------------------
+costs:
+  commission_bps: 0
+  checked: null           # date the half-spreads were last checked against live quotes (YYYY-MM-DD)
+  half_spread_bps:
+    default: 3
+    VOO: 0.5
+    QQQ: 0.5
+    QQQM: 0.5
+    VTI: 0.5
+    VT: 0.5
+    VXUS: 0.5
+    VEA: 0.5
+    VWO: 0.5
+    BND: 0.5
+    TLT: 0.5
+    AVUV: 3
+    AVDV: 3
+    VYMI: 3
+    TQQQ: 3
+    SSO: 3
+    UPRO: 3
+    QLD: 3
+    TMF: 3
+    SH: 3
+    SPXU: 3
+    PSQ: 3
+    SQQQ: 3
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 cache:

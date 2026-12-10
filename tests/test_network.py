@@ -270,6 +270,24 @@ def test_streamlit_app_runs_without_errors():
     at.selectbox(key="data_fund").set_value("VT").run()
     ok(at, "data page, VT splice")
 
+    # trading costs: on by default (a "Costs paid" column), switched off on the Data page for every page
+    at.number_input(key="cost_commission").set_value(1.0).run()
+    ok(at, "data page, commission edited")
+    at.switch_page("ui/page_what_if.py").run()
+    assert any("Costs paid" in h.value for h in at.get("html"))
+    assert any("after trading costs" in c.value for c in at.caption)
+    at.switch_page("ui/page_data.py").run()
+    at.toggle(key="costs_on").set_value(False).run()
+    ok(at, "costs off")
+    at.switch_page("ui/page_what_if.py").run()
+    ok(at, "what if, costs off")
+    assert at.session_state["costs_on"] is False and at.session_state["cost_commission"] == 1.0
+    assert not any("Costs paid" in h.value for h in at.get("html"))
+    assert any("free trading" in c.value for c in at.caption)
+    at.switch_page("ui/page_data.py").run()
+    at.toggle(key="costs_on").set_value(True).run()
+    ok(at, "costs back on")
+
     at.switch_page("ui/page_what_if.py").run()
     at.selectbox(key="single_variant").set_value("100_qqq").run()  # Nasdaq data starts in 1985
     at.date_input(key="start").set_value(dt.date(1980, 1, 1)).run()  # before most funds exist

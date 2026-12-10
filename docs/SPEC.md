@@ -78,6 +78,15 @@ backtest-dashboard/
 - **Net vs. gross exposure**: effective leverage stays the net Σ weight × leverage, which can fall below 1 or below 0. Gross exposure, Σ weight × |leverage|, is reported alongside (single runs and rolling windows, as peak gross exposure). Holdings still can't go negative: an inverse fund is held long.
 - **UI**: the fund picker is grouped by category and shows each fund's leverage and the year its real data starts. The leverage page shows gross next to net exposure, with a note, when a portfolio holds an inverse fund. The Data page shows a tracking table and charts for every simulated fund, with per-fund cost inputs.
 
+## Trading costs and bid/ask spreads (`config/settings.yaml`, `bt/engine.py`)
+
+- **Model**: a proportional cost per dollar traded, on buys and sells: `c_i = commission_bps + half_spread_bps_i` (in basis points). Constant over time, and also charged in proxy periods and on the start date's purchase.
+- **Starting values** (`costs` in `settings.yaml`): commission 0; half-spread 0.5 bp for the large, liquid funds (VOO, QQQ, QQQM, VTI, VT, VXUS, VEA, VWO, BND, TLT) and 3 bp for the smaller ones (AVUV, AVDV, VYMI) and every leveraged and inverse fund. A `default` entry covers funds added later. The date the spreads were last checked against live quotes is recorded as `checked`.
+- **Execution**: the rule computes its trades as if trading were free. The engine then pays the costs: sale proceeds shrink by `c_i`, and the buys are scaled down by one factor so that buys × (1 + c_i) = contribution + net sale proceeds. Rules keep their sign guarantees (`buy_only` never sells; `hybrid` sells only above `k × target`). Costs lower holdings and NAV; they are not an investor cash flow, so contributions and IRR cash flows don't change.
+- **Outputs**: costs paid at each step (`RunResult.costs`), total costs, costs as a share of final value, and turnover (dollars sold per year ÷ average value) for single runs and every rolling window.
+- **Off switch**: with costs off (or all zero) the cost step is skipped and results equal the free-trading engine exactly.
+- **UI**: the Data page has an on/off toggle, a commission input and an editable half-spread table per fund; all are part of every cache key. Results tables add a "Costs paid" column, and the takeaways say which rule traded the most.
+
 ## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
 
 - Inflation comes from FRED `CPIAUCNS` (CPI-U, not seasonally adjusted, monthly from 1913), cached like the other downloads. FRED labels each month by its first day; that value is used for the month's month-end label. Months CPI hasn't been published for yet are filled at a config fallback rate (2.5%/yr) and listed in the UI.

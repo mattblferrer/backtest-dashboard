@@ -446,27 +446,29 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 10: Trading costs and bid/ask spreads
 
 ### 10a. Model (`config/settings.yaml`, `bt/engine.py`)
-- [ ] `costs: {commission_bps: 0, half_spread_bps: {VOO: 0.5, ...}}` with the D19 starting values and the date they were checked
-- [ ] After `rule.apply`, the engine applies costs (D20): proceeds from sales are reduced by `c_i`, and buys are scaled so that buys × (1 + c_i) = contribution + net proceeds. Keep this batched, with no per-run loops.
-- [ ] Track costs paid per step in `RunResult` (`costs[n_runs, n+1]`) and cumulative costs
-- [ ] Rolling results add total costs and costs as a share of final value
-- [ ] With all costs at 0, results equal the current engine's exactly
+- [x] `costs: {commission_bps: 0, half_spread_bps: {VOO: 0.5, ...}}` with the D19 starting values and the date they were checked *(Tried 2026-12-10, but the market was closed and Yahoo's after-hours bid/ask was unusable (e.g. TQQQ 39 bp), so `checked: null` and the UI says the spreads are unverified estimates. A `default` entry covers funds added later.)*
+- [x] After `rule.apply`, the engine applies costs (D20): proceeds from sales are reduced by `c_i`, and buys are scaled so that buys × (1 + c_i) = contribution + net proceeds. Keep this batched, with no per-run loops.
+- [x] Track costs paid per step in `RunResult` (`costs[n_runs, n+1]`) and cumulative costs *(Also `sold[n_runs, n+1]`, for turnover = dollars sold per year ÷ average value. Costs are also charged on the t=0 purchase.)*
+- [x] Rolling results add total costs and costs as a share of final value
+- [x] With all costs at 0, results equal the current engine's exactly
 
 ### 10b. UI
-- [ ] Data and assumptions page: a commission input and an editable half-spread table per fund (both in every cache key)
-- [ ] Results tables: a "Costs paid" column. The takeaway notes which rule traded the most.
-- [ ] Glossary: "Bid/ask spread", "Trading costs", "Turnover"
+- [x] Data and assumptions page: a commission input and an editable half-spread table per fund (both in every cache key)
+- [x] Results tables: a "Costs paid" column. The takeaway notes which rule traded the most.
+- [x] Glossary: "Bid/ask spread", "Trading costs", "Turnover"
 
 ### 10c. Tests
-- [ ] Zero costs reproduce the current results exactly (single run and rolling)
-- [ ] `none` with spread c invests exactly cash / (1 + c)
-- [ ] Hand-checked example: the cost equals Σ cᵢ × |tradeᵢ|
-- [ ] `buy_only` still never sells, and `hybrid` still sells only funds above `k × target`, with costs on
-- [ ] Weights still sum to 1, and holdings are never negative
-- [ ] Monthly `calendar` pays more in costs than `buy_only` on a volatile synthetic path
-- [ ] The rolling run still matches single runs with costs on, and the benchmark stays within budget
+- [x] Zero costs reproduce the current results exactly (single run and rolling)
+- [x] `none` with spread c invests exactly cash / (1 + c)
+- [x] Hand-checked example: the cost equals Σ cᵢ × |tradeᵢ|
+- [x] `buy_only` still never sells, and `hybrid` still sells only funds above `k × target`, with costs on
+- [x] Weights still sum to 1, and holdings are never negative
+- [x] Monthly `calendar` pays more in costs than `buy_only` on a volatile synthetic path
+- [x] The rolling run still matches single runs with costs on, and the benchmark stays within budget
 
 **Gate 10:** run `pytest` and the benchmark, report how much costs change the rule ranking, wait for go-ahead.
+
+- [x] Gate 10 run (2026-12-10): 505 offline + 21 network tests pass. Benchmark 2.6 s with costs vs. 2.3 s without. At the D19 rates no rule's median-multiple rank changes in four multi-fund mixes (20-yr windows); at 10× those rates only UPRO/TMF's band and monthly-calendar rules swap 4th and 5th. Details in the phase summary.
 
 ---
 

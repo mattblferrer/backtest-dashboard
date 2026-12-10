@@ -8,7 +8,8 @@ from ui import state as S
 S.page_header(
     "Data and assumptions",
     "Where the price history comes from, the cost assumptions behind the simulated leveraged and inverse "
-    "fund histories, and the inflation data behind real-dollar results. Changes here apply to every page.",
+    "fund histories, what each trade costs, and the inflation data behind real-dollar results. Changes here "
+    "apply to every page.",
 )
 
 T = glossary.TERMS
@@ -66,6 +67,61 @@ st.caption(f"{rep.start:%d %b %Y} to {rep.end:%d %b %Y} ({rep.years:.1f} years).
            f"{rep.gap_1y_min:+.1%} to {rep.gap_1y_max:+.1%}.")
 st.plotly_chart(charts.tracking_chart(rep, sim_fund), width="stretch")
 st.plotly_chart(charts.tracking_ratio_chart(rep), width="stretch")
+
+st.subheader("Trading costs")
+st.markdown(
+    f'<p class="ep-subtitle">{T["trading_costs"].help} {T["bid_ask_spread"].help}</p>',
+    unsafe_allow_html=True,
+)
+cost_cfg = S.SETTINGS["costs"]
+
+
+def reset_costs() -> None:
+    for key in ["costs_on", "cost_commission"] + [f"cost_spread::{f}" for f in S.FUND_ORDER]:
+        st.session_state[key] = S.PERSISTED[key]
+
+
+c1, c2, c3 = st.columns([1, 1.4, 1], vertical_alignment="bottom")
+costs_on = c1.toggle("Charge trading costs", key="costs_on",
+                     help="Off = free trading, which reproduces the results without costs exactly.")
+c2.number_input("Commission, all funds (bp per $ traded)", 0.0, 100.0, step=0.5, format="%.2f",
+                key="cost_commission", disabled=not costs_on, help=T["commission"].help)
+c3.button("Reset to settings.yaml", on_click=reset_costs, icon=":material/restart_alt:", width="stretch")
+
+commission = st.session_state["cost_commission"]
+order = S.funds_by_category(S.FUND_ORDER)
+spread_col = "Half-spread (bp)"
+table = pd.DataFrame([{
+    "Fund": f, "Category": S.FUND_CATEGORY[f], "Description": S.FUND_LABELS[f],
+    spread_col: float(st.session_state[f"cost_spread::{f}"]),
+    "Cost per $ traded": (commission + st.session_state[f"cost_spread::{f}"]) / 1e4,
+} for f in order])
+edited = st.data_editor(
+    table, hide_index=True, width="stretch",
+    disabled=list(table.columns) if not costs_on else [c for c in table.columns if c != spread_col],
+    column_config={
+        spread_col: st.column_config.NumberColumn(min_value=0.0, max_value=500.0, step=0.1, format="%.2f",
+                                                  help="Half the bid/ask spread, in basis points of the price."),
+        "Cost per $ traded": st.column_config.NumberColumn(format="percent",
+                                                           help="Commission plus half-spread, per dollar traded."),
+    },
+)
+changed = False
+for f, v in zip(edited["Fund"], edited[spread_col]):
+    v = 0.0 if pd.isna(v) else float(v)
+    if v != st.session_state[f"cost_spread::{f}"]:
+        st.session_state[f"cost_spread::{f}"] = v
+        changed = True
+if changed:
+    st.rerun()  # rebuild the table (and its cost column) from the new values
+checked = cost_cfg.get("checked")
+st.caption(
+    "The same cost applies throughout, including the years filled by proxies, and on the start date's purchase. "
+    + (f"Half-spreads checked against live quotes on {checked}." if checked else
+       "These half-spreads are starting estimates (0.5 bp for large, liquid funds and 3 bp for smaller, "
+       "leveraged and inverse ones), not yet checked against live quotes.")
+    + " Change the defaults under `costs` in settings.yaml."
+)
 
 st.subheader("Spliced price history")
 st.markdown(f'<p class="ep-subtitle">{T["proxy"].help} Each fund uses its real prices from launch and '

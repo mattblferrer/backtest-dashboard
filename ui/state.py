@@ -17,7 +17,7 @@ from bt import charts, glossary
 from bt import portfolios as pf
 from bt.config import cache_dir, load_portfolios, load_settings
 from bt.data import build_fund, cached_first_date
-from bt.engine import ContributionSchedule, daily_path, load_market, month_end_label, run_single
+from bt.engine import ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, run_single
 from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
 from bt.rolling import crash_overlap, run_rolling
@@ -34,6 +34,8 @@ DEFAULTS = SETTINGS["defaults"]
 CSS = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
 
 _RD = DEFAULTS["rules"]
+_COSTS = SETTINGS["costs"]
+_SPREADS = _COSTS["half_spread_bps"]
 FREQS = ["monthly", "quarterly", "yearly"]
 
 # Inputs that several pages share. They live in session state under these keys and are
@@ -55,6 +57,10 @@ PERSISTED = {
     # one expense ratio and borrow spread per simulated fund, in percent
     **{f"letf_er::{f}": round(SETTINGS["letf"][f]["expense_ratio"] * 100, 4) for f in LETF_FUNDS},
     **{f"letf_spread::{f}": round(SETTINGS["letf"][f].get("borrow_spread", 0.0) * 100, 4) for f in LETF_FUNDS},
+    # trading costs (basis points): on/off, one commission, one half-spread per fund
+    "costs_on": True,
+    "cost_commission": float(_COSTS.get("commission_bps", 0.0)),
+    **{f"cost_spread::{f}": float(_SPREADS.get(f, _SPREADS.get("default", 0.0))) for f in FUND_ORDER},
 }
 
 
@@ -148,6 +154,27 @@ def letf_key() -> tuple:
     return (per_fund, s["letf_fallback"] / 100)
 
 
+def cost_key(funds) -> tuple:
+    """(fund, cost per dollar traded) for `funds`, from the Data page's inputs; () when costs are off.
+
+    Part of every simulation's cache key. Only the funds a run holds are included, so editing
+    another fund's spread doesn't throw away cached results.
+    """
+    s = st.session_state
+    if not s["costs_on"]:
+        return ()
+    spreads = {f: s[f"cost_spread::{f}"] for f in funds}
+    rates = cost_rates(SETTINGS, sorted(funds), commission_bps=s["cost_commission"], half_spread_bps=spreads)
+    return tuple(rates.items()) if any(rates.values()) else ()
+
+
+def costs_phrase(on: bool) -> str:
+    """How trading is costed, for captions."""
+    if not on:
+        return "with no taxes and free trading (trading costs are off on the Data and assumptions page)"
+    return "with no taxes, after trading costs (bid/ask spreads and commissions, set on the Data and assumptions page)"
+
+
 def real_mode() -> bool:
     """True when the sidebar asks for real (start-date) dollars and CPI data is available.
 
@@ -236,20 +263,22 @@ def get_tracking(letf: tuple, stamp: float) -> dict:
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
-def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool):
+def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
+                costs: tuple = ()):
     mkt = get_market(letf, stamp)
     weights = {name: dict(w) for name, w in ports}
-    res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched), real=real)
+    res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched), real=real,
+                      costs=dict(costs) or None)
     overlap = crash_overlap(mkt, weights, years, SETTINGS["crashes"])
     return res, overlap
 
 
 @st.cache_data(show_spinner="Simulating…", max_entries=64)
 def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple,
-               real: bool):
+               real: bool, costs: tuple = ()):
     mkt = get_market(letf, stamp)
     plan = ContributionSchedule(*sched)
-    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real)
+    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real, costs=dict(costs) or None)
     frame = res.frame()
     path = daily_path(mkt, res)
     summary = summarize(res, plan).iloc[0].to_dict()
@@ -261,8 +290,9 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
 
 
 def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool):
+    funds = {f for w in ports.values() for f in w}
     return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                       specs, int(years), schedule(), real)
+                       specs, int(years), schedule(), real, cost_key(funds))
 
 
 def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
@@ -281,10 +311,11 @@ def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, ho
             st.warning(f"There isn't enough history for a {horizon}-year run of **{variant}**.")
         return None
     frames, paths, sums = {}, {}, {}
+    costs = cost_key(weights)
     for spec in specs:
         name = rule_name(spec)
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule(), real
+            letf_key(), data_stamp(), weights_key(weights), spec, start, horizon, schedule(), real, costs
         )
     return frames, paths, sums
 

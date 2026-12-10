@@ -57,6 +57,7 @@ def single_run(
     inflation: cumulative CPI change over the run, given in real mode only.
     """
     text = _single_run(variant, start, end, sums, target_leverage)
+    text += costs_note_single(sums)
     if inflation is not None:
         text += real_note_single(start, inflation)
     return text
@@ -90,6 +91,50 @@ def _single_run(variant: str, start, end, sums: dict[str, dict], target_leverage
     return text
 
 
+def costs_note_single(sums: dict[str, dict]) -> str:
+    """Trading-cost sentence for one run: which rule traded the most and what costs came to.
+
+    Empty when the run paid no costs (costs off) or the summaries have no cost columns.
+    """
+    rows = pd.DataFrame(sums).T
+    if "costs_paid" not in rows or not (rows["costs_paid"].astype(float) > 0).any():
+        return ""
+    paid = rows["costs_paid"].astype(float)
+    share = rows["cost_share"].astype(float)
+    turnover = rows["turnover"].astype(float)
+    if len(rows) == 1 or np.allclose(paid, paid.iloc[0]):
+        r = rows.index[0]
+        return f" Trading costs came to {money(paid[r])} ({share[r]:.2%} of the final value)."
+    if turnover.max() <= 0:
+        return (f" No rule sold anything, so trading costs came only from buying: {money(paid.min())} to "
+                f"{money(paid.max())}.")
+    busy, cheap = turnover.idxmax(), paid.idxmin()
+    text = (f" {rule_label(busy)} traded the most (turnover {turnover[busy]:.0%} a year) and paid "
+            f"{money(paid[busy])} in trading costs, {share[busy]:.2%} of its final value")
+    if cheap != busy:
+        text += f"; {rule_label(cheap)} paid the least, {money(paid[cheap])}"
+    return text + "."
+
+
+def costs_note_rolling(results: pd.DataFrame) -> str:
+    """Trading-cost sentence across windows: the combination that traded the most and the cheapest one."""
+    if "costs_paid" not in results or not (results["costs_paid"] > 0).any():
+        return ""
+    g = results.groupby(["variant", "rule"], sort=False)
+    turnover, share = g["turnover"].median(), g["cost_share"].median()
+    if len(share) == 1:
+        return f" Trading costs took a median {share.iloc[0]:.2%} of the final value."
+    if turnover.max() <= 0:
+        return (f" Nothing was ever sold, so trading costs came only from buying: a median {share.min():.2%} "
+                f"to {share.max():.2%} of the final value.")
+    busy, cheap = turnover.idxmax(), share.idxmin()
+    text = (f" {_combo(*busy)} traded the most (median turnover {turnover[busy]:.0%} a year), and its trading "
+            f"costs took a median {share[busy]:.2%} of the final value")
+    if cheap != busy:
+        text += f", against {share[cheap]:.2%} for {_combo(*cheap)}"
+    return text + "."
+
+
 def rolling(results: pd.DataFrame, window_years: int) -> str:
     """results: one row per (variant, rule, start) with a `multiple` column, plus `inflation`
     (cumulative CPI change per window) in real mode."""
@@ -107,6 +152,7 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
         text += f" In the worst 5% of windows, {_combo(sv, sr)} held up best, at {p5.max():.2f}×."
     worst = p5.idxmin()
     text += f" The weakest bad case was {_combo(*worst)}, at {p5.min():.2f}×."
+    text += costs_note_rolling(results)
     if "inflation" in results:  # real mode: one inflation figure per start month
         per_start = results.drop_duplicates("start")["inflation"] if "start" in results else results["inflation"]
         text += real_note_rolling(per_start, window_years)
