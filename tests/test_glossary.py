@@ -70,3 +70,16 @@ def test_withdrawal_terms_and_labels():
     assert glossary.withdraw_phrase("percent_of_value", 3.5, 25) == "3.5% of the value each year for 25 years"
     assert set(glossary.WITHDRAW_HINTS) == set(glossary.RULE_NAMES)
     assert set(glossary.WITHDRAW_STRATEGY_LABELS) == {"fixed_rate", "percent_of_value"}
+
+
+def test_tax_terms_and_labels():
+    for key in ["account", "cost_basis", "realized_gain", "tax_drag", "dividend_yield"]:
+        assert key in glossary.TERMS
+    for key in ["final_after_tax", "multiple_after_tax", "irr_after_tax", "taxes_paid", "final_tax", "tax_drag"]:
+        assert key in glossary.METRICS and key in charts.FORMATTERS
+    assert glossary.metric("final_after_tax", real=True).label == "After-tax final value (start-date $)"
+    assert "start-date dollars" in glossary.metric("final_after_tax", real=True).help
+    assert "actual dollars" in glossary.metric("taxes_paid", real=True).help  # nominal gains are taxed (D28)
+    assert glossary.metric("irr_after_tax", real=True).label == "Real After-tax IRR"
+    assert "inflation" in glossary.metric("multiple_after_tax", real=True).help
+    assert set(glossary.ACCOUNT_LABELS) == {"tax_deferred", "taxable"}

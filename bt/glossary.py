@@ -84,6 +84,34 @@ METRICS: dict[str, Term] = {
         "Ran out",
         "The month the money ran out: that month's withdrawal took whatever was left. A dash means it lasted.",
     ),
+    "final_after_tax": Term(
+        "After-tax final value",
+        "What's left if you sell everything at the end and pay the tax due on the gains.",
+    ),
+    "multiple_after_tax": Term(
+        "After-tax ÷ contributed",
+        "Money multiple after taxes: the after-tax final value divided by everything you put in.",
+    ),
+    "irr_after_tax": Term(
+        "After-tax IRR",
+        "Your annual return, counting when each dollar went in, after all taxes including the one for selling "
+        "everything at the end.",
+    ),
+    "taxes_paid": Term(
+        "Taxes paid",
+        "Tax paid during the run, on dividends and on gains realized by selling. The tax for selling everything "
+        "at the end isn't included.",
+    ),
+    "final_tax": Term(
+        "Tax to cash out",
+        "Tax due if you sell everything at the end: the gains rate on the remaining gains, plus the last year's "
+        "realized gains, less any losses carried forward.",
+    ),
+    "tax_drag": Term(
+        "Tax drag",
+        "Annual return (IRR) lost to taxes: the same run with no tax, minus the after-tax IRR. Includes the tax "
+        "for selling everything at the end.",
+    ),
     "vs_month_end": Term(
         "vs. month-end",
         "Final value compared with the same plan contributing at each month-end instead. The run also starts "
@@ -212,6 +240,32 @@ TERMS: dict[str, Term] = {
         "trading day on or after the Nth, so a weekend or holiday pushes it a little later (a day-28 "
         "February step can land on 1 or 2 March). Either way there are 12 a year.",
     ),
+    "account": Term(
+        "Taxable vs. tax-deferred",
+        "A tax-deferred account (like a 401(k) or IRA) pays no tax on dividends or sales while the money stays "
+        "in. A taxable account pays tax on dividends as they arrive and on gains each time something is sold, so "
+        "rules that sell cost more there. Income tax on taking money out of a 401(k) isn't modelled.",
+    ),
+    "cost_basis": Term(
+        "Cost basis",
+        "What you paid for the shares you still hold, reinvested dividends included. Selling is taxed only on "
+        "the amount above it. The average cost of all your shares of a fund is used.",
+    ),
+    "realized_gain": Term(
+        "Realized gain",
+        "Profit locked in by selling: what the sale brought in minus those shares' cost basis. Tax on a year's "
+        "realized gains is paid on the next anniversary of the start date. A net loss is carried forward to "
+        "cancel later gains.",
+    ),
+    "tax_drag": Term(
+        "Tax drag",
+        "The annual return (IRR) taxes cost you, compared with the same plan in an account that pays no tax.",
+    ),
+    "dividend_yield": Term(
+        "Dividend yield",
+        "Dividends a fund pays in a year as a share of its price. In a taxable account they are taxed every year "
+        "even if you never sell.",
+    ),
     "depleted": Term(
         "Ran out",
         "A withdrawal was more than what was left, so it took everything. From then on the value is 0 and "
@@ -221,9 +275,11 @@ TERMS: dict[str, Term] = {
 
 WITHDRAW_STRATEGY_LABELS = {"fixed_rate": "Fixed, raised with inflation", "percent_of_value": "Percent of value"}
 
+ACCOUNT_LABELS = {"tax_deferred": "Tax-deferred", "taxable": "Taxable"}
+
 DOLLAR_METRICS = {"final_value", "contributed", "costs_paid", "retire_value", "lowest_value",
-                  "total_withdrawn"}  # amounts whose unit changes with the dollar mode
-RATE_METRICS = {"irr", "twr_cagr"}  # rates that become real rates
+                  "total_withdrawn", "taxes_paid", "final_tax", "final_after_tax"}  # amounts whose unit changes with the dollar mode
+RATE_METRICS = {"irr", "twr_cagr", "irr_after_tax"}  # rates that become real rates
 
 
 def dollars(real: bool) -> str:
@@ -248,14 +304,17 @@ def metric(key: str, real: bool = False) -> Term:
         elif key == "contributed":
             help_text = base.help + (" Read as start-date dollars: in actual dollars each contribution "
                                      "rises with inflation." if real else "")
-        elif key in {"retire_value", "lowest_value", "total_withdrawn"}:
+        elif key in {"retire_value", "lowest_value", "total_withdrawn", "final_after_tax"}:
             help_text = base.help + (" In start-date dollars." if real else " In nominal dollars.")
+        elif key in {"taxes_paid", "final_tax"}:
+            help_text = base.help + (" In start-date dollars; gains are still taxed in actual dollars, so inflation "
+                                     "counts as gain." if real else "")
         else:
             help_text = base.help + (" Each cost is counted in start-date dollars." if real else "")
         return Term(label, help_text)
     if key in RATE_METRICS and real:
         return Term(f"Real {base.label}", base.help.rstrip(".") + ", after inflation.")
-    if key == "multiple" and real:
+    if key in {"multiple", "multiple_after_tax"} and real:
         return Term(base.label, base.help + " Both are in start-date dollars, so 1× means you only kept pace "
                                             "with inflation.")
     return base

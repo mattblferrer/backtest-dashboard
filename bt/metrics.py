@@ -75,18 +75,29 @@ def irr(
     return (1.0 + r) ** periods_per_year - 1.0
 
 
-def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame:
+def _run_irr(result: RunResult, schedule: ContributionSchedule, final: np.ndarray) -> np.ndarray:
+    """IRR of each run if it ends with `final`."""
+    n = result.n_months
+    return irr(schedule.cashflows(final, n, result.withdrawn),
+               guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0)
+
+
+def summarize(result: RunResult, schedule: ContributionSchedule, untaxed: RunResult | None = None) -> pd.DataFrame:
     """One row per run: final value, contributed, multiple, IRR, TWR CAGR, max drawdown, peak net and gross
     leverage, trading costs paid (in dollars and as a share of final value) and turnover.
 
     With a withdrawal phase it adds: success (1 if the run never ran out, else 0), years_lasted (years of
     withdrawals paid in full), retire_value (value when withdrawals began), lowest_value (lowest month-end
     value from then on) and total_withdrawn. IRR counts withdrawals as money coming back to you.
+
+    In a taxable account it adds: taxes_paid (during the run) and its parts dividend_tax and gains_tax,
+    final_tax (due if everything is sold at the end), and final_after_tax, multiple_after_tax and
+    irr_after_tax, which settle that bill. The plain final_value, multiple and irr don't. With
+    `untaxed` (the same runs without tax) it also adds tax_drag = untaxed IRR - after-tax IRR.
     """
     n = result.n_months
     final = result.value[:, -1]
     contributed = result.contributed[-1]
-    withdrawn = result.withdrawn if result.withdraws else None
     lev, gross = result.effective_leverage, result.gross
     if result.depleted.any():  # NaN after a run ran out
         lev, gross = np.where(np.isnan(lev), -np.inf, lev), np.where(np.isnan(gross), -np.inf, gross)
@@ -95,8 +106,7 @@ def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame
             "final_value": final,
             "contributed": contributed,
             "multiple": final / contributed,
-            "irr": irr(schedule.cashflows(final, n, withdrawn),
-                       guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0),
+            "irr": _run_irr(result, schedule, final),
             "twr_cagr": cagr(result.nav),
             "max_drawdown": max_drawdown(result.nav),
             "peak_leverage": lev.max(axis=1),
@@ -113,6 +123,17 @@ def summarize(result: RunResult, schedule: ContributionSchedule) -> pd.DataFrame
         df["retire_value"] = result.retire_value
         df["lowest_value"] = result.value[:, s:].min(axis=1)
         df["total_withdrawn"] = result.total_withdrawn
+    if result.taxable:
+        net = result.after_tax_value
+        df["taxes_paid"] = result.taxes.sum(axis=1)
+        df["dividend_tax"] = result.dividend_tax.sum(axis=1)
+        df["gains_tax"] = result.gains_tax.sum(axis=1)
+        df["final_tax"] = result.final_tax
+        df["final_after_tax"] = net
+        df["multiple_after_tax"] = net / contributed
+        df["irr_after_tax"] = _run_irr(result, schedule, net)
+        if untaxed is not None:
+            df["tax_drag"] = _run_irr(untaxed, schedule, untaxed.value[:, -1]) - df["irr_after_tax"]
     if result.starts is not None:
         df.index = pd.Index(result.starts, name="start")
     return df

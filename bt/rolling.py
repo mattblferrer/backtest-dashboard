@@ -8,6 +8,10 @@ The month-end-only drawdown is kept too (`max_drawdown_monthly`).
 With `costs` (fund -> cost per dollar traded) every trade pays its bid/ask spread and
 commission; results then include the costs paid and turnover.
 
+With `tax` (a `bt.tax.TaxPlan`) every window runs in a taxable account, and the results add the
+taxes paid, the after-tax final value, multiple and IRR, and `tax_drag`: the IRR given up to taxes,
+measured against the same window without tax (one extra simulation per batch).
+
 With real=True every window runs on CPI-deflated returns (start-date dollars) and the
 results gain an `inflation` column: the CPI rise over each window.
 
@@ -36,17 +40,21 @@ from bt.engine import (
     RunResult,
     cost_rates,
     cost_vector,
+    dividend_decay,
+    fund_taxes,
     normalize_targets,
     simulate,
-    withdrawal_inflation,
+    step_inflation,
 )
 from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
 from bt.rules import Rule, make_rule
+from bt.tax import TaxPlan, tax_plan
 
 PERCENTILES = (5, 25, 50, 75, 95)
 METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
 WITHDRAW_METRICS = ["success", "years_lasted", "retire_value", "lowest_value", "total_withdrawn"]
+TAX_METRICS = ["final_after_tax", "multiple_after_tax", "irr_after_tax", "taxes_paid", "final_tax", "tax_drag"]
 SHARE_METRICS = {"success"}  # 0/1 per window: tables show the share of windows, not percentiles
 METRIC_LABELS = {key: term.label for key, term in GLOSSARY_METRICS.items()}
 
@@ -76,11 +84,12 @@ def window_tensor(
     return starts, pos, np.ascontiguousarray(R)
 
 
-def intramonth_growth(market: MarketData, funds: list[str]) -> np.ndarray:
+def intramonth_growth(market: MarketData, funds: list[str], drag: np.ndarray | None = None) -> np.ndarray:
     """(n_months_total, max_days, k): cumulative growth of each fund within each step's span
     (a calendar month by default; the days after the previous step up to this one with a contribution day).
 
     Days past a span's last trading day repeat the final value (no effect on min/max).
+    drag: (k,) monthly dividend-tax drag of a taxable account, spread over each span's days.
     """
     d = market.daily[funds]
     d = d[d.index <= market.monthly.index[-1]].fillna(0.0)
@@ -89,6 +98,8 @@ def intramonth_growth(market: MarketData, funds: list[str]) -> np.ndarray:
     keep = mpos >= 0
     d, labels, mpos = d[keep], labels[keep], mpos[keep]
     growth = (1.0 + d).groupby(labels).cumprod().to_numpy()
+    if drag is not None:
+        growth = growth * dividend_decay(labels, drag)
     day = pd.Series(1, index=d.index).groupby(labels).cumcount().to_numpy()
 
     n_days = int(day.max()) + 1 if len(day) else 1
@@ -158,6 +169,7 @@ def run_rolling(
     timings: RollingTimings | None = None,
     real: bool = False,
     costs: dict[str, float] | None = None,
+    tax: TaxPlan | None = None,
 ) -> pd.DataFrame:
     """One row per (variant, rule, start date) with outcome metrics for that window.
 
@@ -168,7 +180,8 @@ def run_rolling(
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
     all_funds = sorted({f for w in portfolios.values() for f in w})
-    G_all = intramonth_growth(market, all_funds) if daily_drawdown else None
+    G_all = (intramonth_growth(market, all_funds, None if tax is None else tax.for_funds(all_funds).drag)
+             if daily_drawdown else None)
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -179,7 +192,8 @@ def run_rolling(
             continue
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
-        infl = withdrawal_inflation(market, schedule, starts, n)
+        infl = step_inflation(market, schedule, starts, n, tax)
+        ftax = fund_taxes(tax, funds)
         G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
         ends = market.monthly.index[pos + n]
         single_fund = len(funds) == 1  # every rule gives identical results: simulate once
@@ -193,10 +207,14 @@ def run_rolling(
                 continue
             t0 = time.perf_counter()
             res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate,
-                           inflation=infl, real=market.is_real)
+                           inflation=infl, real=market.is_real, tax=ftax)
             res.starts = starts
+            untaxed = None
+            if ftax is not None:  # the same windows without tax, for the tax drag
+                untaxed = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate,
+                                   inflation=infl, real=market.is_real)
             t1 = time.perf_counter()
-            df = summarize(res, schedule).reset_index()
+            df = summarize(res, schedule, untaxed).reset_index()
             df["max_drawdown_monthly"] = df["max_drawdown"]
             t2 = time.perf_counter()
             if daily_drawdown:
@@ -278,6 +296,7 @@ def success_by_rate(
     *,
     real: bool = False,
     costs: dict[str, float] | None = None,
+    tax: TaxPlan | None = None,
     max_elems: int = 6_000_000,
 ) -> pd.DataFrame:
     """Share of windows that never ran out, for each withdrawal rate (one row per variant x rule x rate).
@@ -298,7 +317,8 @@ def success_by_rate(
             continue
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
-        infl = withdrawal_inflation(market, schedule, starts, n)
+        infl = step_inflation(market, schedule, starts, n, tax)
+        ftax = fund_taxes(tax, funds)
         n_s = len(starts)
         per_chunk = max(1, max_elems // max(1, n_s * n * len(funds)))  # rates per simulation
         first = None
@@ -312,7 +332,7 @@ def success_by_rate(
                 m = len(chunk)
                 res = simulate(np.tile(R, (m, 1, 1)), targets, schedule, rule, lev, check=False, costs=rate,
                                inflation=None if infl is None else np.tile(infl, (m, 1)), real=market.is_real,
-                               withdraw_rate=np.repeat(chunk, n_s))
+                               withdraw_rate=np.repeat(chunk, n_s), tax=ftax)
                 ok = ~res.depleted.reshape(m, n_s)
                 out += [{"variant": variant, "rule": repr(rule), "rate": float(x), "windows": n_s,
                          "success": float(o.mean())} for x, o in zip(chunk, ok)]
@@ -330,6 +350,7 @@ def value_paths(
     *,
     real: bool = False,
     costs: dict[str, float] | None = None,
+    tax: TaxPlan | None = None,
 ) -> tuple[pd.DatetimeIndex, RunResult]:
     """Every window's run for one portfolio and rule: (start dates, batched RunResult)."""
     market = market.for_mode(real)
@@ -337,8 +358,8 @@ def value_paths(
     funds, targets = normalize_targets(weights)
     starts, _, R = window_tensor(market, funds, n)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, check=False,
-                   costs=cost_vector(costs, funds), inflation=withdrawal_inflation(market, schedule, starts, n),
-                   real=market.is_real)
+                   costs=cost_vector(costs, funds), inflation=step_inflation(market, schedule, starts, n, tax),
+                   real=market.is_real, tax=fund_taxes(tax, funds))
     res.starts, res.real = starts, market.is_real
     return starts, res
 
@@ -388,6 +409,8 @@ def _main() -> None:
     ap.add_argument("--no-daily-dd", action="store_true", help="skip the exact daily drawdown")
     ap.add_argument("--real", action="store_true", help="inflation-adjusted (start-date dollars)")
     ap.add_argument("--no-costs", action="store_true", help="free trading (no bid/ask spreads or commissions)")
+    ap.add_argument("--taxable", action="store_true",
+                    help="taxable account, at the rates and yields in settings.yaml `tax` (default: tax-deferred)")
     ap.add_argument("--withdraw", action="store_true",
                     help="withdrawal plan from settings.yaml defaults.withdraw: success rates per portfolio and rule")
     ap.add_argument("--rate", type=float, help="with --withdraw: withdrawal rate, e.g. 0.04")
@@ -417,9 +440,11 @@ def _main() -> None:
     d = settings["defaults"]
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"])
     costs = None if args.no_costs else cost_rates(settings)
+    tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
     print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
           f"{'real (start-date) dollars' if args.real else 'nominal dollars'}; "
           f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}; "
+          f"{'taxable' if tax else 'tax-deferred'} account; "
           f"{_day_words(market.step_day)}" + (f" (built in {t_day:.2f}s)" if market.step_day else ""))
 
     pd.set_option("display.width", 250)
@@ -428,7 +453,7 @@ def _main() -> None:
         tm = RollingTimings()
         t0 = time.perf_counter()
         res = run_rolling(market, portfolios, rules, years, sched, daily_drawdown=not args.no_daily_dd, timings=tm,
-                          real=args.real, costs=costs)
+                          real=args.real, costs=costs, tax=tax)
         wall = time.perf_counter() - t0
         print(
             f"\n{years}-yr windows: {tm.runs:,} runs in {tm.batches} batches, {wall:.2f}s wall "
@@ -437,6 +462,8 @@ def _main() -> None:
         )
         print(crash_overlap(market, portfolios, years, settings["crashes"]).to_string())
         shown = ["multiple", "irr", "max_drawdown", "peak_leverage"] + ([] if costs is None else ["cost_share"])
+        if tax is not None:
+            shown = ["multiple", "multiple_after_tax", "irr_after_tax", "tax_drag"]
         tab = percentile_table(res, shown, (5, 50, 95))
         print(tab.round(3).to_string())
 
@@ -454,10 +481,13 @@ def _withdraw_report(args) -> None:
     years = int(w["accumulate_years"]) + int(w["years"])
     costs = None if args.no_costs else cost_rates(settings)
     t0 = time.perf_counter()
-    res = run_rolling(market, load_portfolios(), default_rules(settings), years, sched, real=args.real, costs=costs)
+    tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
+    res = run_rolling(market, load_portfolios(), default_rules(settings), years, sched, real=args.real, costs=costs,
+                      tax=tax)
     print(f"{w['accumulate_years']} years contributing, then {sched.withdraw_years} years withdrawing "
           f"{sched.withdraw_rate:.2%} ({sched.withdraw_strategy}); "
-          f"{'real' if args.real else 'nominal'} dollars; {_day_words(market.step_day)}; "
+          f"{'real' if args.real else 'nominal'} dollars; {'taxable' if tax else 'tax-deferred'} account; "
+          f"{_day_words(market.step_day)}; "
           f"{time.perf_counter() - t0:.2f}s")
     pd.set_option("display.width", 250)
     tab = withdrawal_table(res)

@@ -35,6 +35,7 @@ backtest-dashboard/
     rules.py             # rebalancing rules
     rolling.py           # rolling-window runner + percentile stats
     metrics.py           # CAGR, IRR/money-weighted return, max drawdown, etc.
+    tax.py               # taxable accounts: dividend drag, cost basis, gains tax
   data/cache/            # parquet cache, gitignored
   tests/
 ```
@@ -100,6 +101,18 @@ backtest-dashboard/
 - **Outputs**: per-step withdrawals; IRR cash flows count withdrawals as positive. Summaries and every rolling window add success (never ran out), years lasted, value at the first withdrawal, lowest value from then on, total withdrawn, and the month it ran out. The final value is the terminal value.
 - **UI**: "Your plan" has a **Then withdraw** section (contribution years, withdrawal years, strategy, rate). When it's on, every page runs A + W years and the horizon and window pickers show that length. A **Will it last?** page shows success rates per portfolio and rule, success rate by withdrawal rate across every start month (a sweep of rates from config), and every window's value path with the ones that ran out highlighted.
 
+## Taxes (`bt/tax.py`, `bt/engine.py`)
+
+- **Account**: `tax_deferred` (the default: no tax, bit-identical to the results without taxes) or `taxable`.
+- **Dividends** are taxed as a monthly drag on returns: growth × (1 − dividend yield × dividend rate / 12), with a constant yield per fund (`tax.dividend_yield` in `settings.yaml`; default rate 15%). What's left is reinvested and adds to the fund's cost basis, so it isn't taxed again as a gain.
+- **Realized gains**: average-cost basis per fund. Buys add what they cost and sales realize net proceeds minus their share of the basis (trading costs count in both). On each anniversary of the start date the year's net realized gains, less losses carried forward, are taxed at one capital gains rate (default 15%); a net loss is carried forward.
+- **Paying the bill**: it comes out of that step's cash, so the rule sees the contribution minus the tax (or minus the withdrawal and the tax) and sells, as for a withdrawal, when that is negative. Gains realized by those sales are taxed the following year. A bill never takes more than 99% of the portfolio; the rest stays owed. When a withdrawal and a bill are more than what's left, the tax is paid first. Like trading costs, taxes lower holdings and NAV and aren't an investor cash flow.
+- **Cashing out**: the final step stays valuation only. Results show the final value before and after the tax due if everything is sold there: rate × max(0, unrealized gains + gains realized since the last bill − losses carried forward).
+- **Real mode**: tax is on nominal gains. The basis, realized gains and losses carried forward are deflated every month, so a real run of a lump-sum plan is exactly the nominal run divided by the CPI path.
+- **Outputs**: taxes paid along the way (dividends, gains), tax to cash out, after-tax final value, multiple and IRR, and tax drag (the IRR of the same run without tax minus the after-tax IRR).
+- **UI**: an Account switch in "Your plan" applies to every page and every cache key. The Data page has both rates and an editable yield per fund. In a taxable account the results tables add after-tax columns, the start-dates page compares outcomes after tax, and the takeaways say which rules triggered the most tax.
+- Out of scope: short-term vs. long-term rates, ordinary-income rates for bond interest, state taxes, tax lots, loss harvesting, and income tax on withdrawals from a tax-deferred account.
+
 ## Contribution timing within the month (`bt/engine.py`, `bt/rolling.py`)
 
 - **Contribution day**: `month_end` (the default, unchanged and bit-identical) or day N, 1–28. With day N, each month's step is the first trading day on or after the Nth, so a weekend or holiday pushes it later. In February a day-27 or day-28 step can land on 1–3 March; it still counts as February's step.
@@ -138,7 +151,7 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
 
 ## UI (`app.py`)
 
-- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule and contribution day, an optional withdrawal phase, nominal or real dollars, window length, LETF assumptions.
+- Sidebar: pick portfolios (multi-select), rule(s), band/k parameters, contribution schedule and contribution day, account type, an optional withdrawal phase, nominal or real dollars, window length, LETF assumptions.
 - Tabs:
   1. **Single run**: value chart (log scale toggle), contributions line, drawdown chart, weights-over-time stacked area, and the same run with month-end, day-1 and day-15 contributions.
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.

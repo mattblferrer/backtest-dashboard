@@ -227,25 +227,30 @@ def fund_weight_chart(frames: dict[str, pd.DataFrame], fund: str, target: float)
 # ---------------------------------------------------------------------------
 # Rolling
 # ---------------------------------------------------------------------------
-def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = True, real: bool = False) -> go.Figure:
-    """Distribution of final value / contributed, grouped by variant, one box per rule."""
+def _multiple_words(metric_key: str) -> str:
+    return "After-tax final value" if metric_key == "multiple_after_tax" else "Final value"
+
+
+def multiple_box(results: pd.DataFrame, variant_order: list[str], log: bool = True, real: bool = False,
+                 metric_key: str = "multiple") -> go.Figure:
+    """Distribution of final value / contributed (or `multiple_after_tax`), grouped by variant, one box per rule."""
     fig = go.Figure()
     variants = [v for v in variant_order if v in set(results["variant"])]
     for rule in results["rule"].drop_duplicates():
         sub = results[results["rule"] == rule]
         fig.add_trace(
             go.Box(
-                x=sub["variant"], y=sub["multiple"], name=rule_label(rule), marker_color=rule_color(rule),
+                x=sub["variant"], y=sub[metric_key], name=rule_label(rule), marker_color=rule_color(rule),
                 line=dict(width=1.5), boxpoints=False, whiskerwidth=0.4,
                 hovertemplate="%{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
             )
         )
-    _layout(fig, f"Final value ÷ total contributed across all windows, {dollars(real)} "
+    _layout(fig, f"{_multiple_words(metric_key)} ÷ total contributed across all windows, {dollars(real)} "
                  "(box = p25-p75, whiskers = 1.5 IQR)", "Multiple", height=440, unified=False)
     fig.update_layout(boxmode="group", boxgap=0.25, boxgroupgap=0.1)
     fig.update_xaxes(categoryorder="array", categoryarray=variants)
     if log:
-        _set_log_axis(fig, [results["multiple"]], lambda v: f"{v:g}×")
+        _set_log_axis(fig, [results[metric_key]], lambda v: f"{v:g}×")
     else:
         fig.update_yaxes(ticksuffix="×")
     return fig
@@ -279,7 +284,8 @@ def median_vs_p5_scatter(
             marker=dict(size=10, color=NEUTRAL, symbol=SYMBOLS[variant_order.index(v) % len(SYMBOLS)]),
         ))
     title = "Median vs. 5th-percentile outcome (up and right is better)"
-    _layout(fig, title + (", inflation-adjusted" if real else ""), "5th percentile (final ÷ contributed)",
+    ratio = f"{_multiple_words(metric_key).lower()} ÷ contributed"
+    _layout(fig, title + (", inflation-adjusted" if real else ""), f"5th percentile ({ratio})",
             height=500, unified=False)
     fig.update_layout(
         legend=dict(title=dict(text="Colour = rule")),
@@ -290,7 +296,7 @@ def median_vs_p5_scatter(
         span = (hi - lo) or abs(hi) or 1.0
         return [lo - span * frac, hi + span * frac * 1.6]  # extra headroom for the labels above points
 
-    fig.update_xaxes(title="Median (final ÷ contributed)", ticksuffix="×", showgrid=True, gridcolor=GRID,
+    fig.update_xaxes(title=f"Median ({ratio})", ticksuffix="×", showgrid=True, gridcolor=GRID,
                      range=padded(pts["p50"].min(), pts["p50"].max()))
     fig.update_yaxes(ticksuffix="×", range=padded(pts["p5"].min(), pts["p5"].max()))
     return fig
@@ -521,6 +527,12 @@ FORMATTERS = {
     "lowest_value": fmt_money,
     "total_withdrawn": fmt_money,
     "depleted_at": lambda d: "-" if pd.isna(d) else f"{pd.Timestamp(d):%b %Y}",
+    "final_after_tax": fmt_money,
+    "multiple_after_tax": lambda x: f"{x:.2f}×",
+    "irr_after_tax": lambda x: f"{x:.1%}",
+    "taxes_paid": fmt_money,
+    "final_tax": fmt_money,
+    "tax_drag": lambda x: "-" if pd.isna(x) else f"{x:.2%}",
     "vs_month_end": lambda x: "-" if pd.isna(x) else ("same" if abs(x) < 5e-4 else f"{x:+.1%}"),
 }
 

@@ -55,15 +55,20 @@ def hint(rule: str) -> str:
 
 rows = [dict(name=charts.rule_label(r), hint=hint(r), color=charts.rule_color(r), **sums[r]) for r in sums]
 table_metrics = ["final_value", "multiple", "irr", "twr_cagr", "max_drawdown", "peak_leverage"]
+if S.taxable():  # what you keep, and what taxes took
+    table_metrics = ["final_value", "final_after_tax", "irr_after_tax", "tax_drag", "taxes_paid", "final_tax",
+                     "max_drawdown", "peak_leverage"]
 if S.has_inverse(weights):  # gross exposure only differs from net leverage with an inverse fund
     table_metrics.append("peak_gross_leverage")
 costs_on = bool(S.cost_key(weights))
 if costs_on:
-    table_metrics += ["costs_paid", "turnover"]
+    table_metrics += ["costs_paid"] if S.taxable() else ["costs_paid", "turnover"]
 first = next(iter(sums.values()))
 if S.withdrawing():  # what matters once you withdraw: did it last, what it paid, how low it got
-    table_metrics = ["final_value", "depleted_at", "years_lasted", "total_withdrawn", "lowest_value", "irr",
-                     "max_drawdown"] + (["costs_paid"] if costs_on else [])
+    table_metrics = (["final_value"] + (["final_after_tax"] if S.taxable() else [])
+                     + ["depleted_at", "years_lasted", "total_withdrawn", "lowest_value"]
+                     + (["irr_after_tax", "taxes_paid"] if S.taxable() else ["irr"])
+                     + ["max_drawdown"] + (["costs_paid"] if costs_on else []))
 st.html(charts.results_table_html(rows, table_metrics, real=real))
 plan_note = (f" Withdrawals of {S.withdraw_phrase()} began in {first['withdraw_start']:%b %Y}."
              if S.withdrawing() else "")

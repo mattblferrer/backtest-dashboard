@@ -23,6 +23,7 @@ from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
 from bt.rolling import crash_overlap, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
+from bt.tax import TaxPlan, tax_plan
 
 SETTINGS = load_settings()
 FUND_ORDER = list(SETTINGS["funds"])
@@ -38,6 +39,8 @@ _RD = DEFAULTS["rules"]
 _WD = DEFAULTS["withdraw"]
 _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
+_TAX = SETTINGS["tax"]
+_YIELDS = _TAX["dividend_yield"]
 FREQS = ["monthly", "quarterly", "yearly"]
 DAY_OPTIONS = ["month_end", *range(1, 29)]  # contribution day choices (decision D25)
 
@@ -71,6 +74,11 @@ PERSISTED = {
     "costs_on": True,
     "cost_commission": float(_COSTS.get("commission_bps", 0.0)),
     **{f"cost_spread::{f}": float(_SPREADS.get(f, _SPREADS.get("default", 0.0))) for f in FUND_ORDER},
+    # taxes (percent): account type, two rates, one dividend yield per fund
+    "account": _TAX["account"],  # "tax_deferred" | "taxable"
+    "tax_dividend": round(float(_TAX["dividend_rate"]) * 100, 4),
+    "tax_gains": round(float(_TAX["capital_gains_rate"]) * 100, 4),
+    **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
 
 
@@ -178,11 +186,34 @@ def cost_key(funds) -> tuple:
     return tuple(rates.items()) if any(rates.values()) else ()
 
 
+def taxable() -> bool:
+    """True when the plan's account is taxable."""
+    return st.session_state["account"] == "taxable"
+
+
+def tax_key(funds) -> tuple:
+    """`TaxPlan` arguments for `funds` from the sidebar and the Data page; () in a tax-deferred account.
+
+    Part of every simulation's cache key, with only the held funds' yields (as in `cost_key`).
+    """
+    s = st.session_state
+    plan = tax_plan(SETTINGS, sorted(funds), account=s["account"], dividend_rate=s["tax_dividend"] / 100,
+                    gains_rate=s["tax_gains"] / 100, yields={f: s[f"div_yield::{f}"] / 100 for f in funds})
+    return () if plan is None else (plan.dividend_rate, plan.gains_rate, plan.yields)
+
+
+def build_tax(key: tuple) -> TaxPlan | None:
+    return TaxPlan(*key) if key else None
+
+
 def costs_phrase(on: bool) -> str:
-    """How trading is costed, for captions."""
+    """How taxes and trading are charged, for captions."""
+    account = ("in a taxable account (tax on dividends and on gains from selling)" if taxable()
+               else "in a tax-deferred account (no taxes)")
     if not on:
-        return "with no taxes and free trading (trading costs are off on the Data and assumptions page)"
-    return "with no taxes, after trading costs (bid/ask spreads and commissions, set on the Data and assumptions page)"
+        return f"{account}, with free trading (trading costs are off on the Data and assumptions page)"
+    return (f"{account}, after trading costs (bid/ask spreads and commissions, set on the Data and assumptions "
+            "page)")
 
 
 def real_mode() -> bool:
@@ -343,24 +374,29 @@ def get_tracking(letf: tuple, stamp: float) -> dict:
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
 def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
-                costs: tuple = (), day: int | None = None):
+                costs: tuple = (), day: int | None = None, tax: tuple = ()):
     mkt = get_market(letf, stamp).for_day(day)
     weights = {name: dict(w) for name, w in ports}
     res = run_rolling(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched), real=real,
-                      costs=dict(costs) or None)
+                      costs=dict(costs) or None, tax=build_tax(tax))
     overlap = crash_overlap(mkt, weights, years, SETTINGS["crashes"])
     return res, overlap
 
 
 @st.cache_data(show_spinner="Simulating…", max_entries=64)
 def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd.Timestamp, years: int, sched: tuple,
-               real: bool, costs: tuple = (), day: int | None = None):
+               real: bool, costs: tuple = (), day: int | None = None, tax: tuple = ()):
     mkt = get_market(letf, stamp).for_day(day)
     plan = ContributionSchedule(*sched)
-    res = run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real, costs=dict(costs) or None)
+
+    def run(tax_plan):
+        return run_single(mkt, dict(weights), start, years, plan, build_rule(spec), real=real,
+                          costs=dict(costs) or None, tax=tax_plan)
+
+    res = run(build_tax(tax))
     frame = res.frame()
     path = daily_path(mkt, res)
-    summary = summarize(res, plan).iloc[0].to_dict()
+    summary = summarize(res, plan, run(None) if tax else None).iloc[0].to_dict()
     if res.withdraws:
         dep = int(res.depleted_step[0])
         summary["depleted_at"] = res.dates[dep] if dep >= 0 else pd.NaT
@@ -375,23 +411,23 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
 def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool):
     funds = {f for w in ports.values() for f in w}
     return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                       specs, int(years), schedule(), real, cost_key(funds), contribution_day())
+                       specs, int(years), schedule(), real, cost_key(funds), contribution_day(), tax_key(funds))
 
 
 @st.cache_data(show_spinner="Trying every withdrawal rate…", max_entries=8)
 def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
-                        costs: tuple, rates: tuple, day: int | None = None) -> pd.DataFrame:
+                        costs: tuple, rates: tuple, day: int | None = None, tax: tuple = ()) -> pd.DataFrame:
     mkt = get_market(letf, stamp).for_day(day)
     weights = {name: dict(w) for name, w in ports}
     return success_by_rate(mkt, weights, [build_rule(r) for r in specs], years, ContributionSchedule(*sched),
-                           list(rates), real=real, costs=dict(costs) or None)
+                           list(rates), real=real, costs=dict(costs) or None, tax=build_tax(tax))
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
 def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
-                    costs: tuple = (), day: int | None = None):
+                    costs: tuple = (), day: int | None = None, tax: tuple = ()):
     _, res = value_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
-                         ContributionSchedule(*sched), real=real, costs=dict(costs) or None)
+                         ContributionSchedule(*sched), real=real, costs=dict(costs) or None, tax=build_tax(tax))
     return res
 
 
@@ -400,12 +436,13 @@ def success_sweep(ports: dict[str, dict[str, float]], specs: tuple, years: int, 
     rates = tuple(float(r) for r in sorted(set(DEFAULTS["withdraw"]["sweep_rates"])
                                            | {st.session_state["withdraw_rate"] / 100}))
     return get_success_by_rate(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                               specs, int(years), schedule(), real, cost_key(funds), rates, contribution_day())
+                               specs, int(years), schedule(), real, cost_key(funds), rates, contribution_day(),
+                               tax_key(funds))
 
 
 def paths(weights: dict[str, float], spec: tuple, years: int, real: bool):
     return get_value_paths(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
-                           cost_key(weights), contribution_day())
+                           cost_key(weights), contribution_day(), tax_key(weights))
 
 
 def start_problem(weights: dict[str, float], month: pd.Timestamp, horizon: int, day: int | None) -> str | None:
@@ -441,7 +478,8 @@ def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, ho
     for spec in specs:
         name = rule_name(spec)
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(), real, costs, day
+            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(), real, costs, day,
+            tax_key(weights)
         )
     return frames, paths, sums
 
@@ -485,6 +523,9 @@ def plan_sidebar() -> None:
         format_func={"nominal": "Nominal", "real": "Real (start-date $)"}.get,
         help=f"**Nominal**: {t['nominal'].help}\n\n**Real**: {t['real'].help}",
     )
+    sb.segmented_control("Account", list(glossary.ACCOUNT_LABELS), key="account", required=True,
+                         format_func=glossary.ACCOUNT_LABELS.get,
+                         help=f"{t['account'].help}\n\nTax rates are on the Data and assumptions page.")
     sb.toggle("Then withdraw", key="withdraw_on", help=t["withdrawals"].help)
     if withdrawing():
         c1, c2 = sb.columns(2)

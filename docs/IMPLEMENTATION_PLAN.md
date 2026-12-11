@@ -43,7 +43,7 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 | D24 | What happens when a portfolio runs out? | The withdrawal takes whatever is left, the run is marked depleted, and its depletion month is recorded. Value stays 0, NAV is frozen, and weights are NaN after depletion. The weights-sum-to-1 invariant applies to live runs only. |
 | D25 | When in the month do contributions happen? | `month_end` (current behaviour, default) or day N (1–28): the step is the first trading day on or after day N. The whole step moves (returns → contribution → rule), so there are still 12 steps a year and calendar anniversaries still count steps. Semi-monthly or bi-weekly schedules are not included. |
 | D26 | Which account types? | `tax_deferred` (default: no tax, identical to the current results) or `taxable`. |
-| D27 | How are taxable accounts taxed? | Dividends: a monthly drag of `dividend_yield_i × dividend_rate / 12`, using a per-fund `dividend_yield` from config (default rate 15%). Realized gains: average-cost basis per fund, one `capital_gains_rate` (default 15%), net losses carried forward. Tax is paid on each anniversary by selling (the D23 withdrawal path); the gain realized by that sale is taxed the following year. The final value is shown both before and after a full-liquidation tax. |
+| D27 | How are taxable accounts taxed? | Dividends: a monthly drag of `dividend_yield_i × dividend_rate / 12`, using a per-fund `dividend_yield` from config (default rate 15%). Realized gains: average-cost basis per fund, one `capital_gains_rate` (default 15%), net losses carried forward. Tax is paid on each anniversary by selling (the D23 withdrawal path); the gain realized by that sale is taxed the following year. The final value is shown both before and after a full-liquidation tax. *(Phase 13: the tax is paid out of the anniversary step's cash, so a contribution covers it first and only a shortfall is sold. Reinvested dividends add to the basis after tax, so they aren't taxed twice. Trading costs count in the basis and the proceeds. Gains realized after the last bill are settled with the liquidation tax.)* |
 | D28 | Is tax on real or nominal gains? | Nominal, as in law. In real mode the cost basis is deflated each month, so inflation raises taxable gains. |
 | D29 | How does Monte Carlo generate futures? | A stationary block bootstrap (mean block 12 months) of whole historical months, sampled jointly across funds and CPI, so cross-fund correlation and the inflation link are kept. The sample pool is the months where every fund in the portfolio has data. Sampling whole months reuses their daily paths, so drawdowns stay daily. |
 | D30 | How many paths, and how is the page labelled? | 2,000 paths by default, with a fixed seed from config for repeatable results. Same metrics and percentiles as the rolling page, plus a fan chart. Labelled "Resampled history, not a forecast." |
@@ -529,29 +529,31 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 13: Taxes
 
 ### 13a. Model (`bt/engine.py`, new `bt/tax.py`)
-- [ ] `settings.yaml`: `tax: {account: tax_deferred, dividend_rate: 0.15, capital_gains_rate: 0.15}` and a `dividend_yield` for every fund (D26, D27)
-- [ ] Track an average-cost basis per fund, batched `(n_runs, n_assets)`. Buys add to the basis, and sells remove the average cost and realize a gain or loss.
-- [ ] Dividend drag in taxable accounts: monthly `yield × dividend_rate / 12`, applied to the returns before the engine
-- [ ] Each year's realized gains, net of the loss carryforward, are taxed on the anniversary and paid by selling through the D23 path. The gain from that sale is taxed the next year.
-- [ ] Real mode: deflate the basis each month (D28)
-- [ ] Final liquidation: report value before and after tax on the remaining unrealized gains
-- [ ] Withdrawals (Phase 11) realize gains in taxable accounts too
+- [x] `settings.yaml`: `tax: {account: tax_deferred, dividend_rate: 0.15, capital_gains_rate: 0.15}` and a `dividend_yield` for every fund (D26, D27) *(A `tax.dividend_yield` table with a `default`, like the half-spreads. Yields are each fund's average distributions since launch, from Yahoo, 2026-12-11.)*
+- [x] Track an average-cost basis per fund, batched `(n_runs, n_assets)`. Buys add to the basis, and sells remove the average cost and realize a gain or loss.
+- [x] Dividend drag in taxable accounts: monthly `yield × dividend_rate / 12`, applied to the returns before the engine *(Multiplicative, so a wiped-out fund stays at 0 and real mode commutes with it. Daily paths and rolling drawdowns spread it over each step's days: `dividend_decay`.)*
+- [x] Each year's realized gains, net of the loss carryforward, are taxed on the anniversary and paid by selling through the D23 path. The gain from that sale is taxed the next year. *(Netted against that step's contribution or added to its withdrawal; one `rule.apply` per step. Capped at 99% of the portfolio, the rest stays owed.)*
+- [x] Real mode: deflate the basis each month (D28) *(Also the realized gains, losses carried forward and unpaid tax. Real mode therefore passes CPI to the engine whenever there is a tax plan: `step_inflation`.)*
+- [x] Final liquidation: report value before and after tax on the remaining unrealized gains
+- [x] Withdrawals (Phase 11) realize gains in taxable accounts too
 
 ### 13b. UI
-- [ ] "Your plan": account type. Data and assumptions page: tax rates and per-fund dividend yields.
-- [ ] Results: after-tax final value, taxes paid, and tax drag (%/yr). The takeaway compares how much tax each rule triggers (selling rules vs. `buy_only`).
-- [ ] Glossary: "Cost basis", "Realized gain", "Tax drag", "Taxable vs. tax-deferred"
+- [x] "Your plan": account type. Data and assumptions page: tax rates and per-fund dividend yields.
+- [x] Results: after-tax final value, taxes paid, and tax drag (%/yr). *(Tax drag = the same run's IRR with no tax minus the after-tax IRR, so each taxable run is simulated twice.)* The takeaway compares how much tax each rule triggers (selling rules vs. `buy_only`).
+- [x] Glossary: "Cost basis", "Realized gain", "Tax drag", "Taxable vs. tax-deferred"
 
 ### 13c. Tests
-- [ ] `tax_deferred` reproduces the current results exactly
-- [ ] `none` and `buy_only` (no sells while accumulating) pay only dividend tax
-- [ ] Hand-checked average-cost example: basis and realized gain after a buy-buy-sell sequence
-- [ ] A loss is carried forward and offsets the next year's gain
-- [ ] The liquidation tax equals the rate × max(0, unrealized gain − carryforward)
-- [ ] Real mode: zero real gain still pays tax on the nominal gain
-- [ ] Benchmark within budget
+- [x] `tax_deferred` reproduces the current results exactly *(Also checked against a snapshot of real-data results taken before the change: 170 frames, all bit-identical. A taxable account at 0% rates is bit-identical too.)*
+- [x] `none` and `buy_only` (no sells while accumulating) pay only dividend tax
+- [x] Hand-checked average-cost example: basis and realized gain after a buy-buy-sell sequence *(Plus an independent share-by-share simulation in plain Python that matches the engine.)*
+- [x] A loss is carried forward and offsets the next year's gain
+- [x] The liquidation tax equals the rate × max(0, unrealized gain − carryforward)
+- [x] Real mode: zero real gain still pays tax on the nominal gain
+- [x] Benchmark within budget
 
 **Gate 13:** run `pytest` and the benchmark, report after-tax rule rankings in a taxable account, wait for go-ahead.
+
+- [x] Gate 13 run (2026-12-11): 984 offline + 25 network tests pass. Five multi-fund mixes, 20-year windows, default rates (15%/15%), $1,000 plus $100 a month: the best rule by median multiple is the same before and after tax in every mix, and only neighbours swap. UPRO/TMF 55/45: hybrid 5.35× → 4.45×, yearly calendar 4.70× → 3.97×, buy-only 3.78× → 3.33×. Median tax drag is 0.87–1.66%/yr; sellers pay more (UPRO/TMF monthly calendar 1.66%, buy-only 1.12%). With a lump sum and no contributions, not selling moves up: in VTI/VXUS/AVUV/BND `none` / `buy_only` go from 3rd to tied 1st. The 4% rule on 100% VOO lasts in 83.4% of windows (88.9% without tax).
 
 ---
 

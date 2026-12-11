@@ -53,7 +53,8 @@ def single_run(
 ) -> str:
     """sums: rule name -> summary dict with final_value, contributed, multiple, irr,
     max_drawdown, peak_leverage and trough (date of the deepest drawdown). With a withdrawal
-    phase they also hold success, years_lasted, lowest_value, total_withdrawn and depleted_at.
+    phase they also hold success, years_lasted, lowest_value, total_withdrawn and depleted_at, and
+    in a taxable account taxes_paid, dividend_tax, gains_tax, final_tax, final_after_tax and tax_drag.
 
     inflation: cumulative CPI change over the run, given in real mode only.
     withdraw: the plan's withdrawals in words (`glossary.withdraw_phrase`), given with a withdrawal phase.
@@ -62,7 +63,7 @@ def single_run(
         text = _single_run_withdraw(variant, start, end, sums, withdraw)
     else:
         text = _single_run(variant, start, end, sums, target_leverage)
-    text += costs_note_single(sums)
+    text += costs_note_single(sums) + tax_note_single(sums)
     if inflation is not None:
         text += real_note_single(start, inflation)
     return text
@@ -193,10 +194,73 @@ def costs_note_rolling(results: pd.DataFrame) -> str:
     return text + "."
 
 
+def _points(x: float) -> str:
+    """A yearly return difference: '0.42%'."""
+    return f"{x:.2%}"
+
+
+def tax_note_single(sums: dict[str, dict]) -> str:
+    """Tax sentences for one run in a taxable account: which rule paid the most on the way, and where
+    everyone stands after cashing out. Empty in a tax-deferred account."""
+    rows = pd.DataFrame(sums).T
+    if "taxes_paid" not in rows:
+        return ""
+    num = lambda c: rows[c].astype(float)  # noqa: E731
+    paid, gains, net, drag = num("taxes_paid"), num("gains_tax"), num("final_after_tax"), num("tax_drag")
+    if len(rows) == 1 or np.allclose(paid, paid.iloc[0]) and np.allclose(net, net.iloc[0]):
+        split = (f" ({money(num('dividend_tax').iloc[0])} on dividends, {money(gains.iloc[0])} on gains from selling)"
+                 if gains.iloc[0] >= 0.5 else " on dividends")
+        text = f" Taxes took {money(paid.iloc[0])}{split} along the way"
+        if net.iloc[0] > 0:
+            text += f"; selling everything at the end would cost {money(num('final_tax').iloc[0])} more and leave {money(net.iloc[0])}"
+        if np.isfinite(drag.iloc[0]):
+            text += f". In all, taxes lowered the IRR by {_points(drag.iloc[0])} a year"
+        return text + "."
+    if gains.max() < 0.5:
+        text = (f" No rule owed tax on sales before the end, so the only tax along the way was on dividends: "
+                f"{money(paid.min())} to {money(paid.max())}.")
+    else:
+        most, least = gains.idxmax(), paid.idxmin()
+        text = (f" {rule_label(most)} triggered the most tax on sales, {money(gains[most])}, and paid "
+                f"{money(paid[most])} of tax along the way.")
+        free = list(rows.index[gains < 0.5])
+        if free:
+            text += f" {_rules_list(free)} paid tax only on dividends."
+        elif least != most:
+            text += f" {rule_label(least)} paid the least, {money(paid[least])}."
+    if net.max() > 0:
+        best = net.idxmax()
+        text += f" After selling everything and paying the tax, {rule_label(best)} ended highest, at {money(net[best])}"
+        text += "." if not drag.notna().any() else f"; taxes cost {_span(drag, _points)} a year of IRR, depending on the rule."
+    return text
+
+
+def _span(x: pd.Series, fmt) -> str:
+    """'0.3%' or '0.3% to 0.6%'."""
+    lo, hi = fmt(x.min()), fmt(x.max())
+    return lo if lo == hi else f"{lo} to {hi}"
+
+
+def tax_note_rolling(results: pd.DataFrame) -> str:
+    """Tax sentence across windows: which combination lost the most IRR to taxes, and which the least."""
+    if "tax_drag" not in results:
+        return ""
+    drag = results.groupby(["variant", "rule"], sort=False)["tax_drag"].median().dropna()
+    if not len(drag):
+        return ""
+    most, least = drag.idxmax(), drag.idxmin()
+    if most == least or _points(drag[most]) == _points(drag[least]):
+        return f" Taxes cost a median {_points(drag[most])} a year of IRR."
+    return (f" Taxes cost {_combo(*most)} the most (a median {_points(drag[most])} a year of IRR) and "
+            f"{_combo(*least)} the least ({_points(drag[least])}).")
+
+
 def rolling(results: pd.DataFrame, window_years: int) -> str:
     """results: one row per (variant, rule, start) with a `multiple` column, plus `inflation`
-    (cumulative CPI change per window) in real mode."""
-    g = results.groupby(["variant", "rule"], sort=False)["multiple"]
+    (cumulative CPI change per window) in real mode. In a taxable account outcomes are compared
+    after tax (`multiple_after_tax`)."""
+    taxed = "multiple_after_tax" in results
+    g = results.groupby(["variant", "rule"], sort=False)["multiple_after_tax" if taxed else "multiple"]
     med, p5 = g.median(), g.quantile(0.05)
     counts = results.groupby("variant")["start"].nunique() if "start" in results else g.size()
     lo, hi = int(counts.min()), int(counts.max())
@@ -205,7 +269,8 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     withdraws = "success" in results
     text = (f"Across {starts} start months per portfolio, {_combo(bv, br)} had the best median "
             f"{window_years}-year outcome: {med.max():.2f}× what you put in"
-            + (" left at the end, after withdrawals." if withdraws else "."))
+            + (f" left at the end, after withdrawals{' and taxes' if taxed else ''}." if withdraws
+               else ", after selling everything and paying the taxes." if taxed else "."))
     if (bv, br) == (sv, sr):
         text += f" It also held up best in the worst 5% of windows, at {p5.max():.2f}×."
     else:
@@ -214,7 +279,7 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     text += f" The weakest bad case was {_combo(*worst)}, at {p5.min():.2f}×."
     if withdraws:  # whether the money lasted matters more than what was left
         text = withdraw_note_rolling(results).strip() + " " + text
-    text += costs_note_rolling(results)
+    text += costs_note_rolling(results) + tax_note_rolling(results)
     if "inflation" in results:  # real mode: one inflation figure per start month
         per_start = results.drop_duplicates("start")["inflation"] if "start" in results else results["inflation"]
         text += real_note_rolling(per_start, window_years)

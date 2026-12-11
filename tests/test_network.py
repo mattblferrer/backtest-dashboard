@@ -427,3 +427,70 @@ def test_contribution_day_pages_run_without_errors():
     at.date_input(key="start").set_value(dt.date(1972, 5, 20)).run()
     ok(at, "what if, withdrawals on day 10")
     assert "Years lasted" in day_table(at)
+
+
+def test_taxable_account_pages_run_without_errors():
+    """Headless run in a taxable account: after-tax columns and takeaways on every page, and the Data page's inputs."""
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def control(at, key):
+        return next(w for w in at.get("segmented_control") if w.key == key)
+
+    def html(at):
+        return " ".join(h.value for h in at.get("html"))
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    ok(at, "default page")
+    assert at.session_state["account"] == "tax_deferred" and "After-tax" not in html(at)
+    assert any("tax-deferred account (no taxes)" in c.value for c in at.caption)
+
+    at.switch_page("ui/page_portfolios.py").run()
+    next(b for b in at.button if b.label == "New").click().run()
+    at.selectbox(key="add_fund").set_value("UPRO").run()
+    at.selectbox(key="add_fund").set_value("TMF").run()
+    at.number_input(key="w::new portfolio::UPRO").set_value(55.0).run()
+    at.number_input(key="w::new portfolio::TMF").set_value(45.0).run()
+    at.switch_page("ui/page_what_if.py").run()
+    at.selectbox(key="single_variant").set_value("new portfolio").run()
+    control(at, "account").set_value("taxable").run()
+    ok(at, "taxable, what if")
+    for label in ["After-tax final value", "Tax drag", "Taxes paid", "Tax to cash out"]:
+        assert label in html(at), label
+    assert "triggered the most tax on sales" in html(at)
+    assert any("in a taxable account" in c.value for c in at.caption)
+    control(at, "dollars").set_value("real").run()
+    ok(at, "taxable, real")
+    for path in ["ui/page_start_dates.py", "ui/page_leverage.py", "ui/page_last.py", "ui/page_data.py"]:
+        at.switch_page(path).run()
+        ok(at, f"taxable, {path}")
+        assert at.session_state["account"] == "taxable", path
+
+    before = at.session_state["div_yield::VOO"]
+    at.number_input(key="tax_gains").set_value(25.0).run()
+    ok(at, "gains rate edited")
+    assert any("These apply now" in c.value for c in at.caption)
+    at.switch_page("ui/page_start_dates.py").run()
+    ok(at, "start dates after the edit")
+    assert at.session_state["tax_gains"] == 25.0 and at.session_state["div_yield::VOO"] == before
+    assert "after selling everything and paying the taxes" in html(at)
+    assert at.multiselect(key="roll_metrics_tax").value[0] == "multiple_after_tax"
+    at.switch_page("ui/page_data.py").run()
+    at.button(key="reset_taxes").click().run()
+    ok(at, "taxes reset")
+    assert at.session_state["tax_gains"] == 15.0
+
+    at.switch_page("ui/page_last.py").run()
+    next(b for b in at.button if b.label == "Turn on withdrawals").click().run()
+    ok(at, "will it last, taxable")
+    at.number_input(key="plan_initial").set_value(100_000).run()
+    for path in ["ui/page_what_if.py", "ui/page_start_dates.py"]:
+        at.switch_page(path).run()
+        ok(at, f"withdrawing, taxable, {path}")
+    control(at, "account").set_value("tax_deferred").run()
+    ok(at, "back to tax-deferred")
+    assert "after selling everything" not in html(at)

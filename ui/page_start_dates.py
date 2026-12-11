@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from bt import charts, glossary, narrative
-from bt.rolling import percentile_table
+from bt.rolling import TAX_METRICS, percentile_table
 from ui import state as S
 
 S.page_header(
@@ -58,9 +58,13 @@ default_metrics = ["multiple", "irr", "max_drawdown", "peak_leverage", "costs_pa
 if S.withdrawing():
     metric_choices = ["success", "years_lasted", "total_withdrawn", "lowest_value", "retire_value"] + metric_choices
     default_metrics = ["success", "years_lasted", "final_value", "total_withdrawn", "max_drawdown"]
+if S.taxable():  # after-tax outcomes first
+    metric_choices = TAX_METRICS + metric_choices
+    default_metrics = [{"multiple": "multiple_after_tax", "irr": "irr_after_tax", "final_value": "final_after_tax",
+                        "peak_leverage": "tax_drag", "costs_paid": "taxes_paid"}.get(m, m) for m in default_metrics]
 metrics = st.multiselect("Metrics", metric_choices, default=default_metrics,
                          format_func=lambda m: glossary.metric(m, real).label,
-                         key="roll_metrics_wd" if S.withdrawing() else "roll_metrics")
+                         key="roll_metrics" + ("_wd" if S.withdrawing() else "") + ("_tax" if S.taxable() else ""))
 if metrics:
     tab = percentile_table(shown, metrics)
     tab.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in tab.index], names=["Portfolio", "Rule"])
@@ -85,8 +89,9 @@ if metrics:
 
 _, c2 = st.columns([4, 1])
 box_log = c2.toggle("Log scale", value=True, key="box_log", help=glossary.TERMS["log_scale"].help)
-st.plotly_chart(charts.multiple_box(shown, order, log=box_log, real=real), width="stretch")
-st.plotly_chart(charts.median_vs_p5_scatter(shown, order, real=real), width="stretch")
+outcome = "multiple_after_tax" if S.taxable() else "multiple"
+st.plotly_chart(charts.multiple_box(shown, order, log=box_log, real=real, metric_key=outcome), width="stretch")
+st.plotly_chart(charts.median_vs_p5_scatter(shown, order, outcome, real=real), width="stretch")
 
 st.subheader("Windows per portfolio")
 ov = overlap.copy()

@@ -35,6 +35,12 @@ each month's step is its calendar month-end. `MarketData.for_day(N)` gives the s
 each month's step on the first trading day on or after day N, labelled by that date; its
 "monthly" returns compound the daily returns between consecutive steps. The whole step moves
 (returns, then contribution or withdrawal, then trades), so the engine runs unchanged.
+
+Taxes (optional, decisions D26-D28; see `bt.tax`): in a taxable account dividend tax is a monthly
+drag on returns, and on each anniversary the tax on the year's realized gains comes out of that
+step's cash (contribution minus tax, or withdrawal plus tax), so the rule sells for it when the cash
+turns negative. Like costs, taxes lower holdings and NAV and aren't an investor cash flow. With no
+tax (a tax-deferred account) the step is skipped, so results are bit-identical.
 """
 from __future__ import annotations
 
@@ -47,6 +53,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from bt.data import SplicedSeries, month_end_label, monthly_inflation
 from bt.rules import Rule, StepContext
+from bt.tax import FundTaxes, TaxPlan, TaxState
 
 TOL = 1e-9
 WITHDRAW_STRATEGIES = ("fixed_rate", "percent_of_value")
@@ -567,6 +574,12 @@ class RunResult:
     withdraw_start: int | None = None  # first withdrawal step (None without withdrawals)
     depleted_step: np.ndarray | None = None  # (n_runs,) step at which the run ran out, -1 if it never did
     retire_value: np.ndarray | None = None  # (n_runs,) value at the first withdrawal step, before it is taken
+    # Taxable accounts only (None in a tax-deferred account):
+    dividend_tax: np.ndarray | None = None  # (n_runs, n+1) dividend tax paid over each step's month
+    gains_tax: np.ndarray | None = None  # (n_runs, n+1) tax on realized gains, paid on anniversaries
+    final_tax: np.ndarray | None = None  # (n_runs,) tax due if everything is sold at the end
+    basis: np.ndarray | None = None  # (n_runs, k) cost basis at the end
+    dividend_drag: np.ndarray | None = None  # (k,) monthly dividend-tax drag, for daily paths
 
     @property
     def n_months(self) -> int:
@@ -575,6 +588,20 @@ class RunResult:
     @property
     def withdraws(self) -> bool:
         return self.withdrawn is not None
+
+    @property
+    def taxable(self) -> bool:
+        return self.final_tax is not None
+
+    @property
+    def taxes(self) -> np.ndarray:
+        """(n_runs, n+1) taxes paid at each step (0 in a tax-deferred account); excludes the final bill."""
+        return self.dividend_tax + self.gains_tax if self.taxable else np.zeros_like(self.value)
+
+    @property
+    def after_tax_value(self) -> np.ndarray:
+        """(n_runs,) final value left after selling everything and paying the tax due."""
+        return self.value[:, -1] - self.final_tax if self.taxable else self.value[:, -1]
 
     @property
     def depleted(self) -> np.ndarray:
@@ -637,6 +664,7 @@ class RunResult:
                 "gross_leverage": self.gross[run],
                 "costs_paid": self.cumulative_costs[run],
                 **({"withdrawn": np.cumsum(self.withdrawn[run])} if self.withdraws else {}),
+                **({"taxes_paid": np.cumsum(self.taxes[run])} if self.taxable else {}),
             },
             index=idx,
         )
@@ -666,6 +694,7 @@ def simulate(
     inflation: np.ndarray | None = None,
     real: bool = False,
     withdraw_rate: np.ndarray | float | None = None,
+    tax: FundTaxes | None = None,
 ) -> RunResult:
     """Simulate one or many runs. `returns` is (n_months, k) or (n_runs, n_months, k).
 
@@ -676,6 +705,8 @@ def simulate(
                  None means no inflation.
       real:      the returns are CPI-deflated (start-date dollars).
       withdraw_rate: per-run override of schedule.withdraw_rate, shape (n_runs,) or scalar.
+    tax: a taxable account's rates for these funds (`TaxPlan.for_funds`), or None for no tax. With
+      real=True it needs `inflation` too, because tax is on nominal gains.
     """
     R = np.asarray(returns, dtype=float)
     if R.ndim == 2:
@@ -694,6 +725,15 @@ def simulate(
             raise ValueError("costs must be k rates per dollar traded, each in [0, 1)")
         if not rate.any():
             rate = None  # free trading: skip the cost step so results are bit-identical
+    taxes = None
+    if tax is not None:
+        if tax.drag.shape != (k,):
+            raise ValueError("tax must hold one entry per fund")
+        if real and inflation is None:
+            raise ValueError("taxes in real dollars need inflation: gains are taxed in nominal dollars")
+        taxes = TaxState(tax, n_runs, n, rate, inflation if real else None)
+        if tax.drag.any():
+            R = (1.0 + R) * (1.0 - tax.drag) - 1.0  # dividend tax, before everything else
     contrib = schedule.amounts(n)
     s = schedule.withdraw_start(n)  # first withdrawal step; n when there are no withdrawals
     withdrawing = s < n
@@ -739,6 +779,8 @@ def simulate(
         if rate is not None:
             h, paid[:, 0] = apply_costs(h, np.full(n_runs, cash0), rate)
         units = np.full(n_runs, cash0)  # NAV starts at 1
+    if taxes is not None:
+        taxes.buy(h)
     total_in = cash0
     holdings[:, 0], value[:, 0], nav[:, 0], units_hist[:, 0], contributed[0] = h, h.sum(1), 1.0, units, total_in
     if keep_trades:
@@ -752,15 +794,26 @@ def simulate(
                 nav[:, t] = np.where(wd.live, pre / units, nav[:, t - 1])  # frozen once a run is out
         else:
             nav[:, t] = pre / units
+        bill = None
+        if taxes is not None:
+            taxes.month(t, h)
+            if t < n:
+                bill = taxes.bill(t, pre if rate is None else h @ (1.0 - rate))
         if t < s:
             c = contrib[t]
             cash = np.full(n_runs, c)
+            if bill is not None:
+                cash = cash - bill
             tr = rule.apply(h, targets, cash, StepContext(step=t))
             if check:
                 _check_trades(tr, h, cash, rule)
             sold[:, t] = np.maximum(-tr, 0.0).sum(axis=1)
+            if bill is not None:  # sales that only raise cash for a tax bill aren't rebalancing
+                sold[:, t] = np.where(cash < 0, np.maximum(tr, 0.0).sum(axis=1), sold[:, t])
             if rate is not None:
-                tr, paid[:, t] = apply_costs(tr, cash, rate)
+                tr, paid[:, t] = apply_costs(tr, cash, rate, h)
+            if taxes is not None:
+                taxes.trade(h, tr)
             h = h + tr
             h[np.abs(h) < 1e-9] = 0.0  # tidy float noise from full rebalances
             units = units + c / nav[:, t]
@@ -768,7 +821,11 @@ def simulate(
             if keep_trades:
                 trades_hist[:, t] = tr
         elif t < n:
-            h, units, tr, paid[:, t], sold[:, t] = wd.step(t, h, pre, units, nav[:, t], targets, rule, rate, check)
+            held = h
+            h, units, tr, paid[:, t], sold[:, t] = wd.step(t, h, pre, units, nav[:, t], targets, rule, rate, check,
+                                                           bill)
+            if taxes is not None:
+                taxes.trade(held, tr)
             if keep_trades:
                 trades_hist[:, t] = tr
         holdings[:, t], value[:, t], units_hist[:, t], contributed[t] = h, h.sum(axis=1), units, total_in
@@ -802,6 +859,9 @@ def simulate(
         withdraw_start=None if wd is None else s,
         depleted_step=None if wd is None else wd.depleted_step,
         retire_value=None if wd is None else wd.retire_value,
+        **({} if taxes is None else dict(
+            dividend_tax=taxes.dividend_tax, gains_tax=taxes.gains_tax, final_tax=taxes.final_tax(h),
+            basis=taxes.basis, dividend_drag=tax.drag)),
     )
 
 
@@ -825,18 +885,26 @@ class _Withdrawals:
             self.retire_value = pre.copy()
         return np.where(self.live, self.base * self.factor[:, t], 0.0)
 
-    def step(self, t, h, pre, units, nav_t, targets, rule, rate, check):
-        """One withdrawal step. Returns (holdings, units, executed trades, costs, rebalancing sales)."""
+    def step(self, t, h, pre, units, nav_t, targets, rule, rate, check, bill=None):
+        """One withdrawal step. Returns (holdings, units, executed trades, costs, rebalancing sales).
+
+        bill: (n_runs,) tax due now (less than the cash the run could raise). It is paid first, and the
+        sales raise it on top of the withdrawal.
+        """
         w = self.amount(t, pre)
         liquid = pre if rate is None else h @ (1.0 - rate)
+        if bill is not None:
+            liquid = liquid - bill  # what's left for the withdrawal
         # Runs out now: the withdrawal takes whatever is left. "Left" allows for float dust, so a
         # withdrawal that would leave less than a millionth of a dollar empties the run cleanly.
         out = self.live & (w >= liquid - (1e-6 + 1e-12 * pre))
         cash = -np.where(out, 0.0, w)
+        if bill is not None:
+            cash = cash - np.where(out, 0.0, bill)
         tr = rule.apply(h, targets, cash, StepContext(step=t))
         if check:
             _check_trades(tr, h, cash, rule)
-        sold = np.maximum(tr, 0.0).sum(axis=1)  # sales beyond the withdrawal = the rule's purchases
+        sold = np.maximum(tr, 0.0).sum(axis=1)  # sales beyond the withdrawal (and tax) = the rule's purchases
         paid = np.zeros(len(h))
         if rate is not None:
             tr, paid = apply_costs(tr, cash, rate, h)
@@ -881,6 +949,7 @@ def run_single(
     *,
     real: bool = False,
     costs: dict[str, float] | None = None,
+    tax: TaxPlan | None = None,
     **kwargs,
 ) -> RunResult:
     """Simulate one portfolio from `start` for `years` years.
@@ -890,15 +959,17 @@ def run_single(
     years is the whole run: with withdrawals, the accumulation years plus `schedule.withdraw_years`.
     real=True runs on CPI-deflated returns (results in start-date dollars).
     costs: fund -> cost per dollar traded (see `cost_rates`); missing funds trade free.
+    tax: a taxable account's tax plan (see `bt.tax.tax_plan`), or None for a tax-deferred account.
     """
     market = market.for_mode(real)
     funds, targets = normalize_targets(weights)
     n = int(round(years * 12))
     R = market.window(funds, start, n)
     start = market.step_label([start])[0]
-    infl = withdrawal_inflation(market, schedule, [start], n)
+    infl = step_inflation(market, schedule, [start], n, tax)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
-                   costs=cost_vector(costs, funds), inflation=infl, real=market.is_real, **kwargs)
+                   costs=cost_vector(costs, funds), inflation=infl, real=market.is_real,
+                   tax=fund_taxes(tax, funds), **kwargs)
     res.real = market.is_real
     res.step_day = market.step_day
     i = market.monthly.index.get_loc(start)
@@ -906,27 +977,42 @@ def run_single(
     return res
 
 
-def withdrawal_inflation(market: MarketData, schedule: ContributionSchedule, starts, n_months: int):
-    """CPI changes a withdrawal plan needs ((n_starts, n_months)), or None when it needs none.
+def fund_taxes(tax: TaxPlan | None, funds: list[str]) -> FundTaxes | None:
+    """A tax plan's rates in `funds` order, or None for a tax-deferred account."""
+    return None if tax is None else tax.for_funds(funds)
 
-    fixed_rate amounts rise with CPI, and real mode restates amounts in start-date dollars;
-    both need CPI. percent_of_value in nominal dollars doesn't.
+
+def step_inflation(market: MarketData, schedule: ContributionSchedule, starts, n_months: int,
+                   tax: TaxPlan | None = None):
+    """CPI changes the engine needs for a plan ((n_starts, n_months)), or None when it needs none.
+
+    Withdrawals: fixed_rate amounts rise with CPI, and real mode restates amounts in start-date
+    dollars; percent_of_value in nominal dollars needs none. Taxes: real mode needs CPI, because
+    tax is on nominal gains.
     """
-    if not schedule.withdraws:
-        return None
-    if schedule.withdraw_strategy == "percent_of_value" and not market.is_real:
+    withdrawals = schedule.withdraws and (schedule.withdraw_strategy == "fixed_rate" or market.is_real)
+    if not withdrawals and not (tax is not None and market.is_real):
         return None
     if market.inflation is None:
         raise ValueError("withdrawals raised with inflation need CPI data, and none is loaded")
     return market.inflation_windows(starts, n_months)
 
 
+def dividend_decay(labels: pd.DatetimeIndex, drag: np.ndarray) -> np.ndarray:
+    """(n_days, k) factor that spreads each step's dividend-tax drag evenly (geometrically) over its days:
+    (1 - drag) ^ (days so far / days in the span). `labels` are the days' steps (`MarketData.span_labels`)."""
+    s = pd.Series(1.0, index=range(len(labels)))
+    by = s.groupby(np.asarray(labels))
+    share = (by.cumsum() / by.transform("size")).to_numpy()
+    return (1.0 - np.asarray(drag)) ** share[:, None]
+
+
 def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFrame:
     """Daily portfolio value and NAV for a single run (holdings fixed between steps).
 
     The value on each step's trading day (a month's last one by default) equals the engine's pre-trade
-    value for that step. Uses the result's contribution day, and the deflated daily returns if the
-    result is in real dollars.
+    value for that step. Uses the result's contribution day, the deflated daily returns if the
+    result is in real dollars, and in a taxable account the dividend tax spread over each span's days.
     """
     if result.dates is None:
         raise ValueError("daily_path needs a result from run_single (dates attached)")
@@ -937,6 +1023,8 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     label = market.span_labels(d.index)
     step = pd.Index(dates).get_indexer(label)  # step t covers the days labelled dates[t]
     growth = (1.0 + d).groupby(label).cumprod().to_numpy()
+    if result.dividend_drag is not None:
+        growth = growth * dividend_decay(label, result.dividend_drag)
     h_prev = result.holdings[run][step - 1]  # holdings after the previous step's trades
     value = (h_prev * growth).sum(axis=1)
     units = result.units[run][step - 1]

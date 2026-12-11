@@ -1,5 +1,6 @@
 """Offline tests for chart builders and labels (figures build, colors are stable)."""
 import numpy as np
+import pandas as pd
 import pytest
 
 from bt import charts
@@ -151,3 +152,14 @@ def test_withdrawal_figures_build(market):
     one = run_single(market, PORTS["lev"], "2004-01-31", 3, sched, BuyOnly())
     v = charts.value_chart({"buy_only": one.frame()}, log=True, withdraw_start=one.dates[one.withdraw_start])
     assert len(v.layout.shapes) == 1 and v.layout.annotations[0].text == "withdrawals begin"
+
+
+def test_outcome_charts_can_show_after_tax_multiples():
+    df = pd.DataFrame({"variant": ["a", "a"], "rule": ["none", "buy_only"], "multiple": [2.0, 3.0],
+                       "multiple_after_tax": [1.8, 2.5]})
+    box = charts.multiple_box(df, ["a"], metric_key="multiple_after_tax")
+    assert [float(t.y.iloc[0] if hasattr(t.y, "iloc") else t.y[0]) for t in box.data] == [1.8, 2.5]
+    assert "After-tax final value" in box.layout.title.text
+    sc = charts.median_vs_p5_scatter(df, ["a"], "multiple_after_tax")
+    assert "after-tax final value ÷ contributed" in sc.layout.xaxis.title.text
+    assert "final value ÷ contributed" in charts.median_vs_p5_scatter(df, ["a"]).layout.xaxis.title.text

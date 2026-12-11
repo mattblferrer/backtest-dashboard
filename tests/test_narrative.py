@@ -214,3 +214,53 @@ def test_costs_note_when_the_money_ran_out():
     s = with_costs(summary(1.0, -0.5, 1.0), 12.0, 0.0)
     s["final_value"], s["cost_share"] = 0.0, float("nan")
     assert narrative.costs_note_single({"none": s}) == " Trading costs came to $12."
+
+
+# ---------------------------------------------------------------------------
+# Taxes (Phase 13)
+# ---------------------------------------------------------------------------
+def _taxed(dividend, gains, final_tax, net, drag):
+    return dict(taxes_paid=dividend + gains, dividend_tax=dividend, gains_tax=gains, final_tax=final_tax,
+                final_after_tax=net, tax_drag=drag)
+
+
+def test_tax_note_compares_selling_rules_with_buy_only():
+    text = narrative.tax_note_single({
+        "calendar_monthly": _taxed(1_000.0, 9_000.0, 5_000.0, 190_000.0, 0.0062),
+        "buy_only": _taxed(1_100.0, 0.0, 12_000.0, 205_000.0, 0.0031),
+        "none": _taxed(1_200.0, 0.0, 13_000.0, 200_000.0, 0.0035),
+    })
+    assert "Calendar (monthly) triggered the most tax on sales, $9,000, and paid $10,000" in text
+    assert "Buy-only and None paid tax only on dividends." in text
+    assert "Buy-only ended highest, at $205,000; taxes cost 0.31% to 0.62% a year of IRR" in text
+
+
+def test_tax_note_when_nothing_is_sold_or_one_rule():
+    sold = {"buy_only": _taxed(1_100.0, 0.0, 12_000.0, 205_000.0, 0.0031),
+            "none": _taxed(1_200.0, 0.0, 13_000.0, 200_000.0, 0.0035)}
+    assert "No rule owed tax on sales" in narrative.tax_note_single(sold)
+    one = narrative.tax_note_single({"any rule": _taxed(1_100.0, 0.0, 12_000.0, 205_000.0, 0.0031)})
+    assert one == (" Taxes took $1,100 on dividends along the way; selling everything at the end would cost $12,000 "
+                   "more and leave $205,000. In all, taxes lowered the IRR by 0.31% a year.")
+    gains = narrative.tax_note_single({"hybrid_k1.5": _taxed(1_100.0, 400.0, 0.0, 0.0, np.nan)})
+    assert gains == " Taxes took $1,500 ($1,100 on dividends, $400 on gains from selling) along the way."
+
+
+def test_no_tax_note_in_a_tax_deferred_account():
+    assert narrative.tax_note_single({"none": dict(final_value=1.0)}) == ""
+    assert narrative.tax_note_rolling(pd.DataFrame({"variant": ["a"], "rule": ["none"]})) == ""
+
+
+def test_rolling_compares_after_tax_in_a_taxable_account():
+    df = pd.DataFrame({
+        "variant": ["m"] * 4, "rule": ["calendar_yearly"] * 2 + ["buy_only"] * 2,
+        "start": pd.to_datetime(["2000-01-31", "2000-02-29"] * 2),
+        "multiple": [3.0, 3.2, 2.9, 3.1], "multiple_after_tax": [2.5, 2.6, 2.7, 2.8],
+        "tax_drag": [0.008, 0.009, 0.004, 0.005],
+    })
+    text = narrative.rolling(df, 20)
+    assert "m with Buy-only had the best median 20-year outcome: 2.75× what you put in, after selling everything" in text
+    assert "Taxes cost m with Calendar (yearly) the most (a median 0.85% a year of IRR)" in text
+    untaxed = narrative.rolling(df.drop(columns=["multiple_after_tax", "tax_drag"]), 20)
+    assert "m with Calendar (yearly) had the best median 20-year outcome: 3.10× what you put in." in untaxed
+    assert "Taxes" not in untaxed

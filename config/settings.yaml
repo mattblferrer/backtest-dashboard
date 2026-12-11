@@ -196,6 +196,46 @@ costs:
     SQQQ: 3
 
 # ---------------------------------------------------------------------------
+# Taxes (decisions D26-D28)
+#   account: tax_deferred (no tax: 401(k), IRA and the like) or taxable.
+#   Taxable: dividends are taxed at `dividend_rate` every month, as a drag of
+#   dividend_yield x dividend_rate / 12. Gains realized by selling (average cost) are taxed at
+#   `capital_gains_rate` on each anniversary; net losses carry forward. Cashing out at the end
+#   taxes the remaining gains.
+#   dividend_yield: yearly distributions / price, constant over time and also used in proxy
+#   periods. Each fund's average since launch (Yahoo distributions, 2026-12-11), rounded to 0.1%.
+#   `default` applies to any fund not listed.
+# ---------------------------------------------------------------------------
+tax:
+  account: tax_deferred
+  dividend_rate: 0.15
+  capital_gains_rate: 0.15
+  dividend_yield:
+    default: 0.02
+    VOO: 0.018
+    QQQ: 0.006
+    QQQM: 0.006
+    VTI: 0.017
+    AVUV: 0.016
+    AVDV: 0.029
+    VYMI: 0.040
+    VT: 0.021
+    VXUS: 0.029
+    VEA: 0.030
+    VWO: 0.026
+    BND: 0.032
+    TLT: 0.034
+    TQQQ: 0.003
+    SSO: 0.010
+    UPRO: 0.004
+    QLD: 0.007
+    TMF: 0.022
+    SH: 0.020
+    SPXU: 0.015
+    PSQ: 0.017
+    SQQQ: 0.017
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 cache:

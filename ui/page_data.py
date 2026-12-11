@@ -8,7 +8,7 @@ from ui import state as S
 S.page_header(
     "Data and assumptions",
     "Where the price history comes from, the cost assumptions behind the simulated leveraged and inverse "
-    "fund histories, what each trade costs, and the inflation data behind real-dollar results. Changes here "
+    "fund histories, what each trade costs, tax rates, and the inflation data behind real-dollar results. Changes here "
     "apply to every page.",
 )
 
@@ -121,6 +121,54 @@ st.caption(
        "These half-spreads are starting estimates (0.5 bp for large, liquid funds and 3 bp for smaller, "
        "leveraged and inverse ones), not yet checked against live quotes.")
     + " Change the defaults under `costs` in settings.yaml."
+)
+
+st.subheader("Taxes")
+st.markdown(f'<p class="ep-subtitle">{T["account"].help}</p>', unsafe_allow_html=True)
+
+
+def reset_taxes() -> None:
+    for key in ["tax_dividend", "tax_gains"] + [f"div_yield::{f}" for f in S.FUND_ORDER]:
+        st.session_state[key] = S.PERSISTED[key]
+
+
+c1, c2, c3 = st.columns(3, vertical_alignment="bottom")
+c1.number_input("Dividend tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_dividend",
+                help="Tax on every fund's dividends, paid each month.")
+c2.number_input("Capital gains tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_gains",
+                help=f"{T['realized_gain'].help} {T['cost_basis'].help}")
+c3.button("Reset to settings.yaml", on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
+          width="stretch")
+yield_col, drag_col = "Dividend yield (%)", "Dividend tax a year"
+tax_table = pd.DataFrame([{
+    "Fund": f, "Category": S.FUND_CATEGORY[f], "Description": S.FUND_LABELS[f],
+    yield_col: float(st.session_state[f"div_yield::{f}"]),
+    drag_col: st.session_state[f"div_yield::{f}"] / 100 * st.session_state["tax_dividend"] / 100,
+} for f in order])
+edited = st.data_editor(
+    tax_table, hide_index=True, width="stretch",
+    disabled=[c for c in tax_table.columns if c != yield_col],
+    column_config={
+        yield_col: st.column_config.NumberColumn(min_value=0.0, max_value=20.0, step=0.1, format="%.2f",
+                                                 help=T["dividend_yield"].help),
+        drag_col: st.column_config.NumberColumn(format="percent",
+                                                help="Share of the fund's value lost to dividend tax every year."),
+    },
+)
+changed = False
+for f, v in zip(edited["Fund"], edited[yield_col]):
+    v = 0.0 if pd.isna(v) else float(v)
+    if v != st.session_state[f"div_yield::{f}"]:
+        st.session_state[f"div_yield::{f}"] = v
+        changed = True
+if changed:
+    st.rerun()
+st.caption(
+    ("These apply now: **Account** in Your plan is Taxable. " if S.taxable() else
+     "These aren't used now, because **Account** in Your plan is Tax-deferred. ")
+    + "Yields are each fund's average since launch, held constant over time, including the years filled by "
+    "proxies. Every dividend gets the one rate, though bond interest and leveraged or inverse funds' payouts are "
+    "usually taxed more. Change the defaults under `tax` in settings.yaml."
 )
 
 st.subheader("Spliced price history")
