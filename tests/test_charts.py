@@ -154,6 +154,36 @@ def test_withdrawal_figures_build(market):
     assert len(v.layout.shapes) == 1 and v.layout.annotations[0].text == "withdrawals begin"
 
 
+def test_fan_chart():
+    cols = ["p5", "p25", "p50", "p75", "p95"]
+    fan = pd.DataFrame(np.outer(np.linspace(1, 3, 25), [500, 800, 1000, 1500, 4000.0]), columns=cols)
+    fan["contributed"] = 1_000.0
+    fan.loc[20:, "p5"] = 0.0  # the unluckiest paths ran out
+    for log in [True, False]:
+        f = charts.fan_chart(fan, "mix", charts.SERIES[3], log=log, withdraw_start=12)
+        assert [t.name for t in f.data if t.showlegend is not False] == [
+            "Middle 90% of paths", "Middle 50% of paths", "Contributed", "Median"]
+        median = f.data[-1]
+        assert median.line.color == charts.SERIES[3]
+        order = [median.hovertemplate.index(w) for w in ("95th", "75th", "Median", "25th", "5th percentile: $%{customdata[4]")]
+        assert order == sorted(order)  # highest first
+        assert np.asarray(median.customdata)[-1, 4] == 0.0  # the hover keeps the real value
+        assert len(f.layout.shapes) == 1 and f.layout.xaxis.range == (0, 2.0)
+    f = charts.fan_chart(fan, "mix", charts.SERIES[3], log=True)
+    assert min(min(t.y) for t in f.data) == 250.0  # nothing at 0 on a log axis: half the lowest value, the bottom edge
+    assert 10 ** f.layout.yaxis.range[0] == pytest.approx(250, rel=0.1)
+    fan.loc[10:, "p5"] = 1e-3
+    f = charts.fan_chart(fan, "mix", charts.SERIES[3], log=True)
+    assert min(min(t.y) for t in f.data) == 10.0  # never below 1% of the first contribution
+    fan.loc[10:, "p5"] = 0.0
+    assert min(min(t.y) for t in charts.fan_chart(fan, "mix", charts.SERIES[3], log=False).data) == 0.0
+
+
+def test_chances_never_round_to_certainty():
+    assert [charts.fmt_chance(x) for x in (0.0, 0.001, 0.426, 0.999, 1.0, float("nan"))] == [
+        "0%", "<1%", "43%", ">99%", "100%", "-"]
+
+
 def test_outcome_charts_can_show_after_tax_multiples():
     df = pd.DataFrame({"variant": ["a", "a"], "rule": ["none", "buy_only"], "multiple": [2.0, 3.0],
                        "multiple_after_tax": [1.8, 2.5]})

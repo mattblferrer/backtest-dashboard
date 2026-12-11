@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from bt.charts import ANY_RULE, rule_label
+from bt.charts import ANY_RULE, fmt_chance, rule_label
 
 
 def money(x: float) -> str:
@@ -286,17 +286,58 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     return text
 
 
-def withdraw_note_rolling(results: pd.DataFrame) -> str:
-    """Success-rate sentence across windows (empty when the plan has no withdrawal phase)."""
+def montecarlo(results: pd.DataFrame, outcomes: pd.DataFrame, years: int, target: float) -> str:
+    """Takeaway for the 'What might happen?' page.
+
+    results: `run_montecarlo` rows (one per variant, rule and path); outcomes: `outcome_table` of them
+    for `target`. In a taxable account outcomes are after tax.
+    """
+    taxed, withdraws = "multiple_after_tax" in results, "success" in results
+    g = results.groupby(["variant", "rule"], sort=False)["multiple_after_tax" if taxed else "multiple"]
+    med, p5 = g.median(), g.quantile(0.05)
+    n = int(outcomes["paths"].iloc[0])
+    paths = f"{n:,} resampled {years}-year paths"
+    best, safe, worst = med.idxmax(), p5.idxmax(), p5.idxmin()
+    put_in = ("what you put in" + (", after withdrawals" if withdraws else "")
+              + ((" and taxes" if withdraws else ", after selling everything and paying the taxes") if taxed else ""))
+    text = withdraw_note_rolling(results, "paths").strip() + " " if withdraws else ""
+    if len(med) == 1:
+        text += f"Across {paths}, {_combo(*best)} ended with a median {med[best]:.2f}× {put_in}."
+        if p5[best] >= 0.005:  # 0.00× means the money ran out, which the success rate covers
+            text += f" One path in 20 ended below {p5[best]:.2f}×."
+    else:
+        text += f"Across {paths}, {_combo(*best)} had the best median outcome: {med[best]:.2f}× {put_in}."
+        if p5[safe] >= 0.005:
+            also = "It also" if safe == best else _combo(*safe)
+            text += (f" {also} held up best when things went badly: one path in 20 ended below {p5[safe]:.2f}×"
+                     + (f", against {p5[worst]:.2f}× for {_combo(*worst)}." if worst != safe else "."))
+    reach = outcomes["reach_target"]
+    top, low = reach.idxmax(), reach.idxmin()
+    if fmt_chance(reach[top]) == fmt_chance(reach[low]):
+        who = _combo(*top) if len(reach) == 1 else "Every combination"
+        text += f" {who} reached {money(target)} in {fmt_chance(reach[top])} of paths."
+    else:
+        text += (f" {_combo(*top)} reached {money(target)} most often, in {fmt_chance(reach[top])} of paths; "
+                 f"{_combo(*low)} least often, in {fmt_chance(reach[low])}.")
+    text += tax_note_rolling(results)
+    if "inflation" in results:
+        lo, hi = results["inflation"].quantile(0.05), results["inflation"].quantile(0.95)
+        text += (f" Amounts are in start-date dollars (inflation-adjusted): in 90% of paths, consumer prices rose "
+                 f"between {lo:.0%} and {hi:.0%}.")
+    return text
+
+
+def withdraw_note_rolling(results: pd.DataFrame, unit: str = "windows") -> str:
+    """Success-rate sentence across windows or resampled paths (empty when the plan has no withdrawal phase)."""
     if "success" not in results:
         return ""
     rate = results.groupby(["variant", "rule"], sort=False)["success"].mean()
     if (rate == 1).all():
-        return " With withdrawals, the money lasted in every window."
+        return f" With withdrawals, the money lasted in every {unit.removesuffix('s')}."
     best, worst = rate.idxmax(), rate.idxmin()
     if len(rate) == 1 or rate[best] == rate[worst]:
-        return f" With withdrawals, the money lasted in {rate[best]:.0%} of windows."
-    return (f" With withdrawals, {_combo(*best)} lasted most often ({rate[best]:.0%} of windows) and "
+        return f" With withdrawals, the money lasted in {rate[best]:.0%} of {unit}."
+    return (f" With withdrawals, {_combo(*best)} lasted most often ({rate[best]:.0%} of {unit}) and "
             f"{_combo(*worst)} least often ({rate[worst]:.0%}).")
 
 

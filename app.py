@@ -18,6 +18,7 @@ PAGES = [
     st.Page("ui/page_what_if.py", title="What if I'd started in…?", url_path="what-if", default=True),
     st.Page("ui/page_start_dates.py", title="How do all start dates compare?", url_path="start-dates"),
     st.Page("ui/page_last.py", title="Will it last?", url_path="will-it-last"),
+    st.Page("ui/page_might_happen.py", title="What might happen?", url_path="what-might-happen"),
     st.Page("ui/page_leverage.py", title="Leverage creep", url_path="leverage"),
     st.Page("ui/page_data.py", title="Data and assumptions", url_path="data"),
 ]

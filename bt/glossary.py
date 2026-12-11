@@ -60,8 +60,8 @@ METRICS: dict[str, Term] = {
     ),
     "success": Term(
         "Success rate",
-        "Share of start months in which the money never ran out: every withdrawal was paid in full to the "
-        "end of the plan.",
+        "Share of start months (or of resampled paths) in which the money never ran out: every withdrawal was "
+        "paid in full to the end of the plan.",
     ),
     "years_lasted": Term(
         "Years lasted",
@@ -112,6 +112,15 @@ METRICS: dict[str, Term] = {
         "Annual return (IRR) lost to taxes: the same run with no tax, minus the after-tax IRR. Includes the tax "
         "for selling everything at the end.",
     ),
+    "reach_target": Term(
+        "Reaches the target",
+        "Share of resampled paths whose final value is at least your target (after tax in a taxable account).",
+    ),
+    "end_below": Term(
+        "Ends below what you put in",
+        "Share of resampled paths whose final value is less than everything you contributed (after tax in a "
+        "taxable account).",
+    ),
     "vs_month_end": Term(
         "vs. month-end",
         "Final value compared with the same plan contributing at each month-end instead. The run also starts "
@@ -149,7 +158,7 @@ TERMS: dict[str, Term] = {
     ),
     "percentiles": Term(
         "p5 … p95",
-        "Percentiles across windows. p50 is the median window; p5 is the 5% mark from the bottom.",
+        "Percentiles across windows (or resampled paths). p50 is the median one; p5 is the 5% mark from the bottom.",
     ),
     "independent": Term(
         "≈ Independent",
@@ -280,6 +289,35 @@ TERMS: dict[str, Term] = {
         "Dividend yield",
         "Dividends a fund pays in a year as a share of its price. In a taxable account they are taxed every year "
         "even if you never sell.",
+    ),
+    "resampled_path": Term(
+        "Resampled path",
+        "One possible future, made by replaying random stretches of past months back to back. Every fund, and "
+        "inflation, uses the same month at the same time, so they still move together as they did.",
+    ),
+    "block_length": Term(
+        "Average stretch (months)",
+        "How many months in a row are replayed before jumping to another random month, on average. Longer "
+        "stretches keep more of how real markets crash and recover; 1 shuffles every month independently.",
+    ),
+    "history_from": Term(
+        "Use history from",
+        "Only months from this year on are replayed. Portfolios whose funds start later use what they have. A "
+        "later year gives every portfolio the same months, but fewer of them.",
+    ),
+    "fan_chart": Term(
+        "Fan chart",
+        "The spread of portfolio values across all resampled paths, month by month. The shaded bands hold the "
+        "middle 90% and 50% of paths. No single path follows the edge of a band.",
+    ),
+    "target_value": Term(
+        "Target",
+        "An amount to aim for at the end of the plan, in the dollars chosen in Your plan (nominal or start-date).",
+    ),
+    "seed": Term(
+        "Random seed",
+        "The same seed always draws the same paths, so results only change when you change something. Try "
+        "another to see how much is luck of the draw.",
     ),
     "depleted": Term(
         "Ran out",

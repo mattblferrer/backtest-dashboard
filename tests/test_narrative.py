@@ -264,3 +264,52 @@ def test_rolling_compares_after_tax_in_a_taxable_account():
     untaxed = narrative.rolling(df.drop(columns=["multiple_after_tax", "tax_drag"]), 20)
     assert "m with Calendar (yearly) had the best median 20-year outcome: 3.10× what you put in." in untaxed
     assert "Taxes" not in untaxed
+
+
+def _mc(combos, n=200, contributed=100.0, **cols):
+    """Monte Carlo rows: each combo's multiples run evenly from lo to hi over n paths."""
+    df = pd.concat(
+        pd.DataFrame(dict(variant=v, rule=r, path=range(n), multiple=np.linspace(lo, hi, n), contributed=contributed))
+        for (v, r), (lo, hi) in combos.items()
+    ).assign(**cols)
+    return df.assign(final_value=df["multiple"] * contributed)
+
+
+def test_montecarlo_takeaway_several_combinations():
+    from bt.montecarlo import outcome_table
+
+    df = _mc({("a", "buy_only"): (0.5, 5.5), ("a", "none"): (1.5, 2.5), ("b", charts.ANY_RULE): (0.2, 2.0)})
+    text = narrative.montecarlo(df, outcome_table(df, 250.0), 20, 250.0)
+    assert text == ("Across 200 resampled 20-year paths, a with Buy-only had the best median outcome: 3.00× what you "
+                    "put in. a with None held up best when things went badly: one path in 20 ended below 1.55×, "
+                    "against 0.29× for b. a with Buy-only reached $250 most often, in 60% of paths; b least often, "
+                    "in 0%.")
+
+
+def test_montecarlo_takeaway_one_combination_real_dollars():
+    from bt.montecarlo import outcome_table
+
+    df = _mc({("voo", charts.ANY_RULE): (1.0, 3.0)}).assign(inflation=np.linspace(0.2, 1.2, 200))
+    text = narrative.montecarlo(df, outcome_table(df, 50.0), 30, 50.0)
+    assert text.startswith("Across 200 resampled 30-year paths, voo ended with a median 2.00× what you put in. "
+                           "One path in 20 ended below 1.10×. voo reached $50 in 100% of paths.")
+    assert "consumer prices rose between 25% and 115%" in text
+
+
+def test_montecarlo_takeaway_with_withdrawals_and_taxes():
+    from bt.montecarlo import outcome_table
+
+    df = _mc({("a", "none"): (0.0, 5.0), ("b", "none"): (0.0, 1.0)}, contributed=100.0)
+    df["success"] = (df["path"] >= np.where(df["variant"] == "a", 20, 100)).astype(float)
+    df["multiple_after_tax"] = np.where(df["path"] >= 20, df["multiple"] * 0.9, 0.0)
+    df["final_after_tax"], df["tax_drag"] = df["multiple_after_tax"] * 100, np.where(df["variant"] == "a", 0.01, 0.02)
+    text = narrative.montecarlo(df, outcome_table(df, 1_000.0), 30, 1_000.0)
+    assert text.startswith("With withdrawals, a with None lasted most often (90% of paths) and b with None least often "
+                           "(50%). Across 200 resampled 30-year paths, a with None had the best median outcome: 2.25× "
+                           "what you put in, after withdrawals and taxes.")
+    assert "held up best" not in text  # both bad cases ran out: 0.00× says nothing
+    assert "Every combination reached $1,000 in 0% of paths." in text
+    assert "Taxes cost b with None the most (a median 2.00% a year of IRR)" in text
+    lasted = df.assign(success=1.0)
+    assert narrative.montecarlo(lasted, outcome_table(lasted, 0), 30, 0).startswith(
+        "With withdrawals, the money lasted in every path.")

@@ -1016,12 +1016,19 @@ def step_inflation(market: MarketData, schedule: ContributionSchedule, starts, n
     dollars; percent_of_value in nominal dollars needs none. Taxes: real mode needs CPI, because
     tax is on nominal gains.
     """
+    if not needs_inflation(market, schedule, tax):
+        return None
+    return market.inflation_windows(starts, n_months)
+
+
+def needs_inflation(market: MarketData, schedule: ContributionSchedule, tax: TaxPlan | None = None) -> bool:
+    """True when the engine needs CPI changes to run a plan (see `step_inflation`); raises if none are loaded."""
     withdrawals = schedule.withdraws and (schedule.withdraw_strategy == "fixed_rate" or market.is_real)
     if not withdrawals and not (tax is not None and market.is_real):
-        return None
+        return False
     if market.inflation is None:
         raise ValueError("withdrawals raised with inflation need CPI data, and none is loaded")
-    return market.inflation_windows(starts, n_months)
+    return True
 
 
 def dividend_decay(labels: pd.DatetimeIndex, drag: np.ndarray) -> np.ndarray:

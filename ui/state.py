@@ -22,7 +22,8 @@ from bt.engine import (ContributionSchedule, cost_rates, daily_path, load_market
                        run_single)
 from bt.letf import letf_funds, validate_letf
 from bt.metrics import max_drawdown, summarize
-from bt.rolling import crash_overlap, run_rolling, success_by_rate, value_paths
+from bt.montecarlo import Sampling, fan_percentiles, montecarlo_paths, pool_table, run_montecarlo
+from bt.rolling import TAX_METRICS, crash_overlap, percentile_table, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
 from bt.tax import TaxPlan, tax_plan
 
@@ -41,6 +42,8 @@ _WD = DEFAULTS["withdraw"]
 _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
 _TAX = SETTINGS["tax"]
+_MC = SETTINGS["montecarlo"]
+FIRST_YEAR = 1926  # the earliest data any fund's proxies have
 _YIELDS = _TAX["dividend_yield"]
 _ORDINARY = _TAX["ordinary_share"]
 FREQS = ["monthly", "quarterly", "yearly"]
@@ -83,6 +86,12 @@ PERSISTED = {
     "tax_ordinary": round(float(_TAX["ordinary_rate"]) * 100, 4),  # short-term gains and interest
     "tax_interest_history": True,  # bond funds' actual payouts instead of their constant yields
     **{f"ord_share::{f}": float(_ORDINARY.get(f, _ORDINARY.get("default", 0.0))) * 100 for f in FUND_ORDER},
+    # Monte Carlo ("What might happen?")
+    "mc_target": int(_MC["target_value"]),
+    "mc_from_year": FIRST_YEAR,  # = all the history there is
+    "mc_paths": int(_MC["n_paths"]),
+    "mc_block": int(_MC["mean_block_months"]),
+    "mc_seed": int(_MC["seed"]),
     **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
 
@@ -438,6 +447,48 @@ def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, year
     return res
 
 
+def sampling_key() -> tuple:
+    """`Sampling` arguments from the What might happen? page; part of every Monte Carlo cache key."""
+    s = st.session_state
+    year = int(s["mc_from_year"])
+    return (int(s["mc_paths"]), float(s["mc_block"]), int(s["mc_seed"]), year if year > FIRST_YEAR else None)
+
+
+@st.cache_data(show_spinner="Resampling history…", max_entries=8)
+def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
+                   sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = ()) -> pd.DataFrame:
+    return run_montecarlo(get_market(letf, stamp).for_day(day), {name: dict(w) for name, w in ports},
+                          [build_rule(r) for r in specs], years, ContributionSchedule(*sched), Sampling(*sample),
+                          real=real, costs=dict(costs) or None, tax=build_tax(tax))
+
+
+@st.cache_data(show_spinner="Resampling history…", max_entries=16)
+def get_fan(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
+            sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = ()) -> tuple:
+    """(value percentiles by month, first withdrawal step or None) of the paths `get_montecarlo` runs."""
+    res = montecarlo_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
+                           ContributionSchedule(*sched), Sampling(*sample), real=real, costs=dict(costs) or None,
+                           tax=build_tax(tax))
+    return fan_percentiles(res), res.withdraw_start
+
+
+def montecarlo_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool) -> pd.DataFrame:
+    funds = {f for w in ports.values() for f in w}
+    return get_montecarlo(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()), specs,
+                          int(years), schedule(), real, sampling_key(), cost_key(funds), contribution_day(),
+                          tax_key(funds))
+
+
+def montecarlo_fan(weights: dict[str, float], spec: tuple, years: int, real: bool) -> tuple:
+    return get_fan(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
+                   sampling_key(), cost_key(weights), contribution_day(), tax_key(weights))
+
+
+def montecarlo_pools(ports: dict[str, dict[str, float]]) -> pd.DataFrame:
+    """Which months each portfolio's paths are drawn from (`bt.montecarlo.pool_table`)."""
+    return pool_table(day_market(contribution_day()), ports, sampling_key()[3])
+
+
 def success_sweep(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool) -> pd.DataFrame:
     funds = {f for w in ports.values() for f in w}
     rates = tuple(float(r) for r in sorted(set(DEFAULTS["withdraw"]["sweep_rates"])
@@ -572,11 +623,15 @@ def start_horizon(col_start, col_horizon) -> tuple[pd.Timestamp, int]:
     col_start.date_input("Start month", min_value=dt.date(1926, 8, 1), max_value=dt.date.today(), key="start",
                          format="YYYY/MM/DD",
                          help="Any day works: the run starts on that month's contribution day (month-end by default).")
+    return month_end_label([st.session_state["start"]])[0], horizon_picker(col_horizon)
+
+
+def horizon_picker(container=st) -> int:
     if withdrawing():
-        _plan_length_note(col_horizon, "Horizon")
-        return month_end_label([st.session_state["start"]])[0], plan_years()
-    col_horizon.slider("Horizon (years)", 1, 60, key="horizon", help="How long you keep contributing and holding.")
-    return month_end_label([st.session_state["start"]])[0], int(st.session_state["horizon"])
+        _plan_length_note(container, "Horizon")
+        return plan_years()
+    container.slider("Horizon (years)", 1, 60, key="horizon", help="How long you keep contributing and holding.")
+    return int(st.session_state["horizon"])
 
 
 def window_picker(container=st) -> int:
@@ -613,6 +668,45 @@ def rule_picker() -> tuple:
         lines = [f"**{charts.rule_label(rule_name(s))}**: {glossary.rule_hint_from_name(rule_name(s))}" for s in specs]
         st.caption("  \n".join(lines))
     return specs
+
+
+def percentile_section(shown: pd.DataFrame, real: bool, funds, *, key: str, unit: str = "window",
+                       dollars_note: str = "") -> None:
+    """Metric picker, percentile table (a row per portfolio and rule) and explanations, for rolling
+    windows or resampled paths (`unit`). `funds`: every fund held, for the trading-cost note."""
+    metric_choices = ["multiple", "final_value", "irr", "max_drawdown", "peak_leverage", "peak_gross_leverage",
+                      "twr_cagr", "costs_paid", "cost_share", "turnover"]
+    default_metrics = ["multiple", "irr", "max_drawdown", "peak_leverage", "costs_paid"]
+    if withdrawing():
+        metric_choices = ["success", "years_lasted", "total_withdrawn", "lowest_value", "retire_value"] + metric_choices
+        default_metrics = ["success", "years_lasted", "final_value", "total_withdrawn", "max_drawdown"]
+    if taxable():  # after-tax outcomes first
+        metric_choices = TAX_METRICS + metric_choices
+        default_metrics = [{"multiple": "multiple_after_tax", "irr": "irr_after_tax",
+                            "final_value": "final_after_tax", "peak_leverage": "tax_drag",
+                            "costs_paid": "taxes_paid"}.get(m, m) for m in default_metrics]
+    metrics = st.multiselect("Metrics", metric_choices, default=default_metrics,
+                             format_func=lambda m: glossary.metric(m, real).label,
+                             key=key + ("_wd" if withdrawing() else "") + ("_tax" if taxable() else ""))
+    if not metrics:
+        return
+    tab = percentile_table(shown, metrics)
+    tab.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in tab.index], names=["Portfolio", "Rule"])
+    for col in tab.columns:
+        if col[0] in charts.FORMATTERS:
+            tab[col] = tab[col].map(charts.FORMATTERS[col[0]])
+    tab.columns = pd.MultiIndex.from_tuples(
+        [(f"{unit.capitalize()}s" if m == "windows" else glossary.metric(m, real).label, p) for m, p in tab.columns]
+    )
+    st.dataframe(tab, width="stretch", height=35 * (len(tab) + 2) + 3)
+    st.caption(f"Amounts are in {glossary.dollars_phrase(real)}{dollars_note}, {costs_phrase(bool(cost_key(funds)))}.")
+    with st.expander("What these columns mean"):
+        lines = [f"**{glossary.TERMS['percentiles'].label}**: {glossary.TERMS['percentiles'].help} "
+                 f"For max drawdown, p5 is the worst 5% of {unit}s (the deepest losses)."
+                 + (f" Success rate is one number: the share of {unit}s where the money lasted."
+                    if "success" in metrics else "")]
+        lines += [f"**{glossary.metric(m, real).label}**: {glossary.metric(m, real).help}" for m in metrics]
+        st.markdown("\n\n".join(lines))
 
 
 def takeaway(text: str) -> None:

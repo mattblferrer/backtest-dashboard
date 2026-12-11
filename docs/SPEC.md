@@ -36,6 +36,7 @@ backtest-dashboard/
     rolling.py           # rolling-window runner + percentile stats
     metrics.py           # CAGR, IRR/money-weighted return, max drawdown, etc.
     tax.py               # taxable accounts: dividend drag, cost basis, gains tax
+    montecarlo.py        # Monte Carlo: resampled history (block bootstrap)
   data/cache/            # parquet cache, gitignored
   tests/
 ```
@@ -134,6 +135,18 @@ backtest-dashboard/
 - Charts, tables and takeaways say which kind of dollars they show. In real mode the takeaway quotes the cumulative inflation over the run (or the range across rolling windows).
 - The Data page shows yearly CPI inflation and lists any fallback-filled months.
 
+## Monte Carlo: resampled history (`bt/montecarlo.py`)
+
+- **What it does**: makes many possible futures by replaying past months in a new order, and runs the plan through each one. It can only reshuffle what happened; it is labelled "Resampled history, not a forecast."
+- **Sampler**: a stationary block bootstrap. Each path is a chain of blocks of consecutive historical months. Every block starts at a random month of the pool, block lengths are geometric with a 12-month average, and a block that reaches the end of the pool wraps to its start. A block length of 1 gives independent months.
+- **Sampled jointly**: a sampled month brings every fund's return, its daily path within the month, that month's inflation and the bond funds' payout yields, so the links between funds and with inflation are kept within each block.
+- **Pool**: the months where every fund in the portfolio has data, optionally only from a chosen year on. Portfolios whose funds go back different distances resample different histories; the UI says so.
+- **Same engine**: the sampler only replaces the returns, so contribution timing, trading costs, taxes, withdrawals and real dollars work unchanged, and drawdowns stay daily.
+- **Repeatable**: 2,000 paths, 12-month blocks and a fixed seed by default (`montecarlo` in `settings.yaml`). Every rule, and every portfolio with the same pool, runs on the same paths.
+- **Outputs**: one row per path with the rolling runner's metrics, so percentiles are computed the same way; value percentiles (5/25/50/75/95) by month for a fan chart; the share of paths that end at or above a target value, that end below what was put in, and (with withdrawals) that never ran out. In a taxable account the shares use the after-tax final value.
+- **UI**: a **What might happen?** page with the fan chart, those chances, the percentile table, a target value, a "use history from" year, and sampling settings (paths, block length, seed).
+- **Speed**: 2,000 paths × 30 years × 5 rules in under about 10 s.
+
 ## Rolling windows (`bt/rolling.py`)
 
 - For window lengths of 20 and 30 years (configurable), run every monthly start date where full data exists.
@@ -157,6 +170,7 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
   2. **Rolling**: percentile table (variants as rows), box or fan chart of final value / contributed, and a scatter of median outcome vs. 5th-percentile outcome.
   3. **Leverage drift**: effective leverage over time per rule, highlighting how buy-only lets TQQQ grow.
   3b. **Will it last?** (with a withdrawal phase): success rates, success rate by withdrawal rate, and every window's value path with depleted runs highlighted.
+  3c. **What might happen?**: Monte Carlo fan chart, chances of reaching a target, and percentiles across resampled paths.
   4. **Data check**: spliced series with proxy boundaries, simulated vs. actual for every leveraged and inverse fund, and yearly CPI inflation.
 - A small footer: "Historical simulation, not a forecast or advice."
 

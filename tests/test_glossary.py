@@ -72,6 +72,14 @@ def test_withdrawal_terms_and_labels():
     assert set(glossary.WITHDRAW_STRATEGY_LABELS) == {"fixed_rate", "percent_of_value"}
 
 
+def test_montecarlo_terms_and_labels():
+    for key in ["resampled_path", "block_length", "history_from", "fan_chart", "target_value", "seed"]:
+        assert key in glossary.TERMS
+    for key in ["reach_target", "end_below"]:
+        assert key in glossary.METRICS and key in charts.FORMATTERS
+    assert "resampled paths" in glossary.METRICS["success"].help
+
+
 def test_tax_terms_and_labels():
     for key in ["account", "cost_basis", "realized_gain", "tax_drag", "dividend_yield", "short_term_gain",
                 "ordinary_income", "interest_history"]:

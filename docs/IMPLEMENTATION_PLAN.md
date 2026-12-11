@@ -570,29 +570,40 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 ## Phase 14: Monte Carlo (resampled history)
 
 ### 14a. Sampler (new `bt/montecarlo.py`)
-- [ ] `bootstrap_months(pool, n_paths, n_months, mean_block=12, seed)`: stationary block bootstrap of month indices (D29). Vectorized: draw block starts and lengths for all paths at once.
-- [ ] Gather monthly returns, intra-month daily growth and CPI from the sampled indices, so the engine and drawdown code run unchanged
-- [ ] Sample pool: months where all of the portfolio's funds have data, with an optional "use history from" year
-- [ ] Contribution timing (Phase 12), costs, withdrawals and taxes all work, because the sampler only replaces the returns tensor
+- [x] `bootstrap_months(pool, n_paths, n_months, mean_block=12, seed)`: stationary block bootstrap of month indices (D29). Vectorized: draw block starts and lengths for all paths at once. *(Each month starts a new block with probability 1/12, which is the same as drawing geometric lengths. Block starts are scaled uniforms rather than random integers, so one more month of data barely changes the paths.)*
+- [x] Gather monthly returns, intra-month daily growth and CPI from the sampled indices, so the engine and drawdown code run unchanged *(`gather`. `intramonth_max_drawdown` now also takes a month index per run and step, and the simulate-and-measure step of `run_rolling` became `run_batch`, shared by both runners. `run_rolling` stayed bit-identical on real data: 16 settings, 135,000 rows. Bond funds' actual payouts are sampled too.)*
+- [x] Sample pool: months where all of the portfolio's funds have data, with an optional "use history from" year *(Portfolios can end up with different pools: 100% VOO from 1928, 100% QQQ from 1985. The page points this out and names the year that gives them all the same months. With the same pool they run on the same paths.)*
+- [x] Contribution timing (Phase 12), costs, withdrawals and taxes all work, because the sampler only replaces the returns tensor
 
 ### 14b. Runner, metrics, UI
-- [ ] `run_montecarlo(variants, rules, years, plan, n_paths, seed) -> DataFrame` in the same shape as `run_rolling`, so `percentile_table` is reused
-- [ ] Fan chart: value percentiles (5/25/50/75/95) by month, plus the contributed line
-- [ ] Probability of reaching a target value, and the success rate when the plan withdraws
-- [ ] A new page, "What might happen?", with the D30 label, the sampling assumptions (block length, pool dates) in plain words, and a reminder that it can only replay the past in a new order
-- [ ] `settings.yaml`: `montecarlo: {n_paths: 2000, mean_block_months: 12, seed: 12345}`
-- [ ] Results cached on every input, including the seed
+- [x] `run_montecarlo(variants, rules, years, plan, n_paths, seed) -> DataFrame` in the same shape as `run_rolling`, so `percentile_table` is reused *(`path` in place of `start` / `end`. The sampling arguments are one hashable `Sampling`.)*
+- [x] Fan chart: value percentiles (5/25/50/75/95) by month, plus the contributed line
+- [x] Probability of reaching a target value, and the success rate when the plan withdraws *(Target = the value at the end of the plan, after tax in a taxable account, in the dollars chosen in Your plan. Without withdrawals, also the share of paths that end below what was put in.)*
+- [x] A new page, "What might happen?", with the D30 label, the sampling assumptions (block length, pool dates) in plain words, and a reminder that it can only replay the past in a new order *(The run length is the shared horizon, or the plan's years with withdrawals. Paths, block length and seed are editable under Sampling settings. The metric picker and percentile table are now `ui.state.percentile_section`, shared with the start-dates page.)*
+- [x] `settings.yaml`: `montecarlo: {n_paths: 2000, mean_block_months: 12, seed: 12345}` *(Plus `target_value: 100000`, the page's starting target.)*
+- [x] Results cached on every input, including the seed
 
 ### 14c. Tests
-- [ ] The same seed gives identical results, and a different seed gives different ones
-- [ ] Each sampled block is a run of consecutive historical months, wrapping at the end of the pool
-- [ ] A block length of 1 gives independent months: the lag-1 autocorrelation of sampled returns is ≈ 0 on a synthetic trending series
-- [ ] Joint sampling keeps the cross-fund correlation (synthetic, with a tolerance)
-- [ ] The average sampled return ≈ the pool average (statistical tolerance)
-- [ ] Percentiles are monotonic, and drawdowns match `daily_path` for a sampled path
-- [ ] Timing: 2,000 paths × 30 years × 5 rules in under ~10 s
+*(`tests/test_montecarlo.py`, 50 tests, plus chart, narrative and glossary tests and two network tests)*
+- [x] The same seed gives identical results, and a different seed gives different ones
+- [x] Each sampled block is a run of consecutive historical months, wrapping at the end of the pool
+- [x] A block length of 1 gives independent months: the lag-1 autocorrelation of sampled returns is ≈ 0 on a synthetic trending series
+- [x] Joint sampling keeps the cross-fund correlation (synthetic, with a tolerance)
+- [x] The average sampled return ≈ the pool average (statistical tolerance)
+- [x] Percentiles are monotonic, and drawdowns match `daily_path` for a sampled path *(A sampled path is laid out as a calendar of its own and run through the ordinary single-run engine. Also: feeding the sampler the rolling windows' own months reproduces `run_rolling` exactly, with costs, taxes, withdrawals, real dollars and a contribution day.)*
+- [x] Timing: 2,000 paths × 30 years × 5 rules in under ~10 s *(2.7 s for a 4-fund mix, 9.6 s in a taxable account. It first took 16 s and 44 s: the IRR solver iterated every row until the slowest one converged. It now iterates only unfinished rows, with identical results, which also cut the rolling benchmark.)*
 
 **Gate 14:** run `pytest`, `pytest -m network` and the benchmark, compare Monte Carlo percentiles with rolling-window percentiles, wait for go-ahead.
+
+- [x] Gate 14 run (2026-12-11): 1,080 offline + 28 network tests pass. 30 years, $1,000 plus $100 a month, 2,000 paths, 12-month blocks. IRR p5 / p50 / p95:
+  - 100% VOO: 2.0 / 9.8 / 15.7% resampled, 7.5 / 10.6 / 13.9% across rolling windows.
+  - 100% QQQ: 5.4 / 15.6 / 24.4%, against 12.0 / 13.3 / 15.0%.
+  - UPRO/TMF 55/45, hybrid: 4.4 / 15.8 / 26.3%, against 13.5 / 16.8 / 18.7%.
+  - 100% TQQQ: −13 / 21 / 50%, against 11 / 18 / 25%.
+
+  The resampled range is much wider because rolling windows overlap so heavily: 134 QQQ windows hold about one independent 30-year stretch. The middle moves too. Every month counts equally here, while the first and last years of history (booms, for the Nasdaq) are in few rolling windows, so QQQ's resampled median is higher. The best rule by median is the same for UPRO/TMF (hybrid); in VOO/AVUV/TLT/TQQQ 40/15/15/30 yearly calendar (18.8×) edges hybrid (18.1×), the reverse of rolling (17.1×, 21.0×). The 4% rule on 100% VOO lasts in 83% of paths (82–84% across seeds), against 89% of windows.
+
+  Block length matters moderately: 100% VOO's p5–p95 IRR range is 13.4 points with independent months, 13.6 with 12-month blocks, 12.0 with 60 and 11.2 with 120. Longer blocks keep more of each crash's recovery.
 
 ---
 

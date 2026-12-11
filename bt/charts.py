@@ -410,6 +410,70 @@ def value_paths_chart(result, rule: str, log: bool = True, real: bool = False, m
 
 
 # ---------------------------------------------------------------------------
+# Monte Carlo
+# ---------------------------------------------------------------------------
+def _rgba(color: str, alpha: float) -> str:
+    r, g, b = (int(color.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha:g})"
+
+
+def fan_chart(fan: pd.DataFrame, title: str, color: str, log: bool = True, real: bool = False,
+              withdraw_start: int | None = None) -> go.Figure:
+    """Value percentiles across resampled paths by years since the start: nested bands for the middle 90%
+    and 50% of paths, the median, and what was put in.
+
+    fan: `bt.montecarlo.fan_percentiles` (columns p5, p25, p50, p75, p95 and contributed, by month).
+    color: one hue for the bands and the median. withdraw_start: the step withdrawals begin at.
+    A log axis can't show 0 (paths that ran out), so those are drawn at its bottom edge, which is never
+    lower than 1% of the money put in on the start date; the hover box keeps the real values.
+    """
+    years = fan.index.to_numpy() / 12.0
+    cols = ["p5", "p25", "p50", "p75", "p95"]
+    floor = 0.0
+    if log:
+        shown = fan[cols + ["contributed"]].to_numpy()
+        low = float(shown[shown > 0].min())
+        if (shown <= 0).any():
+            low /= 2  # so running out shows as a drop
+        floor = max(low, 0.01 * float(fan["contributed"].iloc[0]))
+    fig = go.Figure()
+
+    def edge(col, name, fill=None, alpha=0.0):
+        fig.add_trace(go.Scatter(
+            x=years, y=fan[col].clip(lower=floor), name=name, mode="lines", hoverinfo="skip",
+            line=dict(color=_rgba(color, 0.55), width=0.75), fill=fill, fillcolor=_rgba(color, alpha) if fill else None,
+            legendgroup=name, showlegend=bool(fill)))
+
+    for lo_col, hi_col, name, alpha in [("p5", "p95", "Middle 90% of paths", 0.14),
+                                        ("p25", "p75", "Middle 50% of paths", 0.24)]:
+        edge(hi_col, name)  # the band's top edge, then its bottom edge filled up to it
+        edge(lo_col, name, fill="tonexty", alpha=alpha)
+    fig.add_trace(go.Scatter(x=years, y=fan["contributed"], name="Contributed", mode="lines", hoverinfo="skip",
+                             line=dict(color=NEUTRAL, width=2, dash="dash")))
+    # One hover label holds every value, highest percentile first (separate ones come out in trace order).
+    words = {"p95": "95th percentile", "p75": "75th percentile", "p50": "<b>Median</b>", "p25": "25th percentile",
+             "p5": "5th percentile", "contributed": "Contributed"}
+    fig.add_trace(_line(years, fan["p50"].clip(lower=floor), "Median", color, width=2.5, customdata=fan[list(words)]))
+    fig.data[-1].hovertemplate = "<br>".join(
+        f"{w}: $%{{customdata[{i}]:,.0f}}" for i, w in enumerate(words.values())) + "<extra></extra>"
+    if withdraw_start:
+        fig.add_vline(x=withdraw_start / 12, line=dict(color=NEUTRAL, width=1, dash="dot"))
+        fig.add_annotation(x=withdraw_start / 12, y=1, yref="paper", text="withdrawals begin", showarrow=False,
+                           xanchor="left", yanchor="top", font=dict(size=11))
+    _layout(fig, title, f"Value ({dollars(real)})", height=480)
+    fig.update_xaxes(title="Years since the start", showgrid=True, gridcolor=GRID, range=[0, years[-1]],
+                     unifiedhovertitle=dict(text="Year %{x:.1f}"))
+    if log:
+        shown = fan[cols + ["contributed"]].clip(lower=floor)
+        _set_log_axis(fig, [shown], _money_tick)
+        lo, hi = np.log10(floor), np.log10(shown.to_numpy().max())
+        fig.update_yaxes(range=[lo - 0.02 * (hi - lo), hi + 0.04 * (hi - lo)])
+    else:
+        fig.update_yaxes(tickprefix="$", tickformat="~s", rangemode="tozero")
+    return fig
+
+
+# ---------------------------------------------------------------------------
 # Data check
 # ---------------------------------------------------------------------------
 def spliced_chart(s: SplicedSeries) -> go.Figure:
@@ -508,6 +572,15 @@ def fmt_money(x: float) -> str:
     return f"${x:,.0f}"
 
 
+def fmt_chance(x: float) -> str:
+    """A share of paths: '63%', and '<1%' / '>99%' instead of a rounded 0% or 100%."""
+    if not np.isfinite(x):
+        return "-"
+    if 0 < x < 0.005:
+        return "<1%"
+    return ">99%" if 0.995 < x < 1 else f"{x:.0%}"
+
+
 FORMATTERS = {
     "final_value": fmt_money,
     "contributed": fmt_money,
@@ -533,6 +606,8 @@ FORMATTERS = {
     "taxes_paid": fmt_money,
     "final_tax": fmt_money,
     "tax_drag": lambda x: "-" if pd.isna(x) else f"{x:.2%}",
+    "reach_target": fmt_chance,
+    "end_below": fmt_chance,
     "vs_month_end": lambda x: "-" if pd.isna(x) else ("same" if abs(x) < 5e-4 else f"{x:+.1%}"),
 }
 

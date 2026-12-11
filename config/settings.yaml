@@ -259,6 +259,18 @@ tax:
     SQQQ: 0.017
 
 # ---------------------------------------------------------------------------
+# Monte Carlo: resampled history (decisions D29, D30)
+#   Each path replays past months in a new order, in blocks of consecutive months that average
+#   `mean_block_months` (1 = independent months). The same seed always gives the same paths.
+#   target_value: the "What might happen?" page's starting target, in dollars.
+# ---------------------------------------------------------------------------
+montecarlo:
+  n_paths: 2000
+  mean_block_months: 12
+  seed: 12345
+  target_value: 100000
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 cache:

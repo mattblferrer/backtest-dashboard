@@ -43,18 +43,22 @@ def irr(
     r = np.full(cf.shape[0], 0.005) if guess is None else np.broadcast_to(np.asarray(guess, float), cf.shape[0]).copy()
     r = np.where(np.isfinite(r), np.clip(r, -0.5, 1.0), 0.005)
     converged = np.zeros(cf.shape[0], dtype=bool)
-    failed = np.zeros(cf.shape[0], dtype=bool)  # overflowed near -99%/month: left to the root search
+    active = np.arange(cf.shape[0])  # rows still iterating: a few slow ones mustn't cost a pass over all of them
     for _ in range(max_iter):
+        c, x = cf[active], r[active]
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            disc = np.exp(-t * np.log1p(r)[:, None])
-            npv = (cf * disc).sum(axis=1)
-            dnpv = (-t * cf * disc).sum(axis=1) / (1.0 + r)
-            step = np.where(converged, 0.0, npv / dnpv)
-        failed |= ~converged & ~(np.isfinite(npv) & np.isfinite(dnpv))
+            disc = np.exp(-t * np.log1p(x)[:, None])
+            npv = (c * disc).sum(axis=1)
+            dnpv = (-t * c * disc).sum(axis=1) / (1.0 + x)
+            step = npv / dnpv
+        # overflowed near -99%/month: left to the root search
+        bad = ~(np.isfinite(npv) & np.isfinite(dnpv))
         step = np.nan_to_num(step, nan=0.0, posinf=0.0, neginf=0.0)
-        r = np.clip(r - step, -0.99, 10.0)
-        converged |= (np.abs(step) < tol) & ~failed
-        if (converged | failed).all():
+        r[active] = np.clip(x - step, -0.99, 10.0)
+        done = (np.abs(step) < tol) & ~bad
+        converged[active[done]] = True
+        active = active[~(done | bad)]
+        if not len(active):
             break
 
     def npv_at(rate, row):

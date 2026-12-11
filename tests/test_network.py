@@ -514,3 +514,95 @@ def test_taxable_account_pages_run_without_errors():
     control(at, "account").set_value("tax_deferred").run()
     ok(at, "back to tax-deferred")
     assert "after selling everything" not in html(at)
+
+
+def test_montecarlo_on_real_data():
+    """Resampled S&P 500 history lands near the rolling windows' middle, with wider tails, on budget."""
+    import time
+
+    from bt.engine import ContributionSchedule, load_market
+    from bt.montecarlo import Sampling, pool_table, run_montecarlo
+    from bt.rolling import RollingTimings, default_rules, run_rolling
+
+    settings = load_settings()
+    market = load_market(settings)
+    sched, rules = ContributionSchedule(1_000, 100, 10), default_rules(settings)
+    ports = {"voo": {"VOO": 100}, "mix": {"VOO": 40, "AVUV": 15, "TLT": 15, "TQQQ": 30}}
+    assert pool_table(market, ports).loc["voo", "months"] > 1150
+    t0 = time.perf_counter()
+    mc = run_montecarlo(market, {"mix": ports["mix"]}, rules, 30, sched, Sampling(), timings=RollingTimings())
+    assert time.perf_counter() - t0 < 10
+    assert len(mc) == 2000 * len(rules) and mc[["final_value", "irr", "max_drawdown"]].notna().all().all()
+    mc = run_montecarlo(market, {"voo": ports["voo"]}, rules[:1], 30, sched)
+    rolling = run_rolling(market, {"voo": ports["voo"]}, rules[:1], 30, sched)
+    assert abs(mc["irr"].median() - rolling["irr"].median()) < 0.02
+    assert mc["irr"].quantile(0.05) < rolling["irr"].quantile(0.05)
+    assert mc["irr"].quantile(0.95) > rolling["irr"].quantile(0.95)
+
+
+def test_montecarlo_page_runs_without_errors():
+    """Headless run of 'What might happen?': settings persist, and every feature flows through."""
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def takeaway(at):
+        return next(h.value for h in at.get("html") if 'class="ep-takeaway"' in h.value)
+
+    def control(at, key):
+        return next(w for w in at.get("segmented_control") if w.key == key)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    at.switch_page("ui/page_might_happen.py").run()
+    ok(at, "default")
+    assert at.title[0].value == "What might happen?"
+    assert any("Resampled history, not a forecast." in w.value for w in at.warning)
+    assert "Across 2,000 resampled 20-year paths" in takeaway(at)
+    assert len(at.get("plotly_chart")) == 1 and len(at.dataframe) == 3  # chances, percentiles, pools
+    assert any("replay different stretches of history" in i.value and "to 1986" in i.value for i in at.info)
+    first = takeaway(at)
+
+    at.number_input(key="mc_from_year").set_value(1986).run()
+    ok(at, "from 1986")
+    assert not any("different stretches" in i.value for i in at.info)
+    assert takeaway(at) != first
+    at.number_input(key="mc_seed").set_value(1).run()
+    at.number_input(key="mc_paths").set_value(500).run()
+    at.number_input(key="mc_block").set_value(1).run()
+    at.number_input(key="mc_target").set_value(250_000).run()
+    ok(at, "sampling settings")
+    assert "Across 500 resampled" in takeaway(at) and "reached $250,000" in takeaway(at)
+    assert any("one month at a time" in w.value for w in at.warning)
+
+    # a leveraged mix: every rule, in the fan chart too
+    at.switch_page("ui/page_portfolios.py").run()
+    next(b for b in at.button if b.label == "New").click().run()
+    at.selectbox(key="add_fund").set_value("UPRO").run()
+    at.selectbox(key="add_fund").set_value("TMF").run()
+    at.number_input(key="w::new portfolio::UPRO").set_value(55.0).run()
+    at.number_input(key="w::new portfolio::TMF").set_value(45.0).run()
+    at.switch_page("ui/page_might_happen.py").run()
+    ok(at, "back, with a new portfolio")
+    assert at.number_input(key="mc_paths").value == 500 and at.number_input(key="mc_seed").value == 1
+    at.selectbox(key="mc_fan_variant").set_value("new portfolio").run()
+    at.selectbox(key="mc_fan_rule").set_value("buy_only").run()
+    ok(at, "fan for buy-only")
+
+    # taxable, real dollars, a contribution day, then withdrawals
+    control(at, "account").set_value("taxable").run()
+    control(at, "dollars").set_value("real").run()
+    at.selectbox(key="contribution_day").set_value(15).run()
+    ok(at, "taxable, real, day 15")
+    assert "after selling everything and paying the taxes" in takeaway(at) and "start-date dollars" in takeaway(at)
+    assert at.multiselect(key="mc_metrics_tax").value[0] == "multiple_after_tax"
+    at.number_input(key="plan_initial").set_value(100_000).run()
+    at.toggle(key="withdraw_on").set_value(True).run()
+    ok(at, "withdrawing")
+    assert 'ep-takeaway">With withdrawals,' in takeaway(at) and "of paths" in takeaway(at)
+    assert list(at.dataframe[0].value.columns)[0] == "Success rate"
+    at.toggle(key="withdraw_on").set_value(False).run()
+    at.switch_page("ui/page_start_dates.py").run()
+    ok(at, "start dates still fine")

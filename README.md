@@ -8,6 +8,7 @@ What it does that testfol.io / Portfolio Visualizer don't:
 - **Hybrid rule**: buy-only, plus a sell-down to target when a fund passes k × its target weight.
 - **Rising contributions**: initial lump sum, then a monthly amount that steps up every year.
 - **Rolling windows**: every monthly start date for 20- or 30-year horizons, summarized as percentiles, across many portfolios and rules at once.
+- **Resampled history (Monte Carlo)**: thousands of possible futures made from real past months, run through the same rules, costs and taxes.
 - **Transparent leveraged- and inverse-ETF simulation**: you control each fund's expense ratio and borrowing cost, and the app shows how each simulation tracks its real fund (TQQQ, SSO, UPRO, QLD, TMF, SH, SPXU, PSQ, SQQQ).
 
 ## Funds
@@ -52,6 +53,7 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, yearly raise, c
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. **Does the contribution day matter?** reruns the same plan with month-end, day-1 and day-15 contributions (plus your plan's day). |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Will it last?** | With **Then withdraw** on: how often the money lasted from every start month (per portfolio and rule), success rate by withdrawal rate, and every window's value path with the ones that ran out highlighted. |
+| **What might happen?** | Monte Carlo: your plan run through 2,000 futures made by replaying past months in a new order. A fan chart of portfolio value, the chances of reaching a target, of ending below what you put in or (with withdrawals) of the money lasting, and the same percentile table. Choose which year's history to start from, and the sampling settings. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
 | **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, trading costs (on/off, commission, an editable half-spread per fund), tax rates, an editable dividend yield and ordinary-income share per fund, and a switch for the interest bond funds actually paid, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
@@ -67,6 +69,7 @@ python -m bt.rolling --bench      # time all portfolios x rules x window lengths
 python -m bt.rolling --withdraw   # success rates of the withdrawal plan in settings.yaml (--rate 0.035, --strategy, --real)
                                   # both take --day 15 (contributions on the first trading day on or after the 15th)
                                   # and --taxable (a taxable account)
+python -m bt.montecarlo           # Monte Carlo percentiles next to rolling windows (--years, --paths, --block, --seed, --from-year, --withdraw, ...)
 pytest                            # offline tests (synthetic data, ~15 s)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
 ```
@@ -104,6 +107,8 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 
 **Inflation**: `inflation` in `config/settings.yaml`: the FRED CPI series (`CPIAUCNS`) and the fallback rate (2.5%/yr) used for months CPI hasn't been published for yet.
 
+**Monte Carlo**: `montecarlo` in `config/settings.yaml`: the number of paths, the average block length, the random seed and the page's starting target.
+
 **Defaults** (contributions, contribution day, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
 
 ## Rules
@@ -132,6 +137,11 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
 - **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
+- **Monte Carlo is resampled history, not a forecast.** Each path is a chain of random stretches of past months, 12 months long on average (a stationary block bootstrap). All funds and inflation replay the same month together, so they move together as they did. It can only reuse months that happened. Things to keep in mind:
+  - The range is much wider than the rolling windows', and that's the point: overlapping windows understate it. Over 30 years, 100% VOO's IRR runs from 2.0% (5th percentile) to 15.7% (95th) resampled, against 7.5% to 13.9% across rolling windows. The 4% rule lasts in 83% of paths, against 89% of windows.
+  - Patterns slower than a stretch get cut up, such as a crash and its long recovery or a decade of inflation. That tends to widen the range. With 120-month stretches VOO's 5th-to-95th-percentile IRR range narrows from 13.6 to 11.2 points.
+  - Portfolios replay the months all their funds have, so 100% VOO draws on 1928 onward and 100% QQQ only on 1985 onward, a kind period. Set **Use history from** to compare them on the same months.
+  - The good tail of leveraged funds is not believable: the 95th percentile of 100% TQQQ over 30 years is over 9,000× what was put in, from chaining its luckiest stretches.
 - **Trading costs are a flat cost per dollar traded.** Every buy and sell pays half the fund's bid/ask spread plus a commission (`costs` in `config/settings.yaml`, or live on the **Data and assumptions** page): 0.5 bp for the large, liquid unlevered funds and 3 bp for AVUV, AVDV, VYMI and the leveraged and inverse funds, with no commission. These are starting estimates not yet checked against live quotes. Costs are constant over time, so they are too low for the proxy decades, when spreads and commissions were far wider. The rule picks its trades as if trading were free; the engine then takes the costs out of the sale proceeds and buys a little less. Costs lower the portfolio's value, not what you put in. They also apply to the start date's purchase and to every contribution. At these rates costs are small: over 20-year windows a monthly-rebalanced 55/45 UPRO/TMF mix pays a median 0.15% of its final value, and the rule ranking doesn't change. Switch costs off to get the free-trading results exactly.
 - **Taxes are off by default and simplified when on.** The sidebar's **Account** switch is **Tax-deferred** (no tax) or **Taxable**. A taxable account pays:
   - *Tax on dividends and interest* every month: the fund's yield × its rate / 12. Stock funds' dividends pay the dividend rate (15%). Payouts of bond, leveraged and inverse funds pay your ordinary income rate (22%; set your own bracket on the **Data and assumptions** page). What's left is reinvested and adds to the cost basis, so it isn't taxed again as a gain.
@@ -163,6 +173,7 @@ bt/letf.py              leveraged and inverse ETF simulation and validation
 bt/engine.py            monthly portfolio engine (batched over start dates)
 bt/rules.py             rebalancing rules
 bt/rolling.py           rolling-window runner, percentiles, crash overlap
+bt/montecarlo.py        Monte Carlo: resampled history (block bootstrap)
 bt/metrics.py           CAGR, IRR, drawdown
 bt/tax.py               taxable accounts: tax on payouts, cost basis, short- and long-term gains tax
 bt/charts.py            Plotly figures, table formatting, HTML results table and mix bar

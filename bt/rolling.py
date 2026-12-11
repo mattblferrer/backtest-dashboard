@@ -49,7 +49,7 @@ from bt.engine import (
 from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
 from bt.rules import Rule, make_rule
-from bt.tax import TaxPlan, tax_plan
+from bt.tax import FundTaxes, TaxPlan, tax_plan
 
 PERCENTILES = (5, 25, 50, 75, 95)
 METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
@@ -118,6 +118,8 @@ def intramonth_max_drawdown(
 ) -> np.ndarray:
     """Exact daily max drawdown of the unit NAV for each run (negative fraction).
 
+    G: within-month growth of each fund (`intramonth_growth`). pos: which of G's months each run goes
+    through: (n_runs,) start positions, for runs of consecutive months, or (n_runs, n_months) positions.
     Vectorized over all months at once, processed in chunks of runs so the gathered
     (runs, months, days, k) growth tensor stays under ~`max_elems` floats. Small chunks
     that stay in CPU cache are fastest (benchmarked: 30k-60k elements; 4M was ~3x slower).
@@ -125,11 +127,11 @@ def intramonth_max_drawdown(
     n_runs, n = result.value.shape[0], result.n_months
     _, n_days, k = G.shape
     chunk = max(1, max_elems // max(1, n * n_days * k))
-    months = np.arange(1, n + 1)
+    months = pos[:, None] + np.arange(1, n + 1) if pos.ndim == 1 else pos
     out = np.empty(n_runs)
     for a in range(0, n_runs, chunk):
         b = min(a + chunk, n_runs)
-        g = G[pos[a:b, None] + months]  # (r, n, days, k): month t of each run
+        g = G[months[a:b]]  # (r, n, days, k): month t of each run
         h = result.holdings[a:b, :-1]  # holdings after the previous step's trades
         units = result.units[a:b, :-1, None]
         if result.depleted[a:b].any():  # no units left once a run is out: NAV frozen
@@ -208,21 +210,9 @@ def run_rolling(
                 frames.append(df)
                 timings.runs += len(starts)
                 continue
-            t0 = time.perf_counter()
-            res = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate,
-                           inflation=infl, real=market.is_real, tax=ftax)
-            res.starts = starts
-            untaxed = None
-            if ftax is not None:  # the same windows without tax, for the tax drag
-                untaxed = simulate(R, targets, schedule, rule, lev, funds=funds, check=False, costs=rate,
-                                   inflation=infl, real=market.is_real)
-            t1 = time.perf_counter()
-            df = summarize(res, schedule, untaxed).reset_index()
-            df["max_drawdown_monthly"] = df["max_drawdown"]
-            t2 = time.perf_counter()
-            if daily_drawdown:
-                df["max_drawdown"] = intramonth_max_drawdown(res, G, pos)
-            t3 = time.perf_counter()
+            df, res = run_batch(R, targets, schedule, rule, lev, G, pos, timings, funds=funds, costs=rate,
+                                inflation=infl, real=market.is_real, tax=ftax)
+            df.insert(0, "start", starts)
             df.insert(0, "variant", variant)
             df.insert(1, "rule", repr(rule))
             df.insert(3, "end", ends)
@@ -234,14 +224,34 @@ def run_rolling(
                 df["inflation"] = market.cumulative_inflation(starts, n)
             frames.append(df)
             first_df = df
-            timings.simulate += t1 - t0
-            timings.metrics += t2 - t1
-            timings.drawdown += t3 - t2
-            timings.runs += len(starts)
-            timings.batches += 1
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
+
+
+def run_batch(R: np.ndarray, targets: np.ndarray, schedule: ContributionSchedule, rule: Rule, lev: np.ndarray,
+              G: np.ndarray | None, pos: np.ndarray, timings: RollingTimings, *, tax: FundTaxes | None = None,
+              **sim) -> tuple[pd.DataFrame, RunResult]:
+    """Simulate one batch of runs (R: n_runs x n_months x k) and measure each: (one row per run, RunResult).
+
+    G, pos: for the daily drawdown (see `intramonth_max_drawdown`); G = None keeps the monthly one.
+    sim: more `simulate` arguments. With `tax` the batch is run again without it, for the tax drag.
+    """
+    t0 = time.perf_counter()
+    res = simulate(R, targets, schedule, rule, lev, check=False, tax=tax, **sim)
+    untaxed = None if tax is None else simulate(R, targets, schedule, rule, lev, check=False, **sim)
+    t1 = time.perf_counter()
+    df = summarize(res, schedule, untaxed)
+    df["max_drawdown_monthly"] = df["max_drawdown"]
+    t2 = time.perf_counter()
+    if G is not None:
+        df["max_drawdown"] = intramonth_max_drawdown(res, G, pos)
+    timings.simulate += t1 - t0
+    timings.metrics += t2 - t1
+    timings.drawdown += time.perf_counter() - t2
+    timings.runs += len(df)
+    timings.batches += 1
+    return df, res
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +260,7 @@ def run_rolling(
 def percentile_table(
     results: pd.DataFrame, metrics: list[str] = METRICS, q: tuple[int, ...] = PERCENTILES
 ) -> pd.DataFrame:
-    """Rows: variant x rule. Columns: (metric, pXX) plus the window count.
+    """Rows: variant x rule. Columns: (metric, pXX) plus the window count (or path count, for Monte Carlo).
 
     Note: for drawdown, p5 is the *worst* 5% (most negative). `success` (0 or 1 per window)
     gets one column, ("success", "share"): the share of windows that never ran out.
