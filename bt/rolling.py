@@ -89,7 +89,8 @@ def intramonth_growth(market: MarketData, funds: list[str], drag: np.ndarray | N
     (a calendar month by default; the days after the previous step up to this one with a contribution day).
 
     Days past a span's last trading day repeat the final value (no effect on min/max).
-    drag: (k,) monthly dividend-tax drag of a taxable account, spread over each span's days.
+    drag: (k,) or (n_months_total, k) monthly dividend-tax drag of a taxable account, spread over each
+    span's days.
     """
     d = market.daily[funds]
     d = d[d.index <= market.monthly.index[-1]].fillna(0.0)
@@ -99,7 +100,7 @@ def intramonth_growth(market: MarketData, funds: list[str], drag: np.ndarray | N
     d, labels, mpos = d[keep], labels[keep], mpos[keep]
     growth = (1.0 + d).groupby(labels).cumprod().to_numpy()
     if drag is not None:
-        growth = growth * dividend_decay(labels, drag)
+        growth = growth * dividend_decay(labels, drag if drag.ndim == 1 else drag[mpos])
     day = pd.Series(1, index=d.index).groupby(labels).cumcount().to_numpy()
 
     n_days = int(day.max()) + 1 if len(day) else 1
@@ -180,8 +181,10 @@ def run_rolling(
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
     all_funds = sorted({f for w in portfolios.values() for f in w})
-    G_all = (intramonth_growth(market, all_funds, None if tax is None else tax.for_funds(all_funds).drag)
-             if daily_drawdown else None)
+    drag = None
+    if tax is not None:
+        drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
+    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown else None
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -193,7 +196,7 @@ def run_rolling(
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
         infl = step_inflation(market, schedule, starts, n, tax)
-        ftax = fund_taxes(tax, funds)
+        ftax = fund_taxes(tax, market, funds, starts, n)
         G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
         ends = market.monthly.index[pos + n]
         single_fund = len(funds) == 1  # every rule gives identical results: simulate once
@@ -318,7 +321,7 @@ def success_by_rate(
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
         infl = step_inflation(market, schedule, starts, n, tax)
-        ftax = fund_taxes(tax, funds)
+        ftax = fund_taxes(tax, market, funds, starts, n)
         n_s = len(starts)
         per_chunk = max(1, max_elems // max(1, n_s * n * len(funds)))  # rates per simulation
         first = None
@@ -332,7 +335,8 @@ def success_by_rate(
                 m = len(chunk)
                 res = simulate(np.tile(R, (m, 1, 1)), targets, schedule, rule, lev, check=False, costs=rate,
                                inflation=None if infl is None else np.tile(infl, (m, 1)), real=market.is_real,
-                               withdraw_rate=np.repeat(chunk, n_s), tax=ftax)
+                               withdraw_rate=np.repeat(chunk, n_s),
+                               tax=None if ftax is None else ftax.tile(m))
                 ok = ~res.depleted.reshape(m, n_s)
                 out += [{"variant": variant, "rule": repr(rule), "rate": float(x), "windows": n_s,
                          "success": float(o.mean())} for x, o in zip(chunk, ok)]
@@ -359,7 +363,7 @@ def value_paths(
     starts, _, R = window_tensor(market, funds, n)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, check=False,
                    costs=cost_vector(costs, funds), inflation=step_inflation(market, schedule, starts, n, tax),
-                   real=market.is_real, tax=fund_taxes(tax, funds))
+                   real=market.is_real, tax=fund_taxes(tax, market, funds, starts, n))
     res.starts, res.real = starts, market.is_real
     return starts, res
 

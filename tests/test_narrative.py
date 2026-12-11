@@ -231,7 +231,7 @@ def test_tax_note_compares_selling_rules_with_buy_only():
         "none": _taxed(1_200.0, 0.0, 13_000.0, 200_000.0, 0.0035),
     })
     assert "Calendar (monthly) triggered the most tax on sales, $9,000, and paid $10,000" in text
-    assert "Buy-only and None paid tax only on dividends." in text
+    assert "Buy-only and None paid tax only on dividends and interest." in text
     assert "Buy-only ended highest, at $205,000; taxes cost 0.31% to 0.62% a year of IRR" in text
 
 
@@ -240,10 +240,10 @@ def test_tax_note_when_nothing_is_sold_or_one_rule():
             "none": _taxed(1_200.0, 0.0, 13_000.0, 200_000.0, 0.0035)}
     assert "No rule owed tax on sales" in narrative.tax_note_single(sold)
     one = narrative.tax_note_single({"any rule": _taxed(1_100.0, 0.0, 12_000.0, 205_000.0, 0.0031)})
-    assert one == (" Taxes took $1,100 on dividends along the way; selling everything at the end would cost $12,000 "
+    assert one == (" Taxes took $1,100 on dividends and interest along the way; selling everything at the end would cost $12,000 "
                    "more and leave $205,000. In all, taxes lowered the IRR by 0.31% a year.")
     gains = narrative.tax_note_single({"hybrid_k1.5": _taxed(1_100.0, 400.0, 0.0, 0.0, np.nan)})
-    assert gains == " Taxes took $1,500 ($1,100 on dividends, $400 on gains from selling) along the way."
+    assert gains == " Taxes took $1,500 ($1,100 on dividends and interest, $400 on gains from selling) along the way."
 
 
 def test_no_tax_note_in_a_tax_deferred_account():

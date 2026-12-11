@@ -225,6 +225,57 @@ def load_borrow_rate(settings: dict | None = None, refresh: bool = False) -> pd.
 
 
 # ---------------------------------------------------------------------------
+# Bond funds' payouts (taxable accounts)
+# ---------------------------------------------------------------------------
+def _fetch_payouts(ticker: str) -> pd.Series:
+    """Every distribution of a fund as a fraction of the price the day before, by ex-date."""
+    import yfinance as yf
+
+    df = yf.Ticker(ticker).history(period="max", auto_adjust=False, actions=True)
+    if df is None or df.empty or "Dividends" not in df:
+        raise RuntimeError(f"yfinance returned no distributions for {ticker}")
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    df.index = idx.normalize().as_unit("ns")
+    paid = df["Dividends"] / df["Close"].shift(1)
+    return paid[df["Dividends"] > 0].dropna().astype(float).rename(ticker)
+
+
+def payout_yield(payouts: pd.Series, window: int = 12, min_payments: int = 6) -> pd.Series:
+    """Yearly yield by month-end from a monthly payer's distributions: 12 x the median of the last 12.
+
+    The median ignores the capital-gain distributions mutual funds add some Decembers (VUSTX paid 14%
+    in 1992), which Yahoo doesn't separate from interest. The first payments take the first yield known.
+    """
+    y = 12.0 * payouts.sort_index().rolling(window, min_periods=min_payments).median()
+    y = y.bfill()
+    return y.groupby(month_end_label(y.index)).last()
+
+
+def load_interest(settings: dict | None = None, refresh: bool = False) -> pd.DataFrame:
+    """Payout yield (annual decimal) by month-end for each fund in settings `tax.interest_history`.
+
+    A fund's own payouts come first, then those of the older share classes in its proxy chain.
+    """
+    settings = settings or load_settings()
+    out = {}
+    for fund in settings["tax"].get("interest_history", []):
+        series = None
+        for key in fund_chain(fund, settings):
+            src = settings["sources"][key]
+            if src["type"] != "yahoo":
+                continue
+            y = payout_yield(cached(f"payouts_{src['ticker']}", lambda t=src["ticker"]: _fetch_payouts(t),
+                                    refresh=refresh))
+            # Proxies only come before the fund's own payouts; they don't fill months it paid nothing.
+            # A fund's first few payments are irregular, so the proxy's are used until the sixth.
+            series = y if series is None else pd.concat([y[y.index < series.index[6]], series.iloc[6:]])
+        out[fund] = series
+    return pd.DataFrame(out).sort_index()
+
+
+# ---------------------------------------------------------------------------
 # Inflation (CPI)
 # ---------------------------------------------------------------------------
 def cpi_to_month_end(cpi: pd.Series) -> pd.Series:
@@ -458,6 +509,11 @@ def _main() -> None:
     print(f"{'CPI (FRED)':24s} {cpi.index[0].date()!s:>10s} {cpi.index[-1].date()!s:>10s} {len(cpi):7d}")
     yoy = cpi.iloc[-1] / cpi.iloc[-13] - 1 if len(cpi) > 12 else np.nan
     print(f"  latest CPI month {cpi.index[-1]:%b %Y}, 12-month inflation {yoy:.2%}")
+
+    for fund, y in load_interest(settings, refresh=args.refresh).items():
+        y = y.dropna()
+        print(f"{fund + ' payout yield':24s} {y.index[0].date()!s:>10s} {y.index[-1].date()!s:>10s} {len(y):7d}"
+              f"  now {y.iloc[-1]:.2%}, highest {y.max():.2%}")
 
     print("\nSpliced funds:")
     for fund, s in build_universe(settings).items():

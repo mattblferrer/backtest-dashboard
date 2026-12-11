@@ -73,7 +73,8 @@ def test_withdrawal_terms_and_labels():
 
 
 def test_tax_terms_and_labels():
-    for key in ["account", "cost_basis", "realized_gain", "tax_drag", "dividend_yield"]:
+    for key in ["account", "cost_basis", "realized_gain", "tax_drag", "dividend_yield", "short_term_gain",
+                "ordinary_income", "interest_history"]:
         assert key in glossary.TERMS
     for key in ["final_after_tax", "multiple_after_tax", "irr_after_tax", "taxes_paid", "final_tax", "tax_drag"]:
         assert key in glossary.METRICS and key in charts.FORMATTERS

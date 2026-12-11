@@ -1,13 +1,16 @@
 """Offline tests for taxes in a taxable account (Phase 13, decisions D26-D28)."""
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from bt.engine import ContributionSchedule, cost_rates, daily_path, run_single, simulate
+from bt.data import load_interest, month_end_label, payout_yield
+from bt.engine import ContributionSchedule, cost_rates, daily_path, prepare_market, run_single, simulate
 from bt.metrics import irr, max_drawdown, summarize
 from bt.rolling import TAX_METRICS, percentile_table, run_rolling, success_by_rate, value_paths
 from bt.rules import Band, BuyOnly, Calendar, Hybrid, NoRebalance
-from bt.tax import FundTaxes, TaxPlan, TaxState, tax_plan
+from bt.tax import FundTaxes, TaxPlan, TaxState, net_gains, tax_plan
 
 SCHED = ContributionSchedule(initial=1_000, monthly=100, yearly_step=10)
 LUMP = ContributionSchedule(initial=100_000, monthly=0)
@@ -40,8 +43,18 @@ def price_level(pi):
     return np.concatenate([np.ones((pi.shape[0], 1)), np.cumprod(1.0 + pi, axis=1)], axis=1)
 
 
-def state(gains_rate=0.15, k=1, n_runs=1, n=60, **kw):
-    return TaxState(FundTaxes(np.zeros(k), np.zeros(k), gains_rate), n_runs, n, **kw)
+def flat(gains_rate, k, short_rate=None):
+    """No dividends; gains taxed at `gains_rate` (and `short_rate` when short-term)."""
+    return FundTaxes(np.zeros(k), np.zeros(k), gains_rate, short_rate)
+
+
+def state(gains_rate=0.15, k=1, n_runs=1, n=60, short_rate=None, **kw):
+    return TaxState(flat(gains_rate, k, short_rate), n_runs, n, **kw)
+
+
+def gains(s):
+    """Gains realized since the last bill, short- and long-term."""
+    return s.realized[0] + s.realized_short[0]
 
 
 def arr(*x):
@@ -86,24 +99,24 @@ def test_average_cost_hand_example():
     """Buy $100, double, buy $100 more, sell a third: basis 200 on 300 of value, so a 100 sale realizes 33.33."""
     s = state()
     s.buy(arr(100))
-    s.trade(arr(200), arr(100))  # worth 200, buy 100 more
-    assert s.basis[0, 0] == 200 and s.realized[0] == 0
-    s.trade(arr(300), arr(-100))
+    s.trade(1, arr(200), arr(100))  # worth 200, buy 100 more
+    assert s.basis[0, 0] == 200 and gains(s) == 0
+    s.trade(1, arr(300), arr(-100))
     assert s.basis[0, 0] == pytest.approx(200 * 2 / 3)
-    assert s.realized[0] == pytest.approx(100 - 200 / 3)
+    assert gains(s) == pytest.approx(100 - 200 / 3)
     assert s.bill(12, arr(200)[0])[0] == pytest.approx(0.15 * (100 - 200 / 3))
-    assert s.realized[0] == 0  # billed once
-    s.trade(arr(200), arr(-200))  # sell the rest
+    assert gains(s) == 0  # billed once
+    s.trade(1, arr(200), arr(-200))  # sell the rest
     assert s.basis[0, 0] == 0
-    assert s.realized[0] == pytest.approx(200 - 400 / 3)
+    assert gains(s) == pytest.approx(200 - 400 / 3)
 
 
 def test_trading_costs_count_in_the_basis_and_the_proceeds():
     s = state(cost_rate=np.array([0.01]))
     s.buy(arr(100))
     assert s.basis[0, 0] == 101
-    s.trade(arr(100), arr(-100))
-    assert s.realized[0] == pytest.approx(99 - 101)
+    s.trade(1, arr(100), arr(-100))
+    assert gains(s) == pytest.approx(99 - 101)
 
 
 def test_bills_come_only_on_anniversaries():
@@ -132,7 +145,7 @@ def test_a_loss_offsets_the_next_years_gain_in_a_run():
     R[0, 11] = [-0.5, 0.0]  # just before anniversary 1: A halves, so the rebalance sells B (at no gain)
     R[0, 23] = [0.0, -0.5]  # before anniversary 2: B halves, so A is sold at a gain of 0 on its average cost...
     R[0, 35] = [3.0, 0.0]  # before anniversary 3: A quadruples and is sold at a gain
-    res = simulate(R, np.array([0.5, 0.5]), LUMP, Calendar("yearly"), tax=state(k=2).tax)
+    res = simulate(R, np.array([0.5, 0.5]), LUMP, Calendar("yearly"), tax=flat(0.15, 2))
     # 50/50 of 100,000. Year 1: 25,000/50,000 -> 37,500 each: B sells 12,500 of cost 12,500. A's basis 62,500.
     # Year 2: 37,500/18,750 -> 28,125 each: A sells 25% of 37,500; basis 62,500 x 25% = 15,625: loss 6,250.
     # Year 3: A 112,500 / B 28,125 -> 70,312.5 each: A sells 42,187.50 (37.5%) with basis 46,875 x 37.5% = 17,578.125.
@@ -233,7 +246,7 @@ def test_bill_beyond_the_contribution_is_raised_by_selling_and_isnt_turnover():
     R = np.zeros((1, 25, 2))
     R[0, 5] = [1.0, 0.0]
     sched = ContributionSchedule(100_000, 100)
-    res = simulate(R, np.array([0.5, 0.5]), sched, Band(0.05), tax=state(k=2).tax, keep_trades=True)
+    res = simulate(R, np.array([0.5, 0.5]), sched, Band(0.05), tax=flat(0.15, 2), keep_trades=True)
     assert res.gains_tax[0, 12] > 100
     assert res.trades[0, 12].sum() == pytest.approx(100 - res.gains_tax[0, 12])
     assert (res.trades[0, 12] < 0).all()  # pro rata sales (the band isn't breached then)
@@ -247,7 +260,7 @@ def test_bill_is_capped_and_the_rest_stays_owed():
     R = np.zeros((1, 30, 2))
     R[0, 0] = [5.0, 0.0]  # a full rebalance realizes a big gain
     R[0, 10] = [-0.97, -0.97]  # then everything crashes
-    res = simulate(R, np.array([0.5, 0.5]), LUMP, Calendar("monthly"), tax=state(0.9, k=2).tax)
+    res = simulate(R, np.array([0.5, 0.5]), LUMP, Calendar("monthly"), tax=flat(0.9, 2))
     assert np.isfinite(res.value).all() and (res.value > 0).all() and np.isfinite(res.nav).all()
     assert (res.after_tax_value >= 0).all()
     assert res.gains_tax[0, 12] == pytest.approx(0.99 * (res.value[0, 12] + res.gains_tax[0, 12]))
@@ -257,37 +270,45 @@ def test_bill_is_capped_and_the_rest_stays_owed():
 # ---------------------------------------------------------------------------
 # An independent reference: shares, prices and average cost per share, in actual dollars
 # ---------------------------------------------------------------------------
-def reference(R, targets, sched, cost, yields, div_rate, gains_rate, every=1, withdraw=None):
-    """Plain-Python calendar rebalancing in a taxable account. Returns (final value, tax paid, final tax)."""
+def reference(R, targets, sched, cost, yields, div_rate, gains_rate, short_rate):
+    """Plain-Python monthly rebalancing in a taxable account, with every purchase kept as its own lot.
+    Returns (final value, tax paid, final tax, short-term gains realized)."""
+
+    def tax_due(short, long):
+        """Bill on net gains, and what carries forward (<= 0 each)."""
+        if short < 0 < long or long < 0 < short:
+            total = short + long
+            short, long = (total, 0.0) if (total > 0) == (short > 0) else (0.0, total)
+        return short_rate * max(short, 0) + gains_rate * max(long, 0), min(short, 0.0), min(long, 0.0)
+
     n, k = R.shape
     contrib = sched.amounts(n)
     price = [1.0] * k
     cash = sched.initial + contrib[0]
     spend = cash / (1 + sum(t * c for t, c in zip(targets, cost)))
-    shares = [spend * t for t in targets]
+    lots = [[[0, spend * t]] for t in targets]  # per fund: [step bought, shares], oldest first
     avg = [1 + c for c in cost]  # average cost per share, costs included
-    realized = carry = paid = 0.0
+    short = long = paid = short_total = 0.0
+    count = lambda i: sum(x for _, x in lots[i])  # noqa: E731
     for t in range(1, n + 1):
         for i in range(k):
             price[i] *= 1 + R[t - 1, i]
             # a dividend of yield / 12 of the value: the price drops by it, and what's left after tax buys shares
             d = price[i] * yields[i] / 12
-            paid += shares[i] * d * div_rate
-            ex = price[i] - d
-            bought = shares[i] * d * (1 - div_rate) / ex
-            avg[i] = (avg[i] * shares[i] + bought * ex) / (shares[i] + bought)
-            shares[i] += bought
-            price[i] = ex
+            held = count(i)
+            paid += held * d * div_rate
+            price[i] -= d
+            bought = held * d * (1 - div_rate) / price[i]
+            avg[i] = (avg[i] * held + bought * price[i]) / (held + bought)
+            lots[i].append([t, bought])
         if t == n:
             break
         tax = 0.0
         if t % 12 == 0:
-            net = realized - carry
-            tax, carry, realized = gains_rate * max(net, 0), max(-net, 0), 0.0
+            tax, short, long = tax_due(short, long)
             paid += tax
         money = contrib[t] - tax
-        value = [s * p for s, p in zip(shares, price)]
-        assert t % every == 0  # monthly calendar only
+        value = [count(i) * price[i] for i in range(k)]
         goal = [(sum(value) + money) * w for w in targets]
         sells = [max(v - g, 0) for v, g in zip(value, goal)]
         buys = [max(g - v, 0) for v, g in zip(value, goal)]
@@ -300,30 +321,219 @@ def reference(R, targets, sched, cost, yields, div_rate, gains_rate, every=1, wi
             g = (need - money) / proceeds
             sells = [s * g for s in sells]
         for i in range(k):
-            q = sells[i] / price[i]
-            realized += q * (price[i] * (1 - cost[i]) - avg[i])
-            shares[i] -= q
+            left = sells[i] / price[i]
+            for lot in lots[i]:  # oldest first
+                q = min(left, lot[1])
+                gain = q * (price[i] * (1 - cost[i]) - avg[i])
+                if t - lot[0] >= 12:
+                    long += gain
+                else:
+                    short += gain
+                    short_total += gain
+                lot[1] -= q
+                left -= q
             q = buys[i] / price[i]
             if q:
-                avg[i] = (avg[i] * shares[i] + q * price[i] * (1 + cost[i])) / (shares[i] + q)
-                shares[i] += q
-    value = sum(s * p for s, p in zip(shares, price))
-    gain = sum(s * (p - a) for s, p, a in zip(shares, price, avg))
-    return value, paid, gains_rate * max(gain + realized - carry, 0.0)
+                avg[i] = (avg[i] * count(i) + q * price[i] * (1 + cost[i])) / (count(i) + q)
+                lots[i].append([t, q])
+            lots[i] = [x for x in lots[i] if x[1] > 0]
+    value = sum(count(i) * price[i] for i in range(k))
+    for i in range(k):
+        for bought, q in lots[i]:
+            gain = q * (price[i] - avg[i])
+            if n - bought >= 12:
+                long += gain
+            else:
+                short += gain
+    return value, paid, tax_due(short, long)[0], short_total
 
 
-@pytest.mark.parametrize("sched", [SCHED, LUMP], ids=["contribute", "lump"])
+@pytest.mark.parametrize("sched", [SCHED, LUMP, ContributionSchedule(0, 1_000)], ids=["contribute", "lump", "monthly"])
+@pytest.mark.parametrize("n", [18, 120])
 @pytest.mark.parametrize("seed", range(4))
-def test_matches_independent_share_level_simulation(sched, seed):
-    R = random_returns(n_runs=1, seed=seed, vol=0.04)
+def test_matches_independent_lot_by_lot_simulation(sched, seed, n):
+    R = random_returns(n_runs=1, n_months=n, seed=seed, vol=0.05, drift=0.01)
     yields = [0.02, 0.04, 0.0, 0.01]
-    res = simulate(R, TARGETS, sched, Calendar("monthly"), tax=TaxPlan(0.15, 0.2, tuple(zip(FUNDS, yields))).for_funds(FUNDS),
-                   costs=RATES)
-    value, paid, final = reference(R[0], TARGETS, sched, RATES, yields, 0.15, 0.2)
-    assert res.gains_tax.sum() > 0
-    assert res.value[0, -1] == pytest.approx(value, rel=1e-10)
-    assert res.taxes.sum() == pytest.approx(paid, rel=1e-9)
-    assert res.final_tax[0] == pytest.approx(final, rel=1e-9)
+    plan = TaxPlan(0.15, 0.2, tuple(zip(FUNDS, yields)), ordinary_rate=0.4)  # dividends all qualified
+    res = simulate(R, TARGETS, sched, Calendar("monthly"), tax=plan.for_funds(FUNDS), costs=RATES)
+    value, paid, final, short = reference(R[0], TARGETS, sched, RATES, yields, 0.15, 0.2, 0.4)
+    if sched.initial:
+        assert abs(short) > 1e-6  # the sample does sell young shares
+    assert res.value[0, -1] == pytest.approx(value, rel=1e-9)
+    assert res.taxes.sum() == pytest.approx(paid, rel=1e-8)
+    assert res.final_tax[0] == pytest.approx(final, rel=1e-8, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Short-term gains
+# ---------------------------------------------------------------------------
+def test_oldest_shares_are_sold_first_and_count_as_long_term_after_12_steps():
+    s = state(0.1, short_rate=0.2, n=40)
+    s.buy(arr(100))
+    for t in range(1, 7):
+        s.month(t, arr(100))
+    s.trade(6, arr(100), arr(100))  # $100 more at step 6; the price is still 1
+    for t in range(7, 13):
+        s.month(t, arr(400))  # the price doubles
+    s.trade(12, arr(400), arr(-300))  # sells the first 100 shares (12 steps old) and 50 of the second
+    assert s.realized[0] == pytest.approx(100) and s.realized_short[0] == pytest.approx(50)
+    s.trade(12, arr(100), arr(-50))  # the rest is all young
+    assert s.realized[0] == pytest.approx(100) and s.realized_short[0] == pytest.approx(75)
+    assert s.final_tax(arr(50))[0] == pytest.approx(0.1 * 100 + 0.2 * (75 + 25))
+    s.month(18, arr(50))  # step 18: what was bought at step 6 turns long-term
+    assert s.final_tax(arr(50))[0] == pytest.approx(0.1 * (100 + 25) + 0.2 * 75)
+
+
+@pytest.mark.parametrize("held,rate", [(11, 0.4), (12, 0.15)])
+def test_long_term_means_12_steps(held, rate):
+    s = state(0.15, short_rate=0.4)
+    s.buy(arr(100))
+    for t in range(1, held + 1):
+        s.month(t, arr(200))
+    s.trade(held, arr(200), arr(-200))
+    assert s.bill(12, arr(1e6)[0])[0] == pytest.approx(rate * 100)
+
+
+@pytest.mark.parametrize("short,long,expected", [
+    (10, 20, (10, 20)), (-10, -20, (-10, -20)),  # same sign: nothing to cancel
+    (30, -20, (10, 0)), (10, -20, (0, -10)), (-30, 20, (-10, 0)), (-10, 20, (0, 10)), (0, -5, (0, -5)),
+])
+def test_net_gains(short, long, expected):
+    got = net_gains(np.array([float(short)]), np.array([float(long)]))
+    assert (got[0][0], got[1][0]) == expected
+
+
+def test_short_and_long_losses_carry_forward_separately():
+    s = state(0.15, short_rate=0.4)
+    liquid = arr(1e6)[0]
+    s.realized[:], s.realized_short[:] = 100, -150
+    assert s.bill(12, liquid)[0] == 0
+    assert s.carryforward_short[0] == 50 and s.carryforward[0] == 0
+    s.realized[:], s.realized_short[:] = 200, 80  # the short loss cancels short gains first
+    assert s.bill(24, liquid)[0] == pytest.approx(0.4 * 30 + 0.15 * 200)
+    s.realized[:] = -70
+    s.bill(36, liquid)
+    assert s.carryforward[0] == 70 and s.carryforward_short[0] == 0
+
+
+def test_the_short_rate_only_matters_when_young_shares_are_sold():
+    R = random_returns(drift=0.012)
+    tax = lambda short: flat(0.15, 4, short)  # noqa: E731
+    for rule in [Calendar("monthly"), Band(0.05)]:
+        low, high = (simulate(R, TARGETS, LUMP, rule, tax=tax(r)) for r in (0.15, 0.4))
+        assert (high.after_tax_value <= low.after_tax_value + 1e-6).all()
+        assert (high.gains_tax[:, 12] > low.gains_tax[:, 12] + 1).any()  # the first year's sales are all short-term
+    # never sells: only the last year's contributions are short-term when cashing out
+    low, high = (simulate(R, TARGETS, SCHED, BuyOnly(), tax=tax(r)) for r in (0.15, 0.4))
+    np.testing.assert_array_equal(low.value, high.value)
+    lump_low, lump_high = (simulate(R, TARGETS, LUMP, NoRebalance(), tax=tax(r)) for r in (0.15, 0.4))
+    np.testing.assert_allclose(lump_low.final_tax, lump_high.final_tax, rtol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Bond interest
+# ---------------------------------------------------------------------------
+def test_ordinary_income_share_sets_the_payout_rate():
+    plan = TaxPlan(0.15, 0.15, (("bond", 0.04), ("stock", 0.02), ("mix", 0.03)), ordinary_rate=0.32,
+                   ordinary=(("bond", 1.0), ("mix", 0.5)))
+    ft = plan.for_funds(["stock", "mix", "bond"])
+    np.testing.assert_allclose(ft.drag, [0.02 * 0.15 / 12, 0.03 * 0.235 / 12, 0.04 * 0.32 / 12])
+    np.testing.assert_allclose(ft.reinvested * (1 - ft.drag), [0.02 * 0.85 / 12, 0.03 * 0.765 / 12, 0.04 * 0.68 / 12])
+    assert ft.short_rate == 0.32
+    with pytest.raises(ValueError):
+        TaxPlan(0.15, 0.15, (), ordinary=(("x", 1.5),))
+
+
+def test_payout_yield_ignores_capital_gain_spikes():
+    dates = pd.date_range("1990-01-15", periods=48, freq="MS") + pd.Timedelta(days=14)
+    paid = pd.Series(0.005, index=dates)
+    paid.iloc[24:] = 0.003
+    paid.iloc[35] = 0.09  # a December capital-gain distribution
+    y = payout_yield(paid)
+    assert (y.index == month_end_label(y.index)).all() and y.index.is_unique
+    np.testing.assert_allclose(y.iloc[:24], 0.06)
+    np.testing.assert_allclose(y.iloc[32:], 0.036)
+
+
+def test_proxy_payouts_come_before_the_funds_own_and_dont_fill_its_gaps(monkeypatch):
+    months = pd.date_range("2000-01-01", periods=60, freq="MS") + pd.Timedelta(days=14)
+    own = pd.Series(0.002, index=months[24:]).drop(months[40])  # a month with no payment
+    paid = {"payouts_NEW": own, "payouts_OLD": pd.Series(0.005, index=months)}
+    monkeypatch.setattr("bt.data.cached", lambda key, fetch, refresh=False: paid[key])
+    settings = {"sources": {"NEW": {"type": "yahoo", "ticker": "NEW"}, "OLD": {"type": "yahoo", "ticker": "OLD"}},
+                "funds": {"NEW": {"chain": ["NEW", "OLD"]}}, "tax": {"interest_history": ["NEW"]}}
+    y = load_interest(settings)["NEW"]
+    assert y.index.is_unique and month_end_label(months[40:41])[0] not in y.index
+    np.testing.assert_allclose(y[:"2002-06-30"], 0.06)
+    np.testing.assert_allclose(y["2002-07-31":], 0.024)
+
+
+@pytest.fixture
+def market_interest(synthetic_universe, synthetic_cpi):
+    """The synthetic market with a bond payout history for AAA: 8% falling to 1%, known from Feb 2001."""
+    months = pd.date_range("2001-02-28", "2009-11-30", freq="ME")
+    interest = pd.DataFrame({"AAA": np.linspace(0.08, 0.01, len(months))}, index=months)
+    return prepare_market(synthetic_universe, {"DDD": 3}, synthetic_cpi, inflation_fallback=0.025, interest=interest)
+
+
+BOND_TAX = TaxPlan(0.15, 0.20, MARKET_TAX.yields, 0.35, (("AAA", 1.0),), interest_history=True)
+
+
+@pytest.mark.parametrize("day", [None, 28])
+def test_yield_table_lines_up_with_each_steps_month(market_interest, day):
+    m = market_interest.for_day(day)
+    table = m.yield_table(["BBB", "AAA"])
+    assert table.shape == (len(m.monthly), 2) and np.isnan(table[:, 0]).all()
+    months = m.monthly.index if day is None else m.step_month
+    got = pd.Series(table[:, 1], index=months)
+    known = market_interest.interest["AAA"]
+    np.testing.assert_array_equal(got.loc["2001-02-28":"2009-10-31"], known.loc[:"2009-10-31"])
+    assert got.loc[:"2001-01-31"].isna().all()  # before the history: the constant yield
+    assert m.yield_table(["BBB"]) is None and m.real().interest is market_interest.interest
+
+
+def test_interest_history_matches_a_constant_yield_when_it_is_constant(market_interest):
+    market_interest.interest = market_interest.interest * 0 + 0.03  # AAA's constant yield in MARKET_TAX
+    const = TaxPlan(0.15, 0.20, MARKET_TAX.yields, 0.35, (("AAA", 1.0),))
+    a, b = (run_single(market_interest, WEIGHTS, "2004-03-31", 4, SCHED, Hybrid(1.2), tax=t) for t in (BOND_TAX, const))
+    np.testing.assert_allclose(a.value, b.value, rtol=1e-12)
+    np.testing.assert_allclose(a.final_tax, b.final_tax, rtol=1e-12)
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("day", [None, 15])
+def test_interest_history_in_rolling_and_single_runs(market_interest, real, day):
+    m = market_interest.for_day(day)
+    rule = Calendar("quarterly")
+    res = run_rolling(m, {"mix": WEIGHTS}, [rule], 3, SCHED, real=real, tax=BOND_TAX)
+    for row in [res.iloc[0], res.iloc[-1]]:
+        one = run_single(m, WEIGHTS, row.start, 3, SCHED, rule, real=real, tax=BOND_TAX)
+        assert row["final_after_tax"] == pytest.approx(one.after_tax_value[0], rel=1e-9)
+        path = daily_path(m, one)
+        assert row["max_drawdown"] == pytest.approx(max_drawdown(path["nav"].to_numpy()), rel=1e-9)
+        assert path["value"].iloc[-1] == pytest.approx(one.value[0, -1], rel=1e-9)
+    # dividend tax in the first month: each fund's value times that month's yield x its rate / 12
+    i = m.monthly.index.get_loc(one.dates[1])
+    R = m.for_mode(real).monthly[one.funds].iloc[i].to_numpy()
+    y = np.array([m.yield_table(["AAA"])[i, 0], 0.02, 0.005])
+    rate = np.array([0.35, 0.15, 0.15])
+    assert one.funds == ["AAA", "BBB", "DDD"]
+    assert one.dividend_tax[0, 1] == pytest.approx((one.holdings[0, 0] * (1 + R) * y * rate / 12).sum(), rel=1e-9)
+
+
+def test_interest_history_in_the_rate_sweep(market_interest):
+    """Each (window, rate) run in the sweep gets its own window's yields: yields fall so far over the years
+    that whether the money lasts depends on the window."""
+    months = market_interest.interest.index
+    market_interest.interest = pd.DataFrame({"AAA": np.linspace(0.6, 0.0, len(months))}, index=months)
+    tax = TaxPlan(0.15, 0.20, MARKET_TAX.yields, 0.9, (("AAA", 1.0),), interest_history=True)
+    sched = ContributionSchedule(50_000, 0, withdraw_years=3, withdraw_rate=0.3)
+    args = (market_interest, {"mix": {"AAA": 80, "BBB": 20}}, [Calendar("quarterly")], 3)
+    rates = [0.20, 0.25, 0.30, 0.35]
+    sweep = success_by_rate(*args, sched, rates, tax=tax).set_index("rate")["success"]
+    each = [run_rolling(*args, dataclasses.replace(sched, withdraw_rate=r), tax=tax)["success"].mean() for r in rates]
+    assert sum(0 < x < 1 for x in each) >= 2  # the sample has windows on both sides
+    np.testing.assert_allclose(sweep[rates], each)
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +541,7 @@ def test_matches_independent_share_level_simulation(sched, seed):
 # ---------------------------------------------------------------------------
 def test_zero_real_gain_still_pays_tax_on_the_nominal_gain():
     pi = np.full(60, 0.003)
-    res = simulate(np.zeros((60, 1)), np.array([1.0]), LUMP, NoRebalance(), tax=state(n=60).tax, inflation=pi, real=True)
+    res = simulate(np.zeros((60, 1)), np.array([1.0]), LUMP, NoRebalance(), tax=flat(0.15, 1), inflation=pi, real=True)
     level = 1.003**60
     assert res.value[0, -1] == pytest.approx(100_000)  # no real gain
     assert res.basis[0, 0] == pytest.approx(100_000 / level)
@@ -398,7 +608,7 @@ def test_the_tax_bill_is_paid_before_the_last_withdrawal():
     R[0, 0] = [1.0, 0.0]  # 46,000 of 92,000 doubles, so a third of every sale is gain
     R[0, 11] = [-0.8, -0.8]
     sched = ContributionSchedule(100_000, 0, withdraw_years=2, withdraw_rate=0.96)  # 8,000 a month
-    res = simulate(R, np.array([0.5, 0.5]), sched, NoRebalance(), tax=state(k=2).tax)
+    res = simulate(R, np.array([0.5, 0.5]), sched, NoRebalance(), tax=flat(0.15, 2))
     assert res.value[0, 11] == pytest.approx(50_000)  # 138,000 - 11 x 8,000
     assert res.gains_tax[0, 12] == pytest.approx(0.15 * 88_000 / 3)
     assert res.withdrawn[0, 12] == pytest.approx(10_000 - 0.15 * 88_000 / 3)
@@ -489,12 +699,20 @@ def test_tax_plan_from_settings(settings):
     assert plan.dividend_rate == settings["tax"]["dividend_rate"] and plan.gains_rate == settings["tax"]["capital_gains_rate"]
     assert all(0 <= y < 0.1 for y in table.values())
     assert hash(plan)  # usable in a cache key
+    assert plan.ordinary_rate == settings["tax"]["ordinary_rate"]
+    shares = dict(plan.ordinary)
+    bonds = [f for f, spec in settings["funds"].items() if spec["category"] == "Bonds"]
+    assert all(shares[f] == 1 for f in bonds) and shares["VOO"] == 0
+    assert set(settings["tax"]["interest_history"]) == set(bonds)
+    assert plan.interest_history and not tax_plan(settings, ["VOO", "QQQ"], account="taxable").interest_history
 
 
 def test_tax_plan_overrides_default_and_errors(settings):
     plan = tax_plan(settings, ["VOO", "NEWFUND"], account="taxable", dividend_rate=0.3, gains_rate=0.2,
                     yields={"VOO": 0.05})
-    assert plan == TaxPlan(0.3, 0.2, (("VOO", 0.05), ("NEWFUND", settings["tax"]["dividend_yield"]["default"])))
+    default = settings["tax"]["dividend_yield"]["default"]
+    assert plan == TaxPlan(0.3, 0.2, (("VOO", 0.05), ("NEWFUND", default)), settings["tax"]["ordinary_rate"],
+                           (("VOO", 0.0), ("NEWFUND", 0.0)))
     ft = plan.for_funds(["VOO"])
     assert ft.drag[0] == pytest.approx(0.05 * 0.3 / 12)
     with pytest.raises(ValueError):

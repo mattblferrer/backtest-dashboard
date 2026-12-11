@@ -47,6 +47,7 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 | D28 | Is tax on real or nominal gains? | Nominal, as in law. In real mode the cost basis is deflated each month, so inflation raises taxable gains. |
 | D29 | How does Monte Carlo generate futures? | A stationary block bootstrap (mean block 12 months) of whole historical months, sampled jointly across funds and CPI, so cross-fund correlation and the inflation link are kept. The sample pool is the months where every fund in the portfolio has data. Sampling whole months reuses their daily paths, so drawdowns stay daily. |
 | D30 | How many paths, and how is the page labelled? | 2,000 paths by default, with a fixed seed from config for repeatable results. Same metrics and percentiles as the rolling page, plus a fan chart. Labelled "Resampled history, not a forecast." |
+| D31 | Short-term gains and bond interest? *(Phase 13d)* | One ordinary income rate (default 22%) for short-term gains and for the `ordinary_share` of each fund's payouts (100% for bond, leveraged and inverse funds). Holding periods are FIFO, 12 monthly steps counts as long-term, and the basis stays average cost. BND and TLT use their actual payout history (12 × the median of the last 12 payments); every other fund keeps a constant yield. |
 
 ---
 
@@ -555,6 +556,15 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 - [x] Gate 13 run (2026-12-11): 984 offline + 25 network tests pass. Five multi-fund mixes, 20-year windows, default rates (15%/15%), $1,000 plus $100 a month: the best rule by median multiple is the same before and after tax in every mix, and only neighbours swap. UPRO/TMF 55/45: hybrid 5.35× → 4.45×, yearly calendar 4.70× → 3.97×, buy-only 3.78× → 3.33×. Median tax drag is 0.87–1.66%/yr; sellers pay more (UPRO/TMF monthly calendar 1.66%, buy-only 1.12%). With a lump sum and no contributions, not selling moves up: in VTI/VXUS/AVUV/BND `none` / `buy_only` go from 3rd to tied 1st. The 4% rule on 100% VOO lasts in 83.4% of windows (88.9% without tax).
 
+### 13d. Short-term gains and bond interest (added after the gate, at the user's request; D31)
+- [x] Short-term gains: shares sold oldest first, short-term when held less than 12 steps, taxed at the ordinary rate. Short- and long-term gains and losses are netted against each other and carried forward separately. *(Average cost still sets the basis. Under FIFO the young shares left are always min(shares held, shares bought in the last 12 steps), so no lots need tracking.)*
+- [x] Ordinary-income share per fund (bond, leveraged and inverse funds 100%) at `ordinary_rate` (22%)
+- [x] Bond funds' actual payouts from Yahoo, through the proxy mutual funds (BND ← VBMFX from 1987, TLT ← VUSTX from 1986), on `MarketData.interest`; `FundTaxes.drag` becomes one value per run, month and fund
+- [x] Data page: ordinary rate, ordinary-income share column, switch for actual bond interest
+- [x] Tests: an independent lot-by-lot simulation, netting cases, holding-period edge, month alignment of the yields, rolling vs. single vs. rate sweep. With the new settings off, taxable results match the Phase 13 commit.
+- [x] Also fixed an IRR bug that predates taxes: when Newton's method overflowed it counted as converged, so a few windows showed an IRR of −100% (e.g. $16,046 on $24,000). They now go to the root search.
+- [x] Results, same mixes and 20-year windows: median tax drag rises by up to 0.06%/yr from short-term rates, 0.13%/yr from ordinary rates on payouts and 0.04%/yr from actual bond interest. 1,024 offline + 26 network tests pass. 100% BND: tax drag 0.64% → 0.93%/yr with contributions, 0.67% → 1.09%/yr for a lump sum. With contributions the best rule is unchanged in every mix. With a lump sum in VOO/BND 60/40, `none` / `buy_only` move from tied 4th to tied 1st of 6 with `hybrid` (the top five medians are within 1%). The 4% rule success rate on VOO stays 83.4%.
+
 ---
 
 ## Phase 14: Monte Carlo (resampled history)
@@ -616,7 +626,7 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes and Monte Carlo are now planned in Phases 8–14. Still out of scope after those phases:
 
-- Tax lots (FIFO/HIFO), short-term vs. long-term gains, state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
+- Choosing tax lots (HIFO, specific shares), state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
 - Spreads that change over time (for example wider in older proxy periods or during crashes), market impact, and fund closures
 - Semi-monthly or bi-weekly contributions
 - Parametric Monte Carlo (normal or fat-tailed models) and user-set expected returns

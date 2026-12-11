@@ -208,8 +208,8 @@ def tax_note_single(sums: dict[str, dict]) -> str:
     num = lambda c: rows[c].astype(float)  # noqa: E731
     paid, gains, net, drag = num("taxes_paid"), num("gains_tax"), num("final_after_tax"), num("tax_drag")
     if len(rows) == 1 or np.allclose(paid, paid.iloc[0]) and np.allclose(net, net.iloc[0]):
-        split = (f" ({money(num('dividend_tax').iloc[0])} on dividends, {money(gains.iloc[0])} on gains from selling)"
-                 if gains.iloc[0] >= 0.5 else " on dividends")
+        split = (f" ({money(num('dividend_tax').iloc[0])} on dividends and interest, {money(gains.iloc[0])} on gains from selling)"
+                 if gains.iloc[0] >= 0.5 else " on dividends and interest")
         text = f" Taxes took {money(paid.iloc[0])}{split} along the way"
         if net.iloc[0] > 0:
             text += f"; selling everything at the end would cost {money(num('final_tax').iloc[0])} more and leave {money(net.iloc[0])}"
@@ -217,7 +217,7 @@ def tax_note_single(sums: dict[str, dict]) -> str:
             text += f". In all, taxes lowered the IRR by {_points(drag.iloc[0])} a year"
         return text + "."
     if gains.max() < 0.5:
-        text = (f" No rule owed tax on sales before the end, so the only tax along the way was on dividends: "
+        text = (f" No rule owed tax on sales before the end, so the only tax along the way was on dividends and interest: "
                 f"{money(paid.min())} to {money(paid.max())}.")
     else:
         most, least = gains.idxmax(), paid.idxmin()
@@ -225,7 +225,7 @@ def tax_note_single(sums: dict[str, dict]) -> str:
                 f"{money(paid[most])} of tax along the way.")
         free = list(rows.index[gains < 0.5])
         if free:
-            text += f" {_rules_list(free)} paid tax only on dividends."
+            text += f" {_rules_list(free)} paid tax only on dividends and interest."
         elif least != most:
             text += f" {rule_label(least)} paid the least, {money(paid[least])}."
     if net.max() > 0:

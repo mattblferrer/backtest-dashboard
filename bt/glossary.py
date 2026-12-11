@@ -104,8 +104,8 @@ METRICS: dict[str, Term] = {
     ),
     "final_tax": Term(
         "Tax to cash out",
-        "Tax due if you sell everything at the end: the gains rate on the remaining gains, plus the last year's "
-        "realized gains, less any losses carried forward.",
+        "Tax due if you sell everything at the end: on the remaining gains, plus the last year's realized gains, "
+        "less any losses carried forward. Gains on shares bought in the last year pay the short-term rate.",
     ),
     "tax_drag": Term(
         "Tax drag",
@@ -256,6 +256,21 @@ TERMS: dict[str, Term] = {
         "Profit locked in by selling: what the sale brought in minus those shares' cost basis. Tax on a year's "
         "realized gains is paid on the next anniversary of the start date. A net loss is carried forward to "
         "cancel later gains.",
+    ),
+    "short_term_gain": Term(
+        "Short-term gain",
+        "A gain on shares held less than a year, taxed like income instead of at the lower long-term rate. The "
+        "oldest shares count as sold first, so after the first year or two most sales are long-term.",
+    ),
+    "ordinary_income": Term(
+        "Ordinary income",
+        "Income taxed at your regular bracket instead of the lower dividend rate. Bond interest is all ordinary "
+        "income; most dividends of US stock funds aren't.",
+    ),
+    "interest_history": Term(
+        "Actual bond interest",
+        "Bond funds paid far more in the past (7–9% a year around 1990) than now. On: each month is taxed on what "
+        "the fund, or its older mutual-fund version, really paid. Off: the constant yield in the table.",
     ),
     "tax_drag": Term(
         "Tax drag",

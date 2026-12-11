@@ -242,3 +242,14 @@ def test_irr_near_total_loss_is_finite():
     assert r[0] == pytest.approx(-0.1171, abs=1e-4)
     disc = (1 + r[0]) ** (-np.arange(241) / 12)
     assert (cf[0] * disc).sum() == pytest.approx(0, abs=1e-6)
+
+
+def test_irr_survives_an_overflowing_newton_step():
+    """Losing runs of long plans used to overflow near -99% a month and come back as an IRR of -100%."""
+    from bt.metrics import irr
+
+    cf = np.full((1, 241), -100.0)  # $24,000 in, $16,046 out, from a guess where Newton overshoots
+    cf[0, -1] = 16_046.149667222384
+    m = (1.0 + irr(cf, guess=0.0033958219565859427)[0]) ** (1 / 12) - 1.0
+    assert m == pytest.approx(-0.0036, abs=1e-4)
+    assert (cf[0] * (1 + m) ** -np.arange(241.0)).sum() == pytest.approx(0, abs=1e-3)

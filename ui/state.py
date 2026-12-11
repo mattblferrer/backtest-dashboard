@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+from dataclasses import astuple
 from pathlib import Path
 
 import pandas as pd
@@ -41,6 +42,7 @@ _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
 _TAX = SETTINGS["tax"]
 _YIELDS = _TAX["dividend_yield"]
+_ORDINARY = _TAX["ordinary_share"]
 FREQS = ["monthly", "quarterly", "yearly"]
 DAY_OPTIONS = ["month_end", *range(1, 29)]  # contribution day choices (decision D25)
 
@@ -74,10 +76,13 @@ PERSISTED = {
     "costs_on": True,
     "cost_commission": float(_COSTS.get("commission_bps", 0.0)),
     **{f"cost_spread::{f}": float(_SPREADS.get(f, _SPREADS.get("default", 0.0))) for f in FUND_ORDER},
-    # taxes (percent): account type, two rates, one dividend yield per fund
+    # taxes (percent): account type, three rates, one dividend yield and ordinary-income share per fund
     "account": _TAX["account"],  # "tax_deferred" | "taxable"
     "tax_dividend": round(float(_TAX["dividend_rate"]) * 100, 4),
     "tax_gains": round(float(_TAX["capital_gains_rate"]) * 100, 4),
+    "tax_ordinary": round(float(_TAX["ordinary_rate"]) * 100, 4),  # short-term gains and interest
+    "tax_interest_history": True,  # bond funds' actual payouts instead of their constant yields
+    **{f"ord_share::{f}": float(_ORDINARY.get(f, _ORDINARY.get("default", 0.0))) * 100 for f in FUND_ORDER},
     **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
 
@@ -198,8 +203,10 @@ def tax_key(funds) -> tuple:
     """
     s = st.session_state
     plan = tax_plan(SETTINGS, sorted(funds), account=s["account"], dividend_rate=s["tax_dividend"] / 100,
-                    gains_rate=s["tax_gains"] / 100, yields={f: s[f"div_yield::{f}"] / 100 for f in funds})
-    return () if plan is None else (plan.dividend_rate, plan.gains_rate, plan.yields)
+                    gains_rate=s["tax_gains"] / 100, yields={f: s[f"div_yield::{f}"] / 100 for f in funds},
+                    ordinary_rate=s["tax_ordinary"] / 100, ordinary={f: s[f"ord_share::{f}"] / 100 for f in funds},
+                    interest_history=s["tax_interest_history"])
+    return () if plan is None else astuple(plan)
 
 
 def build_tax(key: tuple) -> TaxPlan | None:
@@ -208,7 +215,7 @@ def build_tax(key: tuple) -> TaxPlan | None:
 
 def costs_phrase(on: bool) -> str:
     """How taxes and trading are charged, for captions."""
-    account = ("in a taxable account (tax on dividends and on gains from selling)" if taxable()
+    account = ("in a taxable account (tax on dividends, interest and gains from selling)" if taxable()
                else "in a tax-deferred account (no taxes)")
     if not on:
         return f"{account}, with free trading (trading costs are off on the Data and assumptions page)"

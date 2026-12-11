@@ -128,48 +128,70 @@ st.markdown(f'<p class="ep-subtitle">{T["account"].help}</p>', unsafe_allow_html
 
 
 def reset_taxes() -> None:
-    for key in ["tax_dividend", "tax_gains"] + [f"div_yield::{f}" for f in S.FUND_ORDER]:
+    for key in ["tax_dividend", "tax_gains", "tax_ordinary", "tax_interest_history"] + [
+            f"{k}::{f}" for k in ("div_yield", "ord_share") for f in S.FUND_ORDER]:
         st.session_state[key] = S.PERSISTED[key]
 
 
-c1, c2, c3 = st.columns(3, vertical_alignment="bottom")
+c1, c2, c3 = st.columns(3)
 c1.number_input("Dividend tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_dividend",
-                help="Tax on every fund's dividends, paid each month.")
-c2.number_input("Capital gains tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_gains",
+                help="Tax on qualified dividends, paid each month.")
+c2.number_input("Long-term gains tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_gains",
                 help=f"{T['realized_gain'].help} {T['cost_basis'].help}")
-c3.button("Reset to settings.yaml", on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
+c3.number_input("Ordinary income tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_ordinary",
+                help=f"Your income tax bracket: the rate on bond interest and short-term gains. "
+                     f"{T['short_term_gain'].help}")
+history_funds = S.SETTINGS["tax"]["interest_history"]
+c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+c1.toggle(f"Use the interest bond funds actually paid ({', '.join(history_funds)})", key="tax_interest_history",
+          help=T["interest_history"].help)
+c2.button("Reset to settings.yaml", on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
           width="stretch")
-yield_col, drag_col = "Dividend yield (%)", "Dividend tax a year"
+yield_col, ord_col, drag_col = "Dividend yield (%)", "Taxed as ordinary income (%)", "Tax on payouts a year"
+rate_mix = S.TaxPlan(st.session_state["tax_dividend"] / 100, ordinary_rate=st.session_state["tax_ordinary"] / 100)
 tax_table = pd.DataFrame([{
     "Fund": f, "Category": S.FUND_CATEGORY[f], "Description": S.FUND_LABELS[f],
     yield_col: float(st.session_state[f"div_yield::{f}"]),
-    drag_col: st.session_state[f"div_yield::{f}"] / 100 * st.session_state["tax_dividend"] / 100,
+    ord_col: float(st.session_state[f"ord_share::{f}"]),
+    drag_col: st.session_state[f"div_yield::{f}"] / 100 * rate_mix.payout_rate(st.session_state[f"ord_share::{f}"] / 100),
 } for f in order])
 edited = st.data_editor(
     tax_table, hide_index=True, width="stretch",
-    disabled=[c for c in tax_table.columns if c != yield_col],
+    disabled=[c for c in tax_table.columns if c not in (yield_col, ord_col)],
     column_config={
         yield_col: st.column_config.NumberColumn(min_value=0.0, max_value=20.0, step=0.1, format="%.2f",
                                                  help=T["dividend_yield"].help),
+        ord_col: st.column_config.NumberColumn(min_value=0.0, max_value=100.0, step=5.0, format="%.0f",
+                                               help=T["ordinary_income"].help),
         drag_col: st.column_config.NumberColumn(format="percent",
-                                                help="Share of the fund's value lost to dividend tax every year."),
+                                                help="Share of the fund's value lost to tax on its payouts "
+                                                     "every year, at the yield in this table."),
     },
 )
 changed = False
-for f, v in zip(edited["Fund"], edited[yield_col]):
-    v = 0.0 if pd.isna(v) else float(v)
-    if v != st.session_state[f"div_yield::{f}"]:
-        st.session_state[f"div_yield::{f}"] = v
-        changed = True
+for prefix, col in [("div_yield", yield_col), ("ord_share", ord_col)]:
+    for f, v in zip(edited["Fund"], edited[col]):
+        v = 0.0 if pd.isna(v) else float(v)
+        if v != st.session_state[f"{prefix}::{f}"]:
+            st.session_state[f"{prefix}::{f}"] = v
+            changed = True
 if changed:
     st.rerun()
 st.caption(
     ("These apply now: **Account** in Your plan is Taxable. " if S.taxable() else
      "These aren't used now, because **Account** in Your plan is Tax-deferred. ")
     + "Yields are each fund's average since launch, held constant over time, including the years filled by "
-    "proxies. Every dividend gets the one rate, though bond interest and leveraged or inverse funds' payouts are "
-    "usually taxed more. Change the defaults under `tax` in settings.yaml."
+    "proxies, except for bond funds' actual interest. Change the defaults under `tax` in settings.yaml."
 )
+interest = S.market().interest
+if st.session_state["tax_interest_history"]:
+    if interest is None:
+        st.warning("The bond funds' past payouts couldn't be loaded, so their constant yields are used.",
+                   icon=":material/cloud_off:")
+    else:
+        st.caption("Interest actually paid, including the older mutual funds used as proxies: " + "; ".join(
+            f"{f} {y.max():.1%} at its highest ({y.idxmax():%Y}), {y.min():.1%} at its lowest ({y.idxmin():%Y}), "
+            f"{y.iloc[-1]:.1%} now" for f, y in ((f, interest[f].dropna()) for f in interest)) + ".")
 
 st.subheader("Spliced price history")
 st.markdown(f'<p class="ep-subtitle">{T["proxy"].help} Each fund uses its real prices from launch and '

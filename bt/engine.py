@@ -272,6 +272,7 @@ class MarketData:
     step_day: int | None = None  # None: month-end steps; N: the first trading day on or after day N
     step_month: pd.DatetimeIndex | None = None  # contribution day only: month-end label of each step's month
     daily_inflation: pd.Series | None = None  # contribution day only: per-day CPI rate on `daily.index`
+    interest: pd.DataFrame | None = None  # bond funds' payout yield (annual) by month-end x fund, for taxes
     _real: MarketData | None = field(default=None, repr=False, compare=False)
     _nominal: MarketData | None = field(default=None, repr=False, compare=False)  # real copies: the nominal market
     _base: MarketData | None = field(default=None, repr=False, compare=False)  # contribution day: month-end market
@@ -322,6 +323,7 @@ class MarketData:
                 step_day=self.step_day,
                 step_month=self.step_month,
                 daily_inflation=self.daily_inflation,
+                interest=self.interest,
                 _nominal=self,
             )
         return self._real
@@ -379,6 +381,14 @@ class MarketData:
         pi = self.inflation.reindex(self.monthly.index).to_numpy()
         return sliding_window_view(pi[1:], n_months)[pos]
 
+    def yield_table(self, funds: list[str]) -> np.ndarray | None:
+        """(n_steps, n_funds) payout yields of the bond funds whose actual history is known, aligned with
+        `monthly` (each step's month); NaN elsewhere. None if no fund in `funds` has any."""
+        if self.interest is None or not set(funds) & set(self.interest.columns):
+            return None
+        months = self.monthly.index if self.step_month is None else self.step_month
+        return self.interest.reindex(index=months, columns=list(funds)).ffill().to_numpy(dtype=float)
+
     def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
         """CPI rise over the n_months steps after each start (e.g. 0.8 = prices up 80%)."""
         if self.inflation is None:
@@ -422,6 +432,7 @@ def prepare_market(
     cpi: pd.Series | None = None,
     inflation_fallback: float = 0.025,
     step_day=None,
+    interest: pd.DataFrame | None = None,
 ) -> MarketData:
     """Build monthly + daily return tables from spliced fund series.
 
@@ -429,6 +440,7 @@ def prepare_market(
     `cpi` (monthly index level) is optional; without it the market has no real-dollar mode.
     step_day: "month_end" / None (default), or 1-28 for each month's step on the first trading day
     on or after that day (the same as `prepare_market(...).for_day(step_day)`).
+    interest: bond funds' payout yields by month-end x fund (`bt.data.load_interest`), used only for taxes.
     """
     leverage = leverage or {}
     monthly, daily = {}, {}
@@ -462,6 +474,7 @@ def prepare_market(
         inflation=inflation,
         inflation_filled=filled,
         inflation_interpolated=interpolated,
+        interest=interest,
         _daily_all=daily_all,
         _cpi=cpi,
         _inflation_fallback=inflation_fallback,
@@ -524,6 +537,7 @@ def _step_market(base: MarketData, day: int) -> MarketData:
         step_day=day,
         step_month=months,
         daily_inflation=daily_infl,
+        interest=base.interest,
         _base=base,
     )
 
@@ -531,13 +545,14 @@ def _step_market(base: MarketData, day: int) -> MarketData:
 def load_market(settings: dict | None = None, refresh: bool = False, step_day=None) -> MarketData:
     """Convenience: build the full universe from config and prepare it (with CPI for real mode).
 
-    If CPI can't be loaded (offline with no cache), the market still loads, without real mode.
+    If CPI can't be loaded (offline with no cache), the market still loads, without real mode; without
+    the bond funds' payouts, their interest is taxed at their constant yields.
     step_day: the contribution day ("month_end" / None, or 1-28); see `MarketData.for_day`.
     """
     import logging
 
     from bt.config import load_settings
-    from bt.data import build_universe, load_cpi
+    from bt.data import build_universe, load_cpi, load_interest
 
     settings = settings or load_settings()
     universe = build_universe(settings, refresh)
@@ -547,7 +562,12 @@ def load_market(settings: dict | None = None, refresh: bool = False, step_day=No
     except Exception as exc:  # network down and nothing cached
         logging.getLogger(__name__).warning("CPI unavailable (%s): real-dollar mode is off", exc)
         cpi = None
-    return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"], step_day=step_day)
+    try:
+        interest = load_interest(settings, refresh)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("bond payouts unavailable (%s): using constant yields", exc)
+        interest = None
+    return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"], step_day=step_day, interest=interest)
 
 
 # ---------------------------------------------------------------------------
@@ -579,7 +599,7 @@ class RunResult:
     gains_tax: np.ndarray | None = None  # (n_runs, n+1) tax on realized gains, paid on anniversaries
     final_tax: np.ndarray | None = None  # (n_runs,) tax due if everything is sold at the end
     basis: np.ndarray | None = None  # (n_runs, k) cost basis at the end
-    dividend_drag: np.ndarray | None = None  # (k,) monthly dividend-tax drag, for daily paths
+    dividend_drag: np.ndarray | None = None  # (n_runs, n, k) monthly dividend-tax drag, for daily paths
 
     @property
     def n_months(self) -> int:
@@ -727,8 +747,8 @@ def simulate(
             rate = None  # free trading: skip the cost step so results are bit-identical
     taxes = None
     if tax is not None:
-        if tax.drag.shape != (k,):
-            raise ValueError("tax must hold one entry per fund")
+        if tax.drag.shape not in {(k,), (n_runs, n, k)}:
+            raise ValueError("tax must hold one entry per fund, or one per run, month and fund")
         if real and inflation is None:
             raise ValueError("taxes in real dollars need inflation: gains are taxed in nominal dollars")
         taxes = TaxState(tax, n_runs, n, rate, inflation if real else None)
@@ -813,7 +833,7 @@ def simulate(
             if rate is not None:
                 tr, paid[:, t] = apply_costs(tr, cash, rate, h)
             if taxes is not None:
-                taxes.trade(h, tr)
+                taxes.trade(t, h, tr)
             h = h + tr
             h[np.abs(h) < 1e-9] = 0.0  # tidy float noise from full rebalances
             units = units + c / nav[:, t]
@@ -825,7 +845,7 @@ def simulate(
             h, units, tr, paid[:, t], sold[:, t] = wd.step(t, h, pre, units, nav[:, t], targets, rule, rate, check,
                                                            bill)
             if taxes is not None:
-                taxes.trade(held, tr)
+                taxes.trade(t, held, tr)
             if keep_trades:
                 trades_hist[:, t] = tr
         holdings[:, t], value[:, t], units_hist[:, t], contributed[t] = h, h.sum(axis=1), units, total_in
@@ -861,7 +881,7 @@ def simulate(
         retire_value=None if wd is None else wd.retire_value,
         **({} if taxes is None else dict(
             dividend_tax=taxes.dividend_tax, gains_tax=taxes.gains_tax, final_tax=taxes.final_tax(h),
-            basis=taxes.basis, dividend_drag=tax.drag)),
+            basis=taxes.basis, dividend_drag=taxes.drag)),
     )
 
 
@@ -969,7 +989,7 @@ def run_single(
     infl = step_inflation(market, schedule, [start], n, tax)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
                    costs=cost_vector(costs, funds), inflation=infl, real=market.is_real,
-                   tax=fund_taxes(tax, funds), **kwargs)
+                   tax=fund_taxes(tax, market, funds, [start], n), **kwargs)
     res.real = market.is_real
     res.step_day = market.step_day
     i = market.monthly.index.get_loc(start)
@@ -977,9 +997,15 @@ def run_single(
     return res
 
 
-def fund_taxes(tax: TaxPlan | None, funds: list[str]) -> FundTaxes | None:
-    """A tax plan's rates in `funds` order, or None for a tax-deferred account."""
-    return None if tax is None else tax.for_funds(funds)
+def fund_taxes(tax: TaxPlan | None, market: MarketData, funds: list[str], starts, n_months: int) -> FundTaxes | None:
+    """A tax plan's rates for `funds` over the n_months steps after each start, or None for a tax-deferred account."""
+    if tax is None:
+        return None
+    table = market.yield_table(funds) if tax.interest_history else None
+    if table is None:
+        return tax.for_funds(funds)
+    pos = market.monthly.index.get_indexer(market.step_label(np.atleast_1d(pd.to_datetime(starts))))
+    return tax.for_funds(funds, sliding_window_view(table[1:], n_months, axis=0)[pos].transpose(0, 2, 1))
 
 
 def step_inflation(market: MarketData, schedule: ContributionSchedule, starts, n_months: int,
@@ -1000,7 +1026,8 @@ def step_inflation(market: MarketData, schedule: ContributionSchedule, starts, n
 
 def dividend_decay(labels: pd.DatetimeIndex, drag: np.ndarray) -> np.ndarray:
     """(n_days, k) factor that spreads each step's dividend-tax drag evenly (geometrically) over its days:
-    (1 - drag) ^ (days so far / days in the span). `labels` are the days' steps (`MarketData.span_labels`)."""
+    (1 - drag) ^ (days so far / days in the span). `labels` are the days' steps (`MarketData.span_labels`);
+    drag is (k,), or (n_days, k) with each day's step's drag."""
     s = pd.Series(1.0, index=range(len(labels)))
     by = s.groupby(np.asarray(labels))
     share = (by.cumsum() / by.transform("size")).to_numpy()
@@ -1024,7 +1051,7 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     step = pd.Index(dates).get_indexer(label)  # step t covers the days labelled dates[t]
     growth = (1.0 + d).groupby(label).cumprod().to_numpy()
     if result.dividend_drag is not None:
-        growth = growth * dividend_decay(label, result.dividend_drag)
+        growth = growth * dividend_decay(label, result.dividend_drag[run][step - 1])
     h_prev = result.holdings[run][step - 1]  # holdings after the previous step's trades
     value = (h_prev * growth).sum(axis=1)
     units = result.units[run][step - 1]

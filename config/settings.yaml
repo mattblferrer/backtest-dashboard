@@ -198,10 +198,18 @@ costs:
 # ---------------------------------------------------------------------------
 # Taxes (decisions D26-D28)
 #   account: tax_deferred (no tax: 401(k), IRA and the like) or taxable.
-#   Taxable: dividends are taxed at `dividend_rate` every month, as a drag of
-#   dividend_yield x dividend_rate / 12. Gains realized by selling (average cost) are taxed at
-#   `capital_gains_rate` on each anniversary; net losses carry forward. Cashing out at the end
-#   taxes the remaining gains.
+#   Taxable: payouts are taxed every month, as a drag of dividend_yield x rate / 12. Gains realized
+#   by selling (average cost, oldest shares first) are taxed on each anniversary; net losses carry
+#   forward. Cashing out at the end taxes the remaining gains.
+#   dividend_rate: qualified dividends. capital_gains_rate: shares held 12 months or more.
+#   ordinary_rate: short-term gains and the `ordinary_share` of each fund's payouts. 22% is the
+#   federal bracket most people paying 15% on dividends and long-term gains are in; set your own.
+#   ordinary_share: 1 for bond interest and for leveraged and inverse funds, whose payouts are mostly
+#   interest. Stock funds are 0 (all qualified), which is too low for international funds, whose
+#   dividends are only partly qualified.
+#   interest_history: bond funds taxed on what they, and the older mutual funds that are their
+#   proxies, actually paid (BND ~9% a year in the late 1980s, 2% in 2021) instead of the constant
+#   yield. The yield is 12 x the median of the last 12 payments.
 #   dividend_yield: yearly distributions / price, constant over time and also used in proxy
 #   periods. Each fund's average since launch (Yahoo distributions, 2026-12-11), rounded to 0.1%.
 #   `default` applies to any fund not listed.
@@ -210,6 +218,21 @@ tax:
   account: tax_deferred
   dividend_rate: 0.15
   capital_gains_rate: 0.15
+  ordinary_rate: 0.22
+  interest_history: [BND, TLT]
+  ordinary_share:
+    default: 0
+    BND: 1
+    TLT: 1
+    TMF: 1
+    TQQQ: 1
+    SSO: 1
+    UPRO: 1
+    QLD: 1
+    SH: 1
+    SPXU: 1
+    PSQ: 1
+    SQQQ: 1
   dividend_yield:
     default: 0.02
     VOO: 0.018

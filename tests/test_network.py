@@ -429,6 +429,20 @@ def test_contribution_day_pages_run_without_errors():
     assert "Years lasted" in day_table(at)
 
 
+def test_bond_payout_history():
+    """Bond funds' interest goes back to the 1980s through their proxies, without capital-gain spikes."""
+    from bt.data import load_interest
+
+    y = load_interest()
+    assert list(y.columns) == ["BND", "TLT"]
+    assert y["BND"].dropna().index[0].year == 1987 and y["TLT"].dropna().index[0].year == 1986
+    for fund in y:
+        year = y[fund].dropna().groupby(y[fund].dropna().index.year).mean()
+        assert 0.06 < year[1990] < 0.10 and 0.01 < year[2021] < 0.03, fund
+        assert y[fund].max() < 0.10  # VUSTX paid out 14% in 1992, mostly capital gains
+        assert (y[fund].dropna().pct_change().dropna().abs() < 0.25).all(), fund  # no jump where the proxy hands over
+
+
 def test_taxable_account_pages_run_without_errors():
     """Headless run in a taxable account: after-tax columns and takeaways on every page, and the Data page's inputs."""
     from streamlit.testing.v1 import AppTest
@@ -474,6 +488,11 @@ def test_taxable_account_pages_run_without_errors():
     at.number_input(key="tax_gains").set_value(25.0).run()
     ok(at, "gains rate edited")
     assert any("These apply now" in c.value for c in at.caption)
+    assert any("Interest actually paid" in c.value and "BND" in c.value and "TLT" in c.value for c in at.caption)
+    at.number_input(key="tax_ordinary").set_value(35.0).run()
+    at.toggle(key="tax_interest_history").set_value(False).run()
+    ok(at, "ordinary rate and interest history edited")
+    assert not any("Interest actually paid" in c.value for c in at.caption)
     at.switch_page("ui/page_start_dates.py").run()
     ok(at, "start dates after the edit")
     assert at.session_state["tax_gains"] == 25.0 and at.session_state["div_yield::VOO"] == before
@@ -482,7 +501,8 @@ def test_taxable_account_pages_run_without_errors():
     at.switch_page("ui/page_data.py").run()
     at.button(key="reset_taxes").click().run()
     ok(at, "taxes reset")
-    assert at.session_state["tax_gains"] == 15.0
+    assert at.session_state["tax_gains"] == 15.0 and at.session_state["tax_ordinary"] == 22.0
+    assert at.session_state["tax_interest_history"] is True
 
     at.switch_page("ui/page_last.py").run()
     next(b for b in at.button if b.label == "Turn on withdrawals").click().run()
