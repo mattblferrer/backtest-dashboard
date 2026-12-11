@@ -49,6 +49,22 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 | D30 | How many paths, and how is the page labelled? | 2,000 paths by default, with a fixed seed from config for repeatable results. Same metrics and percentiles as the rolling page, plus a fan chart. Labelled "Resampled history, not a forecast." |
 | D31 | Short-term gains and bond interest? *(Phase 13d)* | One ordinary income rate (default 22%) for short-term gains and for the `ordinary_share` of each fund's payouts (100% for bond, leveraged and inverse funds). Holding periods are FIFO, 12 monthly steps counts as long-term, and the basis stays average cost. BND and TLT use their actual payout history (12 × the median of the last 12 payments); every other fund keeps a constant yield. |
 
+### Decisions for Phases 15–16 (proposed; confirm or change before each phase starts)
+
+| # | Question | Recommended default |
+|---|----------|---------------------|
+| D32 | Which contribution schedules? | `monthly` (default, bit-identical), `semi_monthly` (two a month), `weekly` (the last trading day of each week) and `daily` (every trading day). |
+| D33 | How big is each contribution? | The plan keeps its **monthly** amount, split evenly over that month's contribution days ($100 a month is about $23 a week). Every schedule has put in the same total by each monthly step, so a comparison shows timing and nothing else. |
+| D34 | Which days does a month's money arrive on? | The days **leading up to** that month's step, as if invested as it is earned. The start date is unchanged (lump sum plus the first month's amount), and nothing is added after the last contribution step. So more frequent means earlier: daily money arrives about half a month sooner on average. Spreading it over the days *after* the step would make it later and flip the sign of the result. Semi-monthly = the step plus the 15th for a month-end step; a day-N step pairs with day N + 15 (N ≤ 13), day N − 15 (N ≥ 16), or month-end (N = 14, 15). |
+| D35 | Do rules run on every contribution? | Between monthly steps a rule only **places** the money: `none` / `calendar` / `band` split it by target, `buy_only` / `hybrid` water-fill it. Checks that sell (calendar dates, bands, `k × target`) stay monthly, so a comparison isn't mixed up with checking more often. |
+| D36 | What stays monthly? | Withdrawals, tax bills, the yearly raise, Monte Carlo sampling, and every result reported by month. |
+| D37 | How does IRR see contributions inside a month? | Each month's money counts as one cash flow on its average day. The error should be far below 0.001%/yr; a test checks it against the exact daily cash flows. |
+| D38 | Which kind of forecast comes into scope? | One kind: resampled history **shifted to a return assumption** the user sets or accepts. Volatility, crashes and the links between funds still come from history. The amended scope is in 16a. |
+| D39 | What is an assumption? | A compound yearly return in actual dollars for each group (stocks, bonds, long Treasuries), plus T-bills and inflation. Every fund takes its group's number, so QQQ gets the same as VOO: its 14.9%/yr since 1985 isn't assumed to repeat. Any fund can be overridden. |
+| D40 | What are the starting numbers? | Bonds, long Treasuries, T-bills: today's yields from FRED (`GS10` 4.97%, `GS20` 5.37%, `TB3MS` 4.12% in Nov 2026). Inflation: the 10-year breakeven (`T10YIE`, 2.1%). Stocks: the S&P chain's real return since 1928 (5.9%) plus that inflation, about 8.1%. The valuation-based alternative (1 / CAPE = 2.6% real, about 4.8%) is offered as a preset, not the default: see the evidence in Phase 16. |
+| D41 | What about leveraged and inverse funds? | They follow from the numbers above and can't be set on their own: yearly log return changes by `L × (the underlying's change) + (1 − L) × (change in the T-bill rate)`. |
+| D42 | Where do forecasts show? | Only on "What might happen?", behind a switch: **As in history** (default, unchanged) or **My assumptions**. Every other page stays purely historical. |
+
 ---
 
 ## Phase 0: Project setup
@@ -607,6 +623,115 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 ---
 
+## Phase 15: Semi-monthly, weekly and daily contributions
+
+**Approach.** The engine keeps its 12 steps a year, and contributions also arrive on days inside each month. The alternative, a daily engine, was rejected: 12 steps a year is built into the rules, tax years, withdrawals and Monte Carlo, and it would run rules 21 times as often, which changes results for a different reason.
+
+**What to expect** (prototype, 2026-12-11: $1,000 plus $100 a month, 20-year windows, no costs). Monthly run through the new loop matches the engine to 14 digits. Change in final value against month-end, median and 5th–95th percentile:
+
+| | Semi-monthly | Weekly | Daily |
+|---|---|---|---|
+| 100% VOO | +0.1% (−0.2 to +0.2) | +0.2% (−0.3 to +0.5) | +0.3% (−0.2 to +0.5) |
+| UPRO/TMF 55/45, yearly calendar | +0.4% (+0.3 to +0.6) | +0.8% (+0.6 to +1.0) | +0.8% (+0.6 to +1.0) |
+| UPRO/TMF 55/45, hybrid | +0.7% (−3 to +12) | +1.3% (−4 to +76) | +1.3% (−5 to +76) |
+
+So the schedule hardly matters, and most of what's there is the half month's head start (D34). The exception is threshold rules on leveraged funds, where a small nudge moves a sale by a month. The page should say both.
+
+### 15a. Contribution days (`bt/engine.py`, `config/settings.yaml`)
+- [ ] Update `docs/SPEC.md` first; remove "Semi-monthly or bi-weekly schedules are out of scope"
+- [ ] `ContributionSchedule.frequency` (default `monthly`) and `defaults.contribution_frequency`. It travels in the schedule, so every cache key picks it up.
+- [ ] `deposit_table(market, frequency)`: for each month of market data, the share of the month's amount arriving on each trading day (rows sum to 1), and how early it arrives on average. Memoized on the market; works with any contribution day.
+
+### 15b. Engine (`bt/engine.py`, `bt/rules.py`, `bt/tax.py`, `bt/metrics.py`)
+- [ ] `simulate(..., deposits=)` takes that table, the within-month growth table `intramonth_growth` already builds, and which market months each run goes through (`pos`, as in `intramonth_max_drawdown`). Rolling windows and Monte Carlo then work the same way. `monthly` passes nothing and takes today's code path.
+- [ ] `Rule.place(holdings, targets, cash)`: D35's placement, which never sells
+- [ ] Units are bought at that day's NAV. Holdings now change inside a month, so the engine tracks the daily drawdown itself, and `daily_path` uses the engine's daily values.
+- [ ] Trading costs on every contribution. They are per dollar, so frequency adds none; say so, since a fixed fee per order would.
+- [ ] Taxes: money added mid-month earns and is taxed on part of that month's dividend, and its basis is deflated for part of the month in real mode. Shares count as bought at the step that ends their month, so none turns long-term early.
+- [ ] IRR dates each month's flow by the table's average day (D37): `irr` takes flow times per run
+- [ ] Pass it through `run_single`, `run_batch`, `success_by_rate`, `value_paths` and `montecarlo_paths`
+
+### 15c. Speed
+Monte Carlo, 2,000 paths × 30 years, 4 funds, one rule, daily contributions: the simple loop took 4 s for target-split rules and 19–23 s for `buy_only` / `hybrid`, far over budget.
+- [ ] Target-split rules a month at a time instead of a day at a time (prototype: 0.8 s)
+- [ ] A water-fill without sorting for contributions inside a month (prototype: 3× faster, same answer to 1e-11). Monthly steps keep the current one, to stay bit-identical.
+- [ ] Budget: rolling benchmark under ~5 s on any schedule; Monte Carlo with 5 rules under ~15 s (tax-deferred), ~30 s (taxable). If it misses, weekly and daily start at 1,000 paths.
+
+### 15d. UI
+- [ ] "Your plan": a **How often** selector (Monthly, Twice a month, Weekly, Daily) under the monthly contribution, persisted, with a caption giving the rough size of each contribution. Off monthly, "Contribution day" becomes "Monthly check day", because rules and withdrawals still run then.
+- [ ] What if… page: "Does the contribution day matter?" gains the four schedules, with a takeaway that separates the head start from the schedule
+- [ ] Glossary and narrative; README and CLAUDE.md at the end
+
+### 15e. Tests
+- [ ] `monthly` is bit-identical (the golden values in `tests/test_timing.py`, plus a real-data snapshot)
+- [ ] The table: shares sum to 1; the right number of days per schedule; holidays, short weeks, pre-1952 Saturdays; never outside its month's span
+- [ ] Total contributed by each step is the same on every schedule
+- [ ] An independent day-by-day simulation in plain Python matches, for every rule, with costs, taxes, real dollars, a contribution day and withdrawals
+- [ ] Constant daily return: the final value matches the closed form
+- [ ] `place` never sells and places all the cash; weights still sum to 1
+- [ ] Rolling matches single runs, and the engine's drawdown matches `daily_path`
+- [ ] Monte Carlo fed the rolling windows' own months still reproduces `run_rolling`
+- [ ] IRR against the exact daily cash flows; speed within budget; network AppTest scenario
+
+**Gate 15:** run `pytest`, `pytest -m network` and both benchmarks, report how much each schedule changes outcomes by rule, wait for go-ahead.
+
+---
+
+## Phase 16: Forecasts from return assumptions
+
+### The amendment
+Today's scope rules out "Forecasting of any kind beyond resampling the past" and "Parametric Monte Carlo and user-set expected returns". Replace both with:
+
+> **In scope:** forecasts that run the plan through resampled history shifted to a stated return assumption. The assumption is always shown, always the user's to change, and labelled as an assumption.
+>
+> **Out of scope:** predicting where the market goes next (price, macro or machine-learning models, market timing); changing weights, contributions or rules because of a forecast; parametric return models (normal or fat-tailed); and presenting any forecast as the default or as advice.
+
+Parametric models stay out because shifted history already keeps the fat tails, the links between funds and the daily paths leveraged funds need.
+
+**Why it's worth doing.** History's average is itself a forecast, and a generous one for some funds. At D40's numbers the arithmetic takes 100% TQQQ from 14.8% to about −6% a year: the Nasdaq's 14.9% becomes 8.1%, three times over, and borrowing costs about 1 point more than its 1985–2026 average.
+
+**What past data says** (prototype, 2026-12-11; each forecast uses only data from before its start month, except that bond yields are simply read off on the day):
+- *Bonds:* the starting yield has been a very good guide to the next 10 years. Typical miss 0.6 points a year for BND and 2.2 for TLT, against 3.1 and 3.9 for the average so far. Hence D40.
+- *Stocks:* valuation is a mixed guide. Over 20 years, 1 / CAPE missed by 2.3 points a year against 3.7 for the average so far (starts since 1926), but by 2.2 against 1.7 for starts since 1985. Hence a preset, not the default.
+- *The range:* for 100% VOO starts from 1948 on, the real return landed inside the resampled 5th–95th percentile range 99% of the time over 10 years and 97% over 20, instead of 90%, and a little above the middle. So the range needs no extra widening. But that is only about three separate 20-year periods, all from one successful country.
+
+### 16a. Scope and wording
+- [ ] Update `docs/SPEC.md` first, then apply the amendment to "Out of scope" below
+- [ ] Reword what would no longer be true: the footer (`app.py`, README, SPEC, network test) becomes "Simulation based on historical data, not advice."; README's opening line. "Resampled history, not a forecast." stays for **As in history**.
+
+### 16b. Assumptions (`config/settings.yaml`, `bt/data.py`, new `bt/forecast.py`)
+- [ ] `forecast` section: groups, each fund's group, each leveraged or inverse fund's underlying fund, the starting numbers with the date checked, and the CAPE preset
+- [ ] Yields and breakeven from FRED through the existing cache, with `settings.yaml` as the fallback. CAPE is typed in with its date, not downloaded: Yale's file stops in September 2023, and the current one is an Excel file at an address that changes.
+- [ ] `Assumptions`: frozen and hashable, so it can be a cache key
+
+### 16c. Applying them (`bt/forecast.py`, `bt/montecarlo.py`)
+- [ ] For each fund, the constant monthly growth factor that moves its compound return **over that portfolio's pool** to the assumption. Leveraged and inverse funds use D41 (checked: the rule predicts a 3× fund's change to four decimals). Inflation is shifted the same way.
+- [ ] Apply it where the dividend-tax drag is already applied: monthly returns in `gather`, spread over days in `intramonth_growth`. Costs, taxes, withdrawals, real dollars and Phase 15 then need no changes.
+- [ ] `run_montecarlo(..., assume=None)`; `None` is bit-identical
+
+### 16d. UI ("What might happen?")
+- [ ] A **Returns** switch (D42). With **My assumptions**: the inputs, a preset picker (starting numbers, valuation-based, history's own), and a table of each held fund's yearly return in history next to what is assumed
+- [ ] The banner becomes "A forecast built on the returns you assumed"; the chances table adds an **As in history** column beside the assumed one
+- [ ] "What if I'm wrong?": the chances with stocks 2 points lower and 2 points higher, for the chosen portfolio and rule
+- [ ] Glossary and narrative; README and CLAUDE.md at the end
+
+### 16e. Track record
+- [ ] `python -m bt.forecast --check`: the tests above in code (forecast from every past start using only earlier data; how often reality landed inside the range), so the claims can be rerun
+- [ ] A short "How good would this have been?" expander with the result and the few-independent-periods caveat
+
+### 16f. Tests
+- [ ] No assumptions is bit-identical; assuming history's own returns changes nothing (to rounding)
+- [ ] The pool's compound return equals the assumption for every unlevered fund; sampled paths' average log growth matches within sampling error
+- [ ] Volatility and correlations are unchanged by the shift
+- [ ] D41 against rebuilding a 3× and a −1× fund from shifted daily returns and a shifted T-bill rate
+- [ ] Drawdowns still match a path run through the single-run engine; real mode uses the assumed inflation
+- [ ] Offline: no FRED means the `settings.yaml` numbers, with a note
+- [ ] The track-record check never uses data from after the start date
+
+**Gate 16 (hard stop):** run `pytest`, `pytest -m network` and the benchmark; report the track record, and the example portfolios' chances under history and under assumptions, wait for go-ahead.
+
+---
+
 ## Reference: data availability (approximate, check against the downloaded data)
 
 | Fund | Real data from | Proxy chain | Proxy history from |
@@ -635,10 +760,10 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 ## Out of scope (for now)
 
-Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes and Monte Carlo are now planned in Phases 8–14. Still out of scope after those phases:
+Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes and Monte Carlo were added in Phases 8–14. Three of the items below are proposed for Phases 15–16 and stay out of scope until those phases are approved:
 
 - Choosing tax lots (HIFO, specific shares), state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
 - Spreads that change over time (for example wider in older proxy periods or during crashes), market impact, and fund closures
-- Semi-monthly or bi-weekly contributions
-- Parametric Monte Carlo (normal or fat-tailed models) and user-set expected returns
-- Forecasting of any kind beyond resampling the past
+- Semi-monthly, weekly or daily contributions (*proposed: Phase 15*); bi-weekly contributions
+- Parametric Monte Carlo (normal or fat-tailed models) (stays out); user-set expected returns (*proposed: Phase 16*)
+- Forecasting of any kind beyond resampling the past (*proposed amendment: Phase 16*)
