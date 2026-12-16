@@ -1,6 +1,6 @@
 # Backtest Dashboard
 
-A personal Streamlit tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history; it does not forecast or give advice.
+A personal Streamlit tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history, and can show what a plan would do under returns you assume; it doesn't predict markets or give advice.
 
 What it does that testfol.io / Portfolio Visualizer don't:
 
@@ -9,6 +9,7 @@ What it does that testfol.io / Portfolio Visualizer don't:
 - **Rising contributions**: initial lump sum, then a monthly amount that steps up every year, added monthly, twice a month, weekly or daily.
 - **Rolling windows**: every monthly start date for 20- or 30-year horizons, summarized as percentiles, across many portfolios and rules at once.
 - **Resampled history (Monte Carlo)**: thousands of possible futures made from real past months, run through the same rules, costs and taxes.
+- **Your own return assumptions**: the same futures, shifted so each fund's average return is one you choose, next to what history alone gives.
 - **Transparent leveraged- and inverse-ETF simulation**: you control each fund's expense ratio and borrowing cost, and the app shows how each simulation tracks its real fund (TQQQ, SSO, UPRO, QLD, TMF, SH, SPXU, PSQ, SQQQ).
 
 ## Funds
@@ -53,7 +54,7 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, how often it go
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. **Does the contribution day or schedule matter?** reruns the same plan with month-end, day-1 and day-15 contributions (plus your plan's day), then monthly, twice a month, weekly and daily. |
 | **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Will it last?** | With **Then withdraw** on: how often the money lasted from every start month (per portfolio and rule), success rate by withdrawal rate, and every window's value path with the ones that ran out highlighted. |
-| **What might happen?** | Monte Carlo: your plan run through 2,000 futures made by replaying past months in a new order. A fan chart of portfolio value, the chances of reaching a target, of ending below what you put in or (with withdrawals) of the money lasting, and the same percentile table. Choose which year's history to start from, and the sampling settings. |
+| **What might happen?** | Monte Carlo: your plan run through 2,000 futures made by replaying past months in a new order. A fan chart of portfolio value, the chances of reaching a target, of ending below what you put in or (with withdrawals) of the money lasting, and the same percentile table. Choose which year's history to start from, and the sampling settings. Switch **Returns** to **My assumptions** to set the yearly return of stocks, bonds and long Treasuries yourself. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
 | **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, trading costs (on/off, commission, an editable half-spread per fund), tax rates, an editable dividend yield and ordinary-income share per fund, and a switch for the interest bond funds actually paid, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
@@ -71,6 +72,7 @@ python -m bt.rolling --withdraw   # success rates of the withdrawal plan in sett
                                   # and --frequency weekly (semi_monthly, weekly or daily contributions)
                                   # and --taxable (a taxable account)
 python -m bt.montecarlo           # Monte Carlo percentiles next to rolling windows (--years, --paths, --block, --seed, --from-year, --withdraw, ...)
+python -m bt.forecast             # today's starting numbers for return assumptions (--check: how good such forecasts would have been)
 pytest                            # offline tests (synthetic data, ~15 s)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
 ```
@@ -110,6 +112,8 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 
 **Monte Carlo**: `montecarlo` in `config/settings.yaml`: the number of paths, the average block length, the random seed and the page's starting target.
 
+**Return assumptions**: `forecast` in `config/settings.yaml`: each fund's group, the fund each leveraged or inverse fund tracks, the starting numbers used when FRED can't be reached, and the CAPE ratio with the date it was looked up.
+
 **Defaults** (contributions, contribution day, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
 
 ## Rules
@@ -138,6 +142,7 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 
   These are approximations of what the funds would have done. Constant dividend yields are the crudest part.
 - **Rolling windows overlap heavily.** With data back to 1985 (Nasdaq) or 1990 (developed ex-US), a 30-year window has only one independent stretch of history. The percentiles describe *when you started* within that one history, not independent outcomes. The **How do all start dates compare?** page shows the counts.
+- **Assumed returns are only as good as the assumption.** They move every replayed month by a constant, so the average changes but crashes, volatility and the links between funds stay as they were. Leveraged and inverse funds follow the fund they track: at 8.1% a year for the Nasdaq instead of its past 14.9%, TQQQ goes from 14.8% to about −6%. Bond yields have been a good guide to the next 10 years; stock valuations have a mixed record, so they are an option and not the starting point. In a taxable account, bond funds' dividend tax still uses their actual past payouts.
 - **Monte Carlo is resampled history, not a forecast.** Each path is a chain of random stretches of past months, 12 months long on average (a stationary block bootstrap). All funds and inflation replay the same month together, so they move together as they did. It can only reuse months that happened. Things to keep in mind:
   - The range is much wider than the rolling windows', and that's the point: overlapping windows understate it. Over 30 years, 100% VOO's IRR runs from 2.0% (5th percentile) to 15.7% (95th) resampled, against 7.5% to 13.9% across rolling windows. The 4% rule lasts in 83% of paths, against 89% of windows.
   - Patterns slower than a stretch get cut up, such as a crash and its long recovery or a decade of inflation. That tends to widen the range. With 120-month stretches VOO's 5th-to-95th-percentile IRR range narrows from 13.6 to 11.2 points.
@@ -177,6 +182,7 @@ bt/rules.py             rebalancing rules
 bt/rolling.py           rolling-window runner, percentiles, crash overlap
 bt/deposits.py          contributions inside the month (twice a month, weekly, daily)
 bt/montecarlo.py        Monte Carlo: resampled history (block bootstrap)
+bt/forecast.py          return assumptions for Monte Carlo, and their track record
 bt/metrics.py           CAGR, IRR, drawdown
 bt/tax.py               taxable accounts: tax on payouts, cost basis, short- and long-term gains tax
 bt/charts.py            Plotly figures, table formatting, HTML results table and mix bar
@@ -190,4 +196,4 @@ tests/                  pytest (offline by default; `-m network` for real data)
 
 ---
 
-*Historical simulation, not a forecast or advice.*
+*Simulation based on historical data, not advice.*

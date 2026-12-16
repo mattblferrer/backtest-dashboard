@@ -21,9 +21,11 @@ from bt.data import build_fund, cached_first_date
 from bt.deposits import FREQUENCIES
 from bt.engine import (ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, parse_step_day,
                        run_single)
+from bt.forecast import (NUMBERS, Assumptions, assumption_table, assumptions, group_of, history_numbers, move_group,
+                         starting_numbers, track_record)
 from bt.letf import letf_funds, validate_letf
 from bt.metrics import head_start, max_drawdown, summarize
-from bt.montecarlo import Sampling, fan_percentiles, montecarlo_paths, pool_table, run_montecarlo
+from bt.montecarlo import Sampling, fan_percentiles, history_pool, montecarlo_paths, pool_table, run_montecarlo
 from bt.rolling import TAX_METRICS, crash_overlap, percentile_table, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
 from bt.tax import TaxPlan, tax_plan
@@ -44,6 +46,9 @@ _COSTS = SETTINGS["costs"]
 _SPREADS = _COSTS["half_spread_bps"]
 _TAX = SETTINGS["tax"]
 _MC = SETTINGS["montecarlo"]
+_FC = SETTINGS["forecast"]
+_FC_START = {**_FC["start"], "stocks": (1 + _FC["start"]["stocks_real"]) * (1 + _FC["start"]["inflation"]) - 1}
+GROUP_LABELS = {g: spec["label"] for g, spec in _FC["groups"].items()}
 FIRST_YEAR = 1926  # the earliest data any fund's proxies have
 _YIELDS = _TAX["dividend_yield"]
 _ORDINARY = _TAX["ordinary_share"]
@@ -94,6 +99,12 @@ PERSISTED = {
     "mc_paths": int(_MC["n_paths"]),
     "mc_block": int(_MC["mean_block_months"]),
     "mc_seed": int(_MC["seed"]),
+    "returns_mode": "history",  # "history" | "assumed" (decision D42)
+    # assumed yearly returns, T-bills and inflation (percent); today's values are filled in on first use
+    **{f"fc_{k}": round(_FC_START[k] * 100, 2) for k in NUMBERS},
+    "fc_own": [],  # funds that don't take their group's number
+    **{f"fc_rate::{f}": round(_FC_START[g] * 100, 2) for f, g in _FC["fund_group"].items()},
+    "fc_source": "",  # where the current numbers came from; "" until first use
     **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
 
@@ -466,32 +477,101 @@ def sampling_key() -> tuple:
 
 @st.cache_data(show_spinner="Resampling history…", max_entries=8)
 def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
-                   sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = ()) -> pd.DataFrame:
+                   sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (),
+                   assume: tuple = ()) -> pd.DataFrame:
     return run_montecarlo(get_market(letf, stamp).for_day(day), {name: dict(w) for name, w in ports},
                           [build_rule(r) for r in specs], years, ContributionSchedule(*sched), Sampling(*sample),
-                          real=real, costs=dict(costs) or None, tax=build_tax(tax))
+                          real=real, costs=dict(costs) or None, tax=build_tax(tax), assume=build_assume(assume))
 
 
 @st.cache_data(show_spinner="Resampling history…", max_entries=16)
 def get_fan(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
-            sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = ()) -> tuple:
+            sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (), assume: tuple = ()) -> tuple:
     """(value percentiles by month, first withdrawal step or None) of the paths `get_montecarlo` runs."""
     res = montecarlo_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
                            ContributionSchedule(*sched), Sampling(*sample), real=real, costs=dict(costs) or None,
-                           tax=build_tax(tax))
+                           tax=build_tax(tax), assume=build_assume(assume))
     return fan_percentiles(res), res.withdraw_start
 
 
-def montecarlo_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool) -> pd.DataFrame:
+def montecarlo_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool,
+                       assume: tuple = ()) -> pd.DataFrame:
     funds = {f for w in ports.values() for f in w}
     return get_montecarlo(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()), specs,
                           int(years), schedule(), real, sampling_key(), cost_key(funds), contribution_day(),
-                          tax_key(funds))
+                          tax_key(funds), assume)
 
 
-def montecarlo_fan(weights: dict[str, float], spec: tuple, years: int, real: bool) -> tuple:
+def montecarlo_fan(weights: dict[str, float], spec: tuple, years: int, real: bool, assume: tuple = ()) -> tuple:
     return get_fan(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
-                   sampling_key(), cost_key(weights), contribution_day(), tax_key(weights))
+                   sampling_key(), cost_key(weights), contribution_day(), tax_key(weights), assume)
+
+
+def assume_key() -> tuple:
+    """`Assumptions` arguments from the What might happen? page; () when returns are as in history.
+
+    Part of every Monte Carlo cache key.
+    """
+    s = st.session_state
+    if s["returns_mode"] == "history":
+        return ()
+    own = {f: s[f"fc_rate::{f}"] / 100 for f in s["fc_own"]}
+    return _assume_args(assumptions(SETTINGS, {k: s[f"fc_{k}"] / 100 for k in NUMBERS}, own))
+
+
+def _assume_args(a: Assumptions) -> tuple:
+    return a.returns, a.tbills, a.inflation, a.underlying
+
+
+def build_assume(key: tuple) -> Assumptions | None:
+    return Assumptions(*key) if key else None
+
+
+def move_stocks(key: tuple, points: float) -> tuple:
+    """The same assumptions with every stock fund returning `points` percentage points more a year."""
+    return _assume_args(move_group(build_assume(key), SETTINGS, "stocks", points / 100))
+
+
+def holds_stocks(weights: dict[str, float]) -> bool:
+    return any(group_of(SETTINGS, f) == "stocks" for f in weights)
+
+
+def fill_assumptions(preset: str, funds: tuple = ()) -> None:
+    """Fill in the assumption inputs: "start", "valuation" or "history" (averages over the months that every
+    fund in `funds` has). Runs before the widgets are drawn (a button callback, or on first use)."""
+    s = st.session_state
+    if preset == "history":
+        mkt = market()
+        values = history_numbers(mkt, SETTINGS, history_pool(mkt, list(funds), sampling_key()[3]))
+        source = ("history's averages over the months all the chosen portfolios share, with VOO for stocks, BND for "
+                  "bonds and TLT for long Treasuries.")
+    else:
+        nums = starting_numbers(SETTINGS, valuation=preset == "valuation")
+        values, v = nums.values, _FC["valuation"]
+        source = (f"1 / CAPE ({v['cape']:g}, looked up {v['checked']:%b %Y}) plus inflation for stocks."
+                  if preset == "valuation" else
+                  f"the S&P 500's return after inflation since 1928 ({_FC['start']['stocks_real']:.1%} a year) plus "
+                  "assumed inflation for stocks.")
+        if nums.dates:
+            source += f" Bond and T-bill yields and expected inflation are from FRED ({max(nums.dates.values()):%b %Y})."
+        if nums.missing:
+            source += (f" {', '.join(nums.missing)} couldn't be loaded, so those numbers are from "
+                       f"{_FC['checked']:%b %Y}.")
+    for k in NUMBERS:
+        s[f"fc_{k}"] = round(values[k] * 100, 2)
+    s["fc_own"] = []
+    s["fc_source"] = source
+
+
+def assumed_returns(weights: dict[str, float], assume: tuple) -> pd.DataFrame:
+    """Each held fund's yearly return in its portfolio's pool of history, and what is assumed."""
+    mkt, funds = day_market(contribution_day()), list(weights)
+    return assumption_table(mkt, funds, history_pool(mkt, funds, sampling_key()[3]), build_assume(assume))
+
+
+@st.cache_data(show_spinner="Making each forecast from what was known at the time…", max_entries=2)
+def get_track_record(letf: tuple, stamp: float) -> dict[str, pd.DataFrame]:
+    return track_record(get_market(letf, stamp), SETTINGS)
 
 
 def montecarlo_pools(ports: dict[str, dict[str, float]]) -> pd.DataFrame:

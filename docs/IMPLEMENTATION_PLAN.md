@@ -698,39 +698,44 @@ Parametric models stay out because shifted history already keeps the fat tails, 
 - *The range:* for 100% VOO starts from 1948 on, the real return landed inside the resampled 5th–95th percentile range 99% of the time over 10 years and 97% over 20, instead of 90%, and a little above the middle. So the range needs no extra widening. But that is only about three separate 20-year periods, all from one successful country.
 
 ### 16a. Scope and wording
-- [ ] Update `docs/SPEC.md` first, then apply the amendment to "Out of scope" below
-- [ ] Reword what would no longer be true: the footer (`app.py`, README, SPEC, network test) becomes "Simulation based on historical data, not advice."; README's opening line. "Resampled history, not a forecast." stays for **As in history**.
+- [x] Update `docs/SPEC.md` first, then apply the amendment to "Out of scope" below
+- [x] Reword what would no longer be true: the footer (`app.py`, README, SPEC, network test) becomes "Simulation based on historical data, not advice."; README's opening line. "Resampled history, not a forecast." stays for **As in history**.
 
 ### 16b. Assumptions (`config/settings.yaml`, `bt/data.py`, new `bt/forecast.py`)
-- [ ] `forecast` section: groups, each fund's group, each leveraged or inverse fund's underlying fund, the starting numbers with the date checked, and the CAPE preset
-- [ ] Yields and breakeven from FRED through the existing cache, with `settings.yaml` as the fallback. CAPE is typed in with its date, not downloaded: Yale's file stops in September 2023, and the current one is an Excel file at an address that changes.
-- [ ] `Assumptions`: frozen and hashable, so it can be a cache key
+- [x] `forecast` section: groups, each fund's group, each leveraged or inverse fund's underlying fund, the starting numbers with the date checked, and the CAPE preset
+- [x] Yields and breakeven from FRED through the existing cache, with `settings.yaml` as the fallback. CAPE is typed in with its date, not downloaded: Yale's file stops in September 2023, and the current one is an Excel file at an address that changes.
+- [x] `Assumptions`: frozen and hashable, so it can be a cache key
 
 ### 16c. Applying them (`bt/forecast.py`, `bt/montecarlo.py`)
-- [ ] For each fund, the constant monthly growth factor that moves its compound return **over that portfolio's pool** to the assumption. Leveraged and inverse funds use D41 (checked: the rule predicts a 3× fund's change to four decimals). Inflation is shifted the same way.
-- [ ] Apply it where the dividend-tax drag is already applied: monthly returns in `gather`, spread over days in `intramonth_growth`. Costs, taxes, withdrawals, real dollars and Phase 15 then need no changes.
-- [ ] `run_montecarlo(..., assume=None)`; `None` is bit-identical
+- [x] For each fund, the constant monthly growth factor that moves its compound return **over that portfolio's pool** to the assumption. Leveraged and inverse funds use D41 (checked: the rule predicts a 3× fund's change to four decimals). Inflation is shifted the same way. *(on real data, rebuilding UPRO, SH and TMF from shifted days agrees with the rule to about 0.003 points of log return a year, and SQQQ to 0.11)*
+- [x] Apply it where the dividend-tax drag is already applied: monthly returns in `gather`, spread over days in `intramonth_growth`. Costs, taxes, withdrawals, real dollars and Phase 15 then need no changes. *(one gap: the actual bond payouts used for dividend tax stay as they were in history)*
+- [x] `run_montecarlo(..., assume=None)`; `None` is bit-identical *(48 real-data result tables unchanged)*
 
 ### 16d. UI ("What might happen?")
-- [ ] A **Returns** switch (D42). With **My assumptions**: the inputs, a preset picker (starting numbers, valuation-based, history's own), and a table of each held fund's yearly return in history next to what is assumed
-- [ ] The banner becomes "A forecast built on the returns you assumed"; the chances table adds an **As in history** column beside the assumed one
-- [ ] "What if I'm wrong?": the chances with stocks 2 points lower and 2 points higher, for the chosen portfolio and rule
-- [ ] Glossary and narrative; README and CLAUDE.md at the end
+- [x] A **Returns** switch (D42). With **My assumptions**: the inputs, a preset picker (starting numbers, valuation-based, history's own), and a table of each held fund's yearly return in history next to what is assumed *(three fill-in buttons instead of a picker)*
+- [x] The banner becomes "A forecast built on the returns you assumed"; the chances table adds an **As in history** column beside the assumed one
+- [x] "What if I'm wrong?": the chances with stocks 2 points lower and 2 points higher, for the chosen portfolio and rule
+- [x] Glossary and narrative; README and CLAUDE.md at the end
 
 ### 16e. Track record
-- [ ] `python -m bt.forecast --check`: the tests above in code (forecast from every past start using only earlier data; how often reality landed inside the range), so the claims can be rerun
-- [ ] A short "How good would this have been?" expander with the result and the few-independent-periods caveat
+- [x] `python -m bt.forecast --check`: the tests above in code (forecast from every past start using only earlier data; how often reality landed inside the range), so the claims can be rerun *(stocks use Shiller's own returns since 1871, downloaded for this check only)*
+- [x] A short "How good would this have been?" expander with the result and the few-independent-periods caveat *(behind a toggle, since it takes a few seconds)*
 
 ### 16f. Tests
-- [ ] No assumptions is bit-identical; assuming history's own returns changes nothing (to rounding)
-- [ ] The pool's compound return equals the assumption for every unlevered fund; sampled paths' average log growth matches within sampling error
-- [ ] Volatility and correlations are unchanged by the shift
-- [ ] D41 against rebuilding a 3× and a −1× fund from shifted daily returns and a shifted T-bill rate
-- [ ] Drawdowns still match a path run through the single-run engine; real mode uses the assumed inflation
-- [ ] Offline: no FRED means the `settings.yaml` numbers, with a note
-- [ ] The track-record check never uses data from after the start date
+- [x] No assumptions is bit-identical; assuming history's own returns changes nothing (to rounding)
+- [x] The pool's compound return equals the assumption for every unlevered fund; sampled paths' average log growth matches within sampling error
+- [x] Volatility and correlations are unchanged by the shift
+- [x] D41 against rebuilding a 3× and a −1× fund from shifted daily returns and a shifted T-bill rate
+- [x] Drawdowns still match a path run through the single-run engine; real mode uses the assumed inflation
+- [x] Offline: no FRED means the `settings.yaml` numbers, with a note
+- [x] The track-record check never uses data from after the start date
 
 **Gate 16 (hard stop):** run `pytest`, `pytest -m network` and the benchmark; report the track record, and the example portfolios' chances under history and under assumptions, wait for go-ahead.
+
+**Gate 16 result** (2026-12-16):
+- *Track record* (typical miss, points a year): BND's starting yield 0.5 against 3.2 for the average so far, TLT's 2.3 against 4.2 (10 years). Stocks' 1 / CAPE 2.3 against 3.7 since 1926, but 2.2 against 1.7 since 1985 (20 years). The 5th–95th percentile range held 98% of 10-year and 99% of 20-year outcomes (the prototype said 99% and 97%), from only about 8 and 4 separate periods.
+- *Chance of reaching $100,000 in 20 years* (default plan), as in history → assumed (stocks 8.1%): 100_voo 66% → 59%, 100_qqq 88% → 59%, 100_tqqq 77% → 40%.
+- *Chance of ending below what was put in*: 3% → 5%, 1% → 9%, 13% → 41%.
 
 ---
 
@@ -762,10 +767,12 @@ Parametric models stay out because shifted history already keeps the fat tails, 
 
 ## Out of scope (for now)
 
-Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes, Monte Carlo and more frequent contributions were added in Phases 8–15. Two of the items below are proposed for Phase 16 and stay out of scope until that phase is approved:
+Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes, Monte Carlo, more frequent contributions and forecasts from stated return assumptions were added in Phases 8–16. Still out of scope:
 
 - Choosing tax lots (HIFO, specific shares), state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
 - Spreads that change over time (for example wider in older proxy periods or during crashes), market impact, and fund closures
 - Bi-weekly contributions
-- Parametric Monte Carlo (normal or fat-tailed models) (stays out); user-set expected returns (*proposed: Phase 16*)
-- Forecasting of any kind beyond resampling the past (*proposed amendment: Phase 16*)
+- Parametric return models (normal or fat-tailed)
+- Predicting where the market goes next (price, macro or machine-learning models, market timing)
+- Changing weights, contributions or rules because of a forecast
+- Presenting any forecast as the default or as advice

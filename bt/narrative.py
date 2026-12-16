@@ -327,6 +327,25 @@ def montecarlo(results: pd.DataFrame, outcomes: pd.DataFrame, years: int, target
     return text
 
 
+def assumed_note(outcomes: pd.DataFrame, history: pd.DataFrame, target: float) -> str:
+    """How the chances on assumed returns compare with replaying history as it was.
+
+    Both are `outcome_table` results for the same plan. With withdrawals it compares how often the money lasted.
+    """
+    key = "success" if "success" in outcomes else "reach_target"
+    what = "the money lasted" if key == "success" else f"it reached {money(target)}"
+    top = outcomes[key].idxmax()
+    text = (f" These are your assumed returns, not a prediction. For {_combo(*top)}, {what} in "
+            f"{fmt_chance(outcomes.loc[top, key])} of paths, against {fmt_chance(history.loc[top, key])} with returns as "
+            "in history.")
+    gap = (outcomes[key] - history[key]).reindex(outcomes.index)
+    far = gap.abs().idxmax()
+    if far != top and abs(gap[far]) >= 0.005:
+        text += (f" The assumptions matter most for {_combo(*far)}: {fmt_chance(outcomes.loc[far, key])} against "
+                 f"{fmt_chance(history.loc[far, key])}.")
+    return text
+
+
 def withdraw_note_rolling(results: pd.DataFrame, unit: str = "windows") -> str:
     """Success-rate sentence across windows or resampled paths (empty when the plan has no withdrawal phase)."""
     if "success" not in results:

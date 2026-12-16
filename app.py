@@ -25,6 +25,6 @@ PAGES = [
 page = st.navigation(PAGES)
 
 S.plan_sidebar()
-st.sidebar.caption("Historical simulation, not a forecast or advice.")
+st.sidebar.caption("Simulation based on historical data, not advice.")
 
 page.run()

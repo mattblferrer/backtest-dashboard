@@ -159,6 +159,17 @@ backtest-dashboard/
 - **UI**: a **What might happen?** page with the fan chart, those chances, the percentile table, a target value, a "use history from" year, and sampling settings (paths, block length, seed).
 - **Speed**: 2,000 paths × 30 years × 5 rules in under about 10 s.
 
+## Forecasts from return assumptions (`bt/forecast.py`, `bt/montecarlo.py`)
+
+- **In scope**: forecasts that run the plan through resampled history shifted to a stated return assumption. The assumption is always shown, always the user's to change, and labelled as an assumption.
+- **Out of scope**: predicting where the market goes next (price, macro or machine-learning models, market timing); changing weights, contributions or rules because of a forecast; parametric return models (normal or fat-tailed); and presenting any forecast as the default or as advice.
+- **An assumption** is a compound yearly return in actual dollars for each group (stocks, bonds, long Treasuries), plus the T-bill rate and inflation. Every unleveraged fund takes its group's number unless it is set on its own.
+- **How it is applied**: each fund's monthly growth is multiplied by one constant, so that its compound return over that portfolio's pool of months equals the assumption. The constant is spread evenly over each month's trading days. Inflation is shifted the same way. Volatility, crashes and the links between funds still come from history, and the rest of the engine doesn't change.
+- **Leveraged and inverse funds** follow from their underlying fund and can't be set: yearly log return changes by `L × (the underlying's change) + (1 − L) × (change in the T-bill rate)`.
+- **Starting numbers** (`forecast` in `settings.yaml`): bonds, long Treasuries, T-bills and inflation from FRED (`GS10`, `GS20`, `TB3MS`, `T10YIE`), with dated values in settings as the fallback; stocks = the S&P 500's real return since 1928 plus that inflation. Presets: the starting numbers, a valuation-based stock return (1 / CAPE plus inflation), and history's averages.
+- **UI**: only on **What might happen?**, behind a switch: **As in history** (the default, unchanged and bit-identical) or **My assumptions**. The page then shows what is assumed next to history, the chances under both, and the chances if stocks return 2 points a year less or more.
+- **Track record**: `python -m bt.forecast --check` makes each forecast from every past start with only earlier data and compares it with what happened.
+
 ## Rolling windows (`bt/rolling.py`)
 
 - For window lengths of 20 and 30 years (configurable), run every monthly start date where full data exists.
@@ -184,7 +195,7 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
   3b. **Will it last?** (with a withdrawal phase): success rates, success rate by withdrawal rate, and every window's value path with depleted runs highlighted.
   3c. **What might happen?**: Monte Carlo fan chart, chances of reaching a target, and percentiles across resampled paths.
   4. **Data check**: spliced series with proxy boundaries, simulated vs. actual for every leveraged and inverse fund, and yearly CPI inflation.
-- A small footer: "Historical simulation, not a forecast or advice."
+- A small footer: "Simulation based on historical data, not advice."
 
 ## Tests (`tests/`)
 

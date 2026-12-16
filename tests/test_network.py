@@ -195,7 +195,7 @@ def test_streamlit_app_runs_without_errors():
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
     ok(at, "default page")
     assert at.title[0].value == "What if I'd started in…?"
-    assert any("Historical simulation, not a forecast or advice." in c.value for c in at.caption)
+    assert any("Simulation based on historical data, not advice." in c.value for c in at.caption)
     assert len(at.get("plotly_chart")) == 3
 
     pages = {
@@ -667,3 +667,89 @@ def test_contribution_schedule_pages_run_without_errors():
     for path in ("last", "might_happen", "start_dates"):
         at.switch_page(f"ui/page_{path}.py").run()
         ok(at, path)
+
+
+def test_forecast_track_record_on_real_data():
+    """The evidence behind Phase 16's starting numbers (decision D40) still holds."""
+    from bt.config import load_settings
+    from bt.engine import load_market
+    from bt.forecast import track_record
+
+    settings = load_settings()
+    rec = track_record(load_market(settings), settings)
+    assert (rec["bonds"]["guide"] < rec["bonds"]["average"]).all()  # yields beat the average so far
+    assert rec["bonds"].loc["BND", "guide"] < 0.01
+    stocks = rec["stocks"]
+    assert stocks["guide"].iloc[0] < stocks["average"].iloc[0] and stocks["guide"].iloc[1] > stocks["average"].iloc[1]
+    assert (rec["range"]["inside"] > 0.9).all()
+
+
+def test_assumed_returns_page_runs_without_errors():
+    """Headless run of "My assumptions": presets, a fund of its own, leveraged funds, real, taxable, withdrawals."""
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def control(at, key):
+        return next(w for w in at.get("segmented_control") if w.key == key)
+
+    def takeaway(at):
+        return next(h.value for h in at.get("html") if "ep-takeaway" in h.value)
+
+    def press(at, label):
+        next(b for b in at.button if b.label == label).click().run()
+        ok(at, label)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    at.switch_page("ui/page_might_happen.py").run()
+    ok(at, "default")
+    before = takeaway(at)
+    control(at, "returns_mode").set_value("assumed").run()
+    ok(at, "assumed")
+    assert any("A forecast built on the returns you assumed" in w.value for w in at.warning)
+    assert not any("not a forecast" in w.value for w in at.warning)
+    assert "not a prediction" in takeaway(at)
+    start = at.number_input(key="fc_stocks").value
+    assert 5 < start < 12 and any("FRED" in c.value for c in at.caption)
+    assert any("as in history" in " ".join(map(str, d.value.columns)) for d in at.dataframe)
+    assert any(s.value == "What if I'm wrong?" for s in at.subheader)
+
+    press(at, "Valuation-based")
+    assert at.number_input(key="fc_stocks").value < start
+    press(at, "History's averages")
+    assert at.number_input(key="fc_stocks").value > start
+    press(at, "Starting numbers")
+    assert at.number_input(key="fc_stocks").value == start
+    at.multiselect(key="fc_own").set_value(["QQQ"]).run()
+    at.number_input(key="fc_rate::QQQ").set_value(12.0).run()
+    ok(at, "QQQ on its own")
+    at.toggle(key="fc_check").set_value(True).run()
+    ok(at, "track record")
+
+    # it survives a page switch
+    at.switch_page("ui/page_start_dates.py").run()
+    ok(at, "start dates")
+    at.switch_page("ui/page_might_happen.py").run()
+    assert at.session_state["returns_mode"] == "assumed" and at.number_input(key="fc_rate::QQQ").value == 12.0
+
+    at.selectbox(key="mc_fan_variant").set_value("100_tqqq").run()
+    at.selectbox(key="frequency").set_value("weekly").run()
+    control(at, "account").set_value("taxable").run()
+    control(at, "dollars").set_value("real").run()
+    ok(at, "taxable, real, weekly")
+    at.number_input(key="plan_initial").set_value(100_000).run()
+    at.toggle(key="withdraw_on").set_value(True).run()
+    ok(at, "withdrawing")
+    assert "the money lasted in" in takeaway(at)
+
+    at.toggle(key="withdraw_on").set_value(False).run()
+    at.number_input(key="plan_initial").set_value(1_000).run()
+    at.selectbox(key="frequency").set_value("monthly").run()
+    control(at, "account").set_value("tax_deferred").run()
+    control(at, "dollars").set_value("nominal").run()
+    control(at, "returns_mode").set_value("history").run()
+    ok(at, "back to history")
+    assert takeaway(at) == before

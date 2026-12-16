@@ -289,6 +289,7 @@ class MarketData:
     step_month: pd.DatetimeIndex | None = None  # contribution day only: month-end label of each step's month
     daily_inflation: pd.Series | None = None  # contribution day only: per-day CPI rate on `daily.index`
     interest: pd.DataFrame | None = None  # bond funds' payout yield (annual) by month-end x fund, for taxes
+    tbill: pd.Series | None = None  # T-bill rate (annual decimal) on every trading day, for return assumptions
     _deposits: dict = field(default_factory=dict, repr=False, compare=False)  # frequency -> DepositTable
     _real: MarketData | None = field(default=None, repr=False, compare=False)
     _nominal: MarketData | None = field(default=None, repr=False, compare=False)  # real copies: the nominal market
@@ -341,6 +342,7 @@ class MarketData:
                 step_month=self.step_month,
                 daily_inflation=self.daily_inflation,
                 interest=self.interest,
+                tbill=self.tbill,
                 _nominal=self,
             )
         return self._real
@@ -406,6 +408,14 @@ class MarketData:
         months = self.monthly.index if self.step_month is None else self.step_month
         return self.interest.reindex(index=months, columns=list(funds)).ffill().to_numpy(dtype=float)
 
+    def tbill_by_step(self) -> np.ndarray:
+        """(n_steps,) average T-bill rate (annual decimal) over each step's span."""
+        if self.tbill is None:
+            raise ValueError("no T-bill rate loaded")
+        days, mpos, _ = span_days(self)
+        return (pd.Series(self.tbill.reindex(days).to_numpy()).groupby(mpos).mean()
+                .reindex(range(len(self.monthly.index))).to_numpy())
+
     def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
         """CPI rise over the n_months steps after each start (e.g. 0.8 = prices up 80%)."""
         if self.inflation is None:
@@ -450,6 +460,8 @@ def prepare_market(
     inflation_fallback: float = 0.025,
     step_day=None,
     interest: pd.DataFrame | None = None,
+    tbill: pd.Series | float | None = None,
+    tbill_fallback: float = 0.0,
 ) -> MarketData:
     """Build monthly + daily return tables from spliced fund series.
 
@@ -458,6 +470,8 @@ def prepare_market(
     step_day: "month_end" / None (default), or 1-28 for each month's step on the first trading day
     on or after that day (the same as `prepare_market(...).for_day(step_day)`).
     interest: bond funds' payout yields by month-end x fund (`bt.data.load_interest`), used only for taxes.
+    tbill: annual T-bill rate, used only to move leveraged funds' returns with a return assumption
+    (`bt.forecast`); tbill_fallback where it has no data.
     """
     leverage = leverage or {}
     monthly, daily = {}, {}
@@ -483,6 +497,8 @@ def prepare_market(
     inflation, filled, interpolated = None, pd.DatetimeIndex([]), pd.DatetimeIndex([])
     if cpi is not None:
         inflation, filled, interpolated = monthly_inflation(cpi, monthly.index, inflation_fallback)
+    from bt.letf import align_rate
+
     market = MarketData(
         monthly=monthly,
         daily=daily,
@@ -492,6 +508,7 @@ def prepare_market(
         inflation_filled=filled,
         inflation_interpolated=interpolated,
         interest=interest,
+        tbill=None if tbill is None else align_rate(tbill, daily_all.index, tbill_fallback),
         _daily_all=daily_all,
         _cpi=cpi,
         _inflation_fallback=inflation_fallback,
@@ -555,6 +572,7 @@ def _step_market(base: MarketData, day: int) -> MarketData:
         step_month=months,
         daily_inflation=daily_infl,
         interest=base.interest,
+        tbill=base.tbill,
         _base=base,
     )
 
@@ -569,7 +587,7 @@ def load_market(settings: dict | None = None, refresh: bool = False, step_day=No
     import logging
 
     from bt.config import load_settings
-    from bt.data import build_universe, load_cpi, load_interest
+    from bt.data import build_universe, load_borrow_rate, load_cpi, load_interest
 
     settings = settings or load_settings()
     universe = build_universe(settings, refresh)
@@ -584,7 +602,8 @@ def load_market(settings: dict | None = None, refresh: bool = False, step_day=No
     except Exception as exc:
         logging.getLogger(__name__).warning("bond payouts unavailable (%s): using constant yields", exc)
         interest = None
-    return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"], step_day=step_day, interest=interest)
+    return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"], step_day=step_day, interest=interest,
+                          tbill=load_borrow_rate(settings), tbill_fallback=settings["letf"]["borrow_rate"]["fallback"])
 
 
 # ---------------------------------------------------------------------------

@@ -330,6 +330,27 @@ TERMS: dict[str, Term] = {
         "Only months from this year on are replayed. Portfolios whose funds start later use what they have. A "
         "later year gives every portfolio the same months, but fewer of them.",
     ),
+    "returns_mode": Term(
+        "Returns",
+        "**As in history** replays past months as they were, so each fund's average return is its past average. "
+        "**My assumptions** moves every month up or down by a small constant so the average matches a return you set. "
+        "Crashes, volatility and the way funds move together stay as they were.",
+    ),
+    "assumed_return": Term(
+        "Assumed return",
+        "A compound return a year in actual dollars, before inflation, costs and taxes. Every fund takes its "
+        "group's number. Leveraged and inverse funds can't be set: they follow from the fund they track and the "
+        "T-bill rate, so a 3× fund moves about three times as far.",
+    ),
+    "assumed_tbills": Term(
+        "T-bill rate",
+        "What leveraged funds pay to borrow, and inverse funds earn on their cash. It only matters if you hold one.",
+    ),
+    "assumed_inflation": Term(
+        "Assumed inflation",
+        "Used for real (start-date) dollars and to raise fixed withdrawals. It doesn't change the returns above, "
+        "which are in actual dollars.",
+    ),
     "fan_chart": Term(
         "Fan chart",
         "The spread of portfolio values across all resampled paths, month by month. The shaded bands hold the "

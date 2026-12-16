@@ -271,6 +271,48 @@ montecarlo:
   target_value: 100000
 
 # ---------------------------------------------------------------------------
+# Return assumptions for "What might happen?" (decisions D38-D42)
+#   Compound yearly returns in actual dollars. Every fund takes its group's number; leveraged and
+#   inverse funds follow from their `underlying` fund and the T-bill rate.
+#   start: today's values come from the `fred` series when they can be loaded; these are the fallback.
+#   stocks_real: the S&P 500 chain's return after inflation since 1928. The stock assumption is this
+#   plus inflation.
+#   valuation: the alternative stock assumption, 1 / CAPE after inflation. Typed in by hand.
+# ---------------------------------------------------------------------------
+forecast:
+  checked: 2026-12-11       # date the numbers below were looked up
+  groups:
+    stocks: {label: Stocks, reference: VOO}
+    bonds: {label: Bonds, reference: BND}
+    long_treasuries: {label: Long Treasuries, reference: TLT}
+  fund_group:
+    VOO: stocks
+    QQQ: stocks
+    QQQM: stocks
+    AVUV: stocks
+    AVDV: stocks
+    VYMI: stocks
+    VTI: stocks
+    VT: stocks
+    VXUS: stocks
+    VEA: stocks
+    VWO: stocks
+    BND: bonds
+    TLT: long_treasuries
+  underlying: {TQQQ: QQQ, QLD: QQQ, PSQ: QQQ, SQQQ: QQQ, SSO: VOO, UPRO: VOO, SH: VOO, SPXU: VOO, TMF: TLT}
+  start:
+    stocks_real: 0.059
+    bonds: 0.0497
+    long_treasuries: 0.0537
+    tbills: 0.0412
+    inflation: 0.021
+  fred: {bonds: GS10, long_treasuries: GS20, tbills: TB3MS, inflation: T10YIE}
+  valuation: {stocks_real: 0.026, cape: 38.3, checked: 2026-12-11}
+  what_if_points: 2         # "What if I'm wrong?": stocks this many points a year lower and higher
+  # Only for the track record (`python -m bt.forecast --check`): Robert Shiller's CAPE history
+  cape_url: https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 cache:

@@ -14,6 +14,9 @@ work as in a rolling window, because only the returns tensor is replaced.
 The pool is the months where every fund of the portfolio has data, optionally from a year on. Every
 rule runs on the same paths, and so does every portfolio with the same pool.
 
+With return assumptions (`assume`, see `bt.forecast`) every sampled month is shifted by a constant per fund,
+so that the pool's average matches the assumption. Without them nothing changes.
+
 This can only reshuffle the past. Blocks keep patterns that play out within about a year; slower ones
 (multi-year crashes and recoveries, a decade of inflation) are broken up at the block edges.
 """
@@ -39,6 +42,7 @@ from bt.engine import (
     run_deposits,
     simulate,
 )
+from bt.forecast import Assumptions, Shift, monthly_shift
 from bt.rolling import (
     PERCENTILES,
     RollingTimings,
@@ -132,16 +136,22 @@ class Paths:
 
 
 def gather(market: MarketData, funds: list[str], months: np.ndarray, schedule: ContributionSchedule,
-           tax: TaxPlan | None = None) -> Paths:
-    """The returns, inflation and taxes of the sampled `months` ((n_paths, n_months) positions)."""
+           tax: TaxPlan | None = None, shift: Shift | None = None) -> Paths:
+    """The returns, inflation and taxes of the sampled `months` ((n_paths, n_months) positions).
+
+    shift: moves every month's returns and inflation to a return assumption (`bt.forecast.monthly_shift`).
+    """
     infl = None
     if needs_inflation(market, schedule, tax):
         infl = market.inflation.reindex(market.monthly.index).to_numpy()[months]
+        if shift is not None:
+            infl = shift.inflation_rates(infl)
     ftax = None
     if tax is not None:
         table = market.yield_table(funds) if tax.interest_history else None
         ftax = tax.for_funds(funds, None if table is None else table[months])
-    return Paths(market.monthly[funds].to_numpy()[months], infl, ftax)
+    R = market.monthly[funds].to_numpy()[months]
+    return Paths(R if shift is None else shift.returns(R), infl, ftax)
 
 
 # ---------------------------------------------------------------------------
@@ -160,12 +170,13 @@ def run_montecarlo(
     real: bool = False,
     costs: dict[str, float] | None = None,
     tax: TaxPlan | None = None,
+    assume: Assumptions | None = None,
 ) -> pd.DataFrame:
     """One row per (variant, rule, path), with the same outcome columns as `run_rolling`.
 
     years is the whole run: with withdrawals, the accumulation years plus `schedule.withdraw_years`.
     Portfolios with no months in their pool are left out. With real=True, an `inflation` column holds
-    each path's cumulative CPI change.
+    each path's cumulative CPI change. assume: shift history to these returns (None: as in history).
     """
     market = market.for_mode(real)
     n = int(years * 12)
@@ -183,8 +194,11 @@ def run_montecarlo(
         if not len(pool):
             continue
         months = bootstrap_months(pool, sample.n_paths, n, sample.mean_block, sample.seed)
-        paths = gather(market, funds, months, schedule, tax)
+        shift = None if assume is None else monthly_shift(market, funds, pool, assume)
+        paths = gather(market, funds, months, schedule, tax, shift)
         G = None if G_all is None else G_all[:, :, [all_funds.index(f) for f in funds]]
+        if G is not None and shift is not None:
+            G = shift.growth(market, G)
         dep = run_deposits(market, funds, schedule, n, months, G)
         lev, rate = market.leverage[funds].to_numpy(), cost_vector(costs, funds)
         timings.windows += time.perf_counter() - t0
@@ -203,6 +217,7 @@ def run_montecarlo(
                 df.insert(2, "path", np.arange(len(df)))
                 if market.is_real:
                     pi = market.inflation.reindex(market.monthly.index).to_numpy()[months]
+                    pi = pi if shift is None else shift.inflation_rates(pi)
                     df["inflation"] = np.prod(1.0 + pi, axis=1) - 1.0
                 first_df = df
             frames.append(df)
@@ -222,16 +237,21 @@ def montecarlo_paths(
     real: bool = False,
     costs: dict[str, float] | None = None,
     tax: TaxPlan | None = None,
+    assume: Assumptions | None = None,
 ) -> RunResult:
     """Every path's run for one portfolio and rule: the same paths `run_montecarlo` uses."""
     market = market.for_mode(real)
     funds, targets = normalize_targets(weights)
-    months = bootstrap_months(history_pool(market, funds, sample.from_year), sample.n_paths, int(years * 12),
-                              sample.mean_block, sample.seed)
-    paths = gather(market, funds, months, schedule, tax)
+    pool = history_pool(market, funds, sample.from_year)
+    months = bootstrap_months(pool, sample.n_paths, int(years * 12), sample.mean_block, sample.seed)
+    shift = None if assume is None else monthly_shift(market, funds, pool, assume)
+    paths = gather(market, funds, months, schedule, tax, shift)
+    growth = None
+    if shift is not None and schedule.spreads(int(years * 12)):
+        growth = shift.growth(market, intramonth_growth(market, funds))
     res = simulate(paths.returns, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
                    check=False, costs=cost_vector(costs, funds), inflation=paths.inflation, real=market.is_real,
-                   tax=paths.tax, deposits=run_deposits(market, funds, schedule, int(years * 12), months),
+                   tax=paths.tax, deposits=run_deposits(market, funds, schedule, int(years * 12), months, growth),
                    daily_drawdown=False)
     res.real, res.step_day = market.is_real, market.step_day
     return res
