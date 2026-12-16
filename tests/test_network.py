@@ -606,3 +606,64 @@ def test_montecarlo_page_runs_without_errors():
     at.toggle(key="withdraw_on").set_value(False).run()
     at.switch_page("ui/page_start_dates.py").run()
     ok(at, "start dates still fine")
+
+
+def test_contribution_schedule_pages_run_without_errors():
+    """Headless run with weekly and daily contributions: the What if comparison, and every page on the plan's schedule."""
+    from streamlit.testing.v1 import AppTest
+
+    from bt.config import ROOT
+
+    def ok(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+
+    def control(at, key):
+        return next(w for w in at.get("segmented_control") if w.key == key)
+
+    def table(at):
+        return next((h.value for h in at.get("html") if ">How often</th>" in h.value), None)
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+    ok(at, "default")
+    assert at.selectbox(key="contribution_day").label == "Contribution day"
+    assert all(word in table(at) for word in ("Monthly", "Twice a month", "Weekly", "Daily"))
+    assert any("Going in sooner accounts for" in h.value for h in at.get("html"))
+
+    at.selectbox(key="frequency").set_value("weekly").run()
+    ok(at, "weekly")
+    assert at.selectbox(key="contribution_day").label == "Monthly check day"
+    assert any("About $23 a week" in c.value for c in at.sidebar.caption)
+    assert any("weekly, on each week's last trading day" in c.value for c in at.caption)
+
+    at.switch_page("ui/page_portfolios.py").run()
+    next(b for b in at.button if b.label == "New").click().run()
+    at.selectbox(key="add_fund").set_value("UPRO").run()
+    at.selectbox(key="add_fund").set_value("TMF").run()
+    at.number_input(key="w::new portfolio::UPRO").set_value(55.0).run()
+    at.number_input(key="w::new portfolio::TMF").set_value(45.0).run()
+    at.selectbox(key="frequency").set_value("daily").run()
+    for path in ("start_dates", "last", "might_happen", "leverage", "data", "what_if"):
+        at.switch_page(f"ui/page_{path}.py").run()
+        ok(at, path)
+        assert at.session_state["frequency"] == "daily", path
+
+    at.selectbox(key="single_variant").set_value("new portfolio").run()
+    control(at, "timing_rule").set_value("hybrid_k1.5").run()
+    ok(at, "a threshold rule")
+    assert any("crosses a limit" in h.value for h in at.get("html"))
+
+    # taxable, real dollars, day 15, then withdrawals with and without contribution years
+    control(at, "account").set_value("taxable").run()
+    control(at, "dollars").set_value("real").run()
+    at.selectbox(key="contribution_day").set_value(15).run()
+    ok(at, "taxable, real, day 15")
+    at.toggle(key="withdraw_on").set_value(True).run()
+    ok(at, "withdrawing only")
+    assert table(at) is None  # nothing is contributed after the start
+    at.number_input(key="plan_accumulate").set_value(5).run()
+    at.number_input(key="plan_withdraw_years").set_value(10).run()
+    ok(at, "contribute, then withdraw")
+    assert table(at) is not None
+    for path in ("last", "might_happen", "start_dates"):
+        at.switch_page(f"ui/page_{path}.py").run()
+        ok(at, path)

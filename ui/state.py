@@ -18,10 +18,11 @@ from bt import charts, glossary
 from bt import portfolios as pf
 from bt.config import cache_dir, load_portfolios, load_settings
 from bt.data import build_fund, cached_first_date
+from bt.deposits import FREQUENCIES
 from bt.engine import (ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, parse_step_day,
                        run_single)
 from bt.letf import letf_funds, validate_letf
-from bt.metrics import max_drawdown, summarize
+from bt.metrics import head_start, max_drawdown, summarize
 from bt.montecarlo import Sampling, fan_percentiles, montecarlo_paths, pool_table, run_montecarlo
 from bt.rolling import TAX_METRICS, crash_overlap, percentile_table, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
@@ -57,6 +58,7 @@ PERSISTED = {
     "plan_step": int(DEFAULTS["yearly_step"]),
     "dollars": "nominal",  # "nominal" | "real" (start-date dollars)
     "contribution_day": DEFAULTS.get("contribution_day", "month_end"),  # "month_end" | 1-28
+    "frequency": DEFAULTS.get("contribution_frequency", "monthly"),  # one of bt.deposits.FREQUENCIES
     # withdrawal phase: contribute for plan_accumulate years, then withdraw for plan_withdraw_years
     "withdraw_on": False,
     "plan_accumulate": int(_WD["accumulate_years"]),
@@ -267,19 +269,26 @@ def withdraw_phrase() -> str:
     return glossary.withdraw_phrase(s["withdraw_strategy"], float(s["withdraw_rate"]), int(s["plan_withdraw_years"]))
 
 
-def schedule() -> tuple:
-    """ContributionSchedule arguments; part of every simulation's cache key.
+def schedule(frequency: str | None = None) -> tuple:
+    """ContributionSchedule arguments; part of every simulation's cache key. frequency: None = the plan's.
 
     With withdrawals and no contribution years, the monthly amounts are never used, so they are
     left out (editing them then doesn't throw away cached results).
     """
     s = st.session_state
+    frequency = frequency or s["frequency"]
     base = (float(s["plan_initial"]), float(s["plan_monthly"]), float(s["plan_step"]))
     if not withdrawing():
-        return base
+        return base + (0, _WD["strategy"], float(_WD["rate"]), frequency)
     if int(s["plan_accumulate"]) == 0:
-        base = (base[0], 0.0, 0.0)
-    return base + (int(s["plan_withdraw_years"]), s["withdraw_strategy"], float(s["withdraw_rate"]) / 100)
+        base, frequency = (base[0], 0.0, 0.0), "monthly"
+    return base + (int(s["plan_withdraw_years"]), s["withdraw_strategy"], float(s["withdraw_rate"]) / 100, frequency)
+
+
+def contributes() -> bool:
+    """True when the plan adds money after its start date."""
+    s = st.session_state
+    return bool(s["plan_monthly"] or s["plan_step"]) and (not withdrawing() or s["plan_accumulate"] > 0)
 
 
 def plan_problem() -> str | None:
@@ -418,6 +427,7 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
         summary["depleted_at"] = res.dates[dep] if dep >= 0 else pd.NaT
         summary["withdraw_start"] = res.dates[res.withdraw_start]
     summary["max_drawdown_monthly"] = summary["max_drawdown"]
+    summary["head_start"] = float(head_start(res, plan)[0])
     nav = path["nav"]
     summary["max_drawdown"] = float(max_drawdown(nav.to_numpy()))
     summary["trough"] = (nav / nav.cummax() - 1).idxmin()
@@ -518,10 +528,10 @@ def start_problem(weights: dict[str, float], month: pd.Timestamp, horizon: int, 
 
 
 def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
-                real: bool, day="plan", warn: bool = True):
+                real: bool, day="plan", warn: bool = True, frequency: str | None = None):
     """Run every selected rule for one portfolio, starting on the step of `start`'s month.
 
-    day: "plan" (the plan's contribution day), or None / "month_end" / 1-28.
+    day: "plan" (the plan's contribution day), or None / "month_end" / 1-28. frequency: None = the plan's.
     None (with a warning shown if `warn`) if the portfolio can't start then.
     """
     day = contribution_day() if day == "plan" else parse_step_day(day)
@@ -536,7 +546,8 @@ def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, ho
     for spec in specs:
         name = rule_name(spec)
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(), real, costs, day,
+            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(frequency), real,
+            costs, day,
             tax_key(weights)
         )
     return frames, paths, sums
@@ -568,14 +579,21 @@ def plan_sidebar() -> None:
     sb.number_input("Initial lump sum ($)", 0, 10_000_000, step=1000, key="plan_initial",
                     help="Invested on the start date, together with the first monthly contribution.")
     sb.number_input("Monthly contribution ($)", 0, 1_000_000, step=50, key="plan_monthly",
-                    help="Added once a month on the contribution day after the start; the run's last day is "
-                         "valuation only.")
+                    help="Added every month after the start, all at once or split up (How often, below); the run's "
+                         "last day is valuation only.")
+    t = glossary.TERMS
+    s = st.session_state
+    sb.selectbox(t["frequency"].label, list(FREQUENCIES), key="frequency",
+                 format_func=glossary.FREQUENCY_LABELS.get, help=t["frequency"].help)
+    often = s["frequency"] != "monthly"
+    if often and s["plan_monthly"]:
+        sb.caption(glossary.frequency_size(s["frequency"], float(s["plan_monthly"])) + ", leading up to each monthly check.")
     sb.number_input("Yearly raise to the monthly amount ($)", 0, 100_000, step=25, key="plan_step",
                     help="The monthly amount grows by this much on each anniversary of the start date.")
-    t = glossary.TERMS
-    sb.selectbox("Contribution day", DAY_OPTIONS, key="contribution_day",
+    day_term = t["check_day" if often else "contribution_day"]
+    sb.selectbox(day_term.label, DAY_OPTIONS, key="contribution_day",
                  format_func=lambda d: glossary.contribution_day_label(parse_step_day(d)),
-                 help=t["contribution_day"].help)
+                 help=day_term.help)
     sb.segmented_control(
         "Dollars", ["nominal", "real"], key="dollars", required=True,
         format_func={"nominal": "Nominal", "real": "Real (start-date $)"}.get,
@@ -598,7 +616,6 @@ def plan_sidebar() -> None:
                           f"**{t['percent_of_value'].label}**: {t['percent_of_value'].help}")
         sb.number_input("Withdrawal rate (% a year)", 0.0, 30.0, step=0.25, format="%.2f", key="withdraw_rate",
                         help="A year's withdrawals as a share of the value they are based on, paid monthly.")
-        s = st.session_state
         sb.caption(f"Every page now runs {plan_years()} years: {s['plan_accumulate']} contributing, then "
                    f"{s['plan_withdraw_years']} withdrawing."
                    + (" The monthly contribution isn't used." if not s["plan_accumulate"] else ""))

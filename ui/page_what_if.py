@@ -73,7 +73,10 @@ st.html(charts.results_table_html(rows, table_metrics, real=real))
 plan_note = (f" Withdrawals of {S.withdraw_phrase()} began in {first['withdraw_start']:%b %Y}."
              if S.withdrawing() else "")
 plan_day = S.contribution_day()
-day_note = f" Contributions go in {glossary.contribution_day_phrase(plan_day)}." if plan_day is not None else ""
+plan_freq = st.session_state["frequency"]
+day_note = ""
+if S.contributes() and (plan_day is not None or plan_freq != "monthly"):
+    day_note = f" Contributions go in {glossary.frequency_phrase(plan_freq, plan_day)}."
 st.caption(
     f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(first['contributed'])} in total.{plan_note}{day_note} "
     f"Amounts are in {glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it "
@@ -85,7 +88,7 @@ def day_hint(day: int | None) -> str:
     return glossary.contribution_day_hint(day) + (" (your plan)" if day == plan_day else "")
 
 
-with st.expander("Does the contribution day matter?", icon=":material/event_repeat:"):
+with st.expander("Does the contribution day or schedule matter?", icon=":material/event_repeat:"):
     names = list(sums)
     rule = names[0]
     if len(names) > 1:
@@ -117,6 +120,24 @@ with st.expander("Does the contribution day matter?", icon=":material/event_repe
         + (f" Left out: {', '.join(missing)}, which can't start in {start:%b %Y} for {horizon} years."
            if missing else "")
     )
+
+    if S.contributes():
+        freqs = {f: next(iter(S.single_runs(variant, weights, start, horizon, (spec,), real, frequency=f)[2].values()))
+                 for f in S.FREQUENCIES}
+        monthly = freqs["monthly"]["final_value"]
+        freq_rows = [dict(name=glossary.FREQUENCY_LABELS[f],
+                          hint=glossary.frequency_hint(f, plan_day) + (" (your plan)" if f == plan_freq else ""),
+                          **{**r, "vs_monthly": r["final_value"] / monthly - 1 if monthly else float("nan"),
+                             "head_start": r["head_start"] / monthly if monthly else float("nan")})
+                     for f, r in freqs.items()]
+        freq_metrics = ["final_value", "vs_monthly", "head_start"] + (
+            ["years_lasted", "total_withdrawn"] if S.withdrawing() else ["irr", "max_drawdown"])
+        S.takeaway(narrative.frequencies({glossary.FREQUENCY_LABELS[f]: r for f, r in freqs.items()},
+                                         threshold_rule=not single_fund and spec[0] in ("band", "hybrid")))
+        st.html(charts.results_table_html(freq_rows, freq_metrics, real=real, first_col="How often"))
+        st.caption(f"The same {same}, with the same total put in by each monthly check "
+                   f"({glossary.contribution_day_label(plan_day).lower()}); only how often the money goes in changes. "
+                   "Rebalancing checks stay monthly.")
 
 _, c2 = st.columns([4, 1])
 log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)

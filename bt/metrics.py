@@ -31,25 +31,28 @@ def irr(
     tol: float = 1e-12,
     max_iter: int = 100,
     guess: np.ndarray | float | None = None,
+    times: np.ndarray | None = None,
 ) -> np.ndarray:
     """Annualized money-weighted return for each row of periodic cash flows.
 
     Vectorized Newton iteration on the per-period rate (optionally seeded with a
     per-row `guess`, e.g. the time-weighted rate); rows that don't converge fall
     back to a bracketed root search.
+    times: when each flow happens, in periods, same shape as `cashflows` (default: 0, 1, 2, ...).
     """
     cf = np.atleast_2d(np.asarray(cashflows, dtype=float))
-    t = np.arange(cf.shape[1], dtype=float)
+    t = np.arange(cf.shape[1], dtype=float) if times is None else np.atleast_2d(np.asarray(times, dtype=float))
     r = np.full(cf.shape[0], 0.005) if guess is None else np.broadcast_to(np.asarray(guess, float), cf.shape[0]).copy()
     r = np.where(np.isfinite(r), np.clip(r, -0.5, 1.0), 0.005)
     converged = np.zeros(cf.shape[0], dtype=bool)
     active = np.arange(cf.shape[0])  # rows still iterating: a few slow ones mustn't cost a pass over all of them
     for _ in range(max_iter):
         c, x = cf[active], r[active]
+        when = t if times is None else t[active]
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            disc = np.exp(-t * np.log1p(x)[:, None])
+            disc = np.exp(-when * np.log1p(x)[:, None])
             npv = (c * disc).sum(axis=1)
-            dnpv = (-t * c * disc).sum(axis=1) / (1.0 + x)
+            dnpv = (-when * c * disc).sum(axis=1) / (1.0 + x)
             step = npv / dnpv
         # overflowed near -99%/month: left to the root search
         bad = ~(np.isfinite(npv) & np.isfinite(dnpv))
@@ -61,9 +64,9 @@ def irr(
         if not len(active):
             break
 
-    def npv_at(rate, row):
+    def npv_at(rate, row, when):
         with np.errstate(over="ignore", invalid="ignore"):
-            return float((row * (1.0 + rate) ** -t).sum())
+            return float((row * (1.0 + rate) ** -when).sum())
 
     stragglers = np.flatnonzero(~converged | ~np.isfinite(r))
     if len(stragglers):
@@ -74,7 +77,7 @@ def irr(
         r[i] = np.nan
         for lo, hi in ((-0.5, 10.0), (-0.99, -0.5)):
             try:
-                r[i] = brentq(npv_at, lo, hi, args=(cf[i],), xtol=1e-14)
+                r[i] = brentq(npv_at, lo, hi, args=(cf[i], t if times is None else t[i]), xtol=1e-14)
                 break
             except ValueError:
                 continue
@@ -85,7 +88,22 @@ def _run_irr(result: RunResult, schedule: ContributionSchedule, final: np.ndarra
     """IRR of each run if it ends with `final`."""
     n = result.n_months
     return irr(schedule.cashflows(final, n, result.withdrawn),
-               guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0)
+               guess=(result.nav[:, -1] / result.nav[:, 0]) ** (1.0 / n) - 1.0, times=result.flow_times)
+
+
+def head_start(result: RunResult, schedule: ContributionSchedule) -> np.ndarray:
+    """(n_runs,) part of each final value that comes from contributions arriving before their monthly step.
+
+    Each month's money is on average a little earlier than on a monthly schedule; this is what that extra
+    time is worth at the run's own IRR. 0 on a monthly schedule and for runs that ran out.
+    """
+    n = result.n_months
+    if result.flow_times is None:
+        return np.zeros(len(result.value))
+    growth = (1.0 + _run_irr(result, schedule, result.value[:, -1])[:, None]) ** (1.0 / 12.0)
+    left = n - np.arange(1, n, dtype=float)
+    early = growth ** (n - result.flow_times[:, 1:n]) - growth ** left
+    return np.where(result.depleted, 0.0, early @ schedule.amounts(n)[1:])
 
 
 def summarize(result: RunResult, schedule: ContributionSchedule, untaxed: RunResult | None = None) -> pd.DataFrame:

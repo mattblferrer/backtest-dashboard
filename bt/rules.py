@@ -32,6 +32,15 @@ class Rule:
     def apply(self, holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray, ctx: StepContext) -> np.ndarray:
         raise NotImplementedError
 
+    def place(self, holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray) -> np.ndarray:
+        """Buys that invest a contribution arriving between monthly steps (decision D35): never sells.
+
+        No rebalancing check happens here. By default the money is split by target weight. For speed
+        the runs are the *last* axis, unlike `apply`: holdings (k, n_runs), cash (n_runs,) >= 0,
+        returns buys (k, n_runs) that sum to `cash`.
+        """
+        return targets[:, None] * cash
+
     def __repr__(self) -> str:
         return self.name
 
@@ -159,6 +168,27 @@ def water_fill(holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray) -> n
     return buys * scale[:, None]
 
 
+def water_fill_columns(holdings: np.ndarray, targets: np.ndarray, cash: np.ndarray) -> np.ndarray:
+    """`water_fill` for (k, n_runs) holdings, without sorting: the same buys to rounding, several times faster.
+
+    The level reached is the lowest of (cash + holdings of S) / (targets of S) over sets S of funds. Start
+    with every fund and drop those above the level until none is.
+    """
+    t = targets[:, None]
+    held = targets > 0
+    level = (cash + holdings[held].sum(axis=0)) / targets.sum()
+    for _ in range(int(held.sum()) - 1):
+        below = (holdings < level * t) & held[:, None]
+        share = targets @ below
+        lower = np.divide(cash + (holdings * below).sum(axis=0), share, out=level.copy(), where=share > 0)
+        if not (lower < level * (1.0 - 1e-15)).any():
+            break
+        level = np.minimum(level, lower)
+    buys = np.maximum(level * t - holdings, 0.0)
+    total = buys.sum(axis=0)
+    return buys * np.divide(cash, total, out=np.zeros_like(total), where=total > 0)
+
+
 def reverse_water_fill(holdings: np.ndarray, targets: np.ndarray, amount: np.ndarray) -> np.ndarray:
     """Sell-only allocation of a withdrawal `amount` (>= 0) that trims the most overweight funds first.
 
@@ -220,6 +250,9 @@ class BuyOnly(Rule):
         return (water_fill(holdings, targets, np.maximum(cash, 0.0))
                 + reverse_water_fill(holdings, targets, np.maximum(-cash, 0.0)))
 
+    def place(self, holdings, targets, cash):
+        return water_fill_columns(holdings, targets, cash)
+
 
 class Hybrid(Rule):
     """Buy-only, plus a sell-down to target for any fund whose weight exceeds k x target.
@@ -247,6 +280,9 @@ class Hybrid(Rule):
         left = holdings - sells
         return (water_fill(left, targets, np.maximum(rest, 0.0))
                 + reverse_water_fill(left, targets, np.maximum(-rest, 0.0)) - sells)
+
+    def place(self, holdings, targets, cash):
+        return water_fill_columns(holdings, targets, cash)
 
 
 RULES = {"none": NoRebalance, "calendar": Calendar, "band": Band, "buy_only": BuyOnly, "hybrid": Hybrid}

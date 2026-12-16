@@ -23,6 +23,9 @@ rate across every window; `value_paths` returns every window's value path for ch
 The contribution day comes with the market: pass `market.for_day(N)` to run every window with
 each month's step on the first trading day on or after day N. Windows then start on step dates,
 and "months" below are the spans between steps.
+
+The contribution schedule (monthly, twice a month, weekly or daily) comes with the plan. Off monthly,
+holdings change inside a month, so the engine measures the daily drawdown itself.
 """
 from __future__ import annotations
 
@@ -34,15 +37,17 @@ import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
+from bt.deposits import FREQUENCIES
 from bt.engine import (
     ContributionSchedule,
     MarketData,
     RunResult,
     cost_rates,
     cost_vector,
-    dividend_decay,
     fund_taxes,
+    intramonth_growth,
     normalize_targets,
+    run_deposits,
     simulate,
     step_inflation,
 )
@@ -82,35 +87,6 @@ def window_tensor(
     if np.isnan(R).any():
         raise ValueError("windows contain missing months")
     return starts, pos, np.ascontiguousarray(R)
-
-
-def intramonth_growth(market: MarketData, funds: list[str], drag: np.ndarray | None = None) -> np.ndarray:
-    """(n_months_total, max_days, k): cumulative growth of each fund within each step's span
-    (a calendar month by default; the days after the previous step up to this one with a contribution day).
-
-    Days past a span's last trading day repeat the final value (no effect on min/max).
-    drag: (k,) or (n_months_total, k) monthly dividend-tax drag of a taxable account, spread over each
-    span's days.
-    """
-    d = market.daily[funds]
-    d = d[d.index <= market.monthly.index[-1]].fillna(0.0)
-    labels = market.span_labels(d.index)
-    mpos = market.monthly.index.get_indexer(labels)
-    keep = mpos >= 0
-    d, labels, mpos = d[keep], labels[keep], mpos[keep]
-    growth = (1.0 + d).groupby(labels).cumprod().to_numpy()
-    if drag is not None:
-        growth = growth * dividend_decay(labels, drag if drag.ndim == 1 else drag[mpos])
-    day = pd.Series(1, index=d.index).groupby(labels).cumcount().to_numpy()
-
-    n_days = int(day.max()) + 1 if len(day) else 1
-    G = np.full((len(market.monthly.index), n_days, len(funds)), np.nan)
-    G[mpos, day] = growth
-    G[:, 0][np.isnan(G[:, 0])] = 1.0  # months with no daily data
-    for j in range(1, n_days):  # pad short months with their last value
-        gap = np.isnan(G[:, j])
-        G[:, j][gap] = G[:, j - 1][gap]
-    return G
 
 
 def intramonth_max_drawdown(
@@ -183,10 +159,10 @@ def run_rolling(
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
     all_funds = sorted({f for w in portfolios.values() for f in w})
-    drag = None
-    if tax is not None:
+    drag, spreads = None, schedule.spreads(n)
+    if tax is not None and not spreads:  # the engine applies the drag itself when it walks through the days
         drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
-    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown else None
+    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown or spreads else None
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -199,7 +175,8 @@ def run_rolling(
         rate = cost_vector(costs, funds)
         infl = step_inflation(market, schedule, starts, n, tax)
         ftax = fund_taxes(tax, market, funds, starts, n)
-        G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
+        G = None if G_all is None else G_all[:, :, [all_funds.index(f) for f in funds]]
+        deposits = run_deposits(market, funds, schedule, n, pos, G)
         ends = market.monthly.index[pos + n]
         single_fund = len(funds) == 1  # every rule gives identical results: simulate once
         first_df = None
@@ -210,8 +187,8 @@ def run_rolling(
                 frames.append(df)
                 timings.runs += len(starts)
                 continue
-            df, res = run_batch(R, targets, schedule, rule, lev, G, pos, timings, funds=funds, costs=rate,
-                                inflation=infl, real=market.is_real, tax=ftax)
+            df, res = run_batch(R, targets, schedule, rule, lev, G if daily_drawdown else None, pos, timings, funds=funds, costs=rate,
+                                inflation=infl, real=market.is_real, tax=ftax, deposits=deposits)
             df.insert(0, "start", starts)
             df.insert(0, "variant", variant)
             df.insert(1, "rule", repr(rule))
@@ -234,7 +211,8 @@ def run_batch(R: np.ndarray, targets: np.ndarray, schedule: ContributionSchedule
               **sim) -> tuple[pd.DataFrame, RunResult]:
     """Simulate one batch of runs (R: n_runs x n_months x k) and measure each: (one row per run, RunResult).
 
-    G, pos: for the daily drawdown (see `intramonth_max_drawdown`); G = None keeps the monthly one.
+    G, pos: for the daily drawdown (see `intramonth_max_drawdown`); G = None keeps the monthly one. With
+    `deposits` in `sim` the engine has already measured it.
     sim: more `simulate` arguments. With `tax` the batch is run again without it, for the tax drag.
     """
     t0 = time.perf_counter()
@@ -245,7 +223,8 @@ def run_batch(R: np.ndarray, targets: np.ndarray, schedule: ContributionSchedule
     df["max_drawdown_monthly"] = df["max_drawdown"]
     t2 = time.perf_counter()
     if G is not None:
-        df["max_drawdown"] = intramonth_max_drawdown(res, G, pos)
+        df["max_drawdown"] = (intramonth_max_drawdown(res, G, pos) if res.daily_drawdown is None
+                              else res.daily_drawdown)
     timings.simulate += t1 - t0
     timings.metrics += t2 - t1
     timings.drawdown += time.perf_counter() - t2
@@ -325,13 +304,14 @@ def success_by_rate(
     rows = []
     for variant, weights in portfolios.items():
         funds, targets = normalize_targets(weights)
-        starts, _, R = window_tensor(market, funds, n)
+        starts, pos, R = window_tensor(market, funds, n)
         if len(starts) == 0:
             continue
         lev = market.leverage[funds].to_numpy()
         rate = cost_vector(costs, funds)
         infl = step_inflation(market, schedule, starts, n, tax)
         ftax = fund_taxes(tax, market, funds, starts, n)
+        dep = run_deposits(market, funds, schedule, n, pos)
         n_s = len(starts)
         per_chunk = max(1, max_elems // max(1, n_s * n * len(funds)))  # rates per simulation
         first = None
@@ -346,7 +326,8 @@ def success_by_rate(
                 res = simulate(np.tile(R, (m, 1, 1)), targets, schedule, rule, lev, check=False, costs=rate,
                                inflation=None if infl is None else np.tile(infl, (m, 1)), real=market.is_real,
                                withdraw_rate=np.repeat(chunk, n_s),
-                               tax=None if ftax is None else ftax.tile(m))
+                               tax=None if ftax is None else ftax.tile(m),
+                               deposits=None if dep is None else dep.tile(m), daily_drawdown=False)
                 ok = ~res.depleted.reshape(m, n_s)
                 out += [{"variant": variant, "rule": repr(rule), "rate": float(x), "windows": n_s,
                          "success": float(o.mean())} for x, o in zip(chunk, ok)]
@@ -370,10 +351,11 @@ def value_paths(
     market = market.for_mode(real)
     n = int(window_years * 12)
     funds, targets = normalize_targets(weights)
-    starts, _, R = window_tensor(market, funds, n)
+    starts, pos, R = window_tensor(market, funds, n)
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds, check=False,
                    costs=cost_vector(costs, funds), inflation=step_inflation(market, schedule, starts, n, tax),
-                   real=market.is_real, tax=fund_taxes(tax, market, funds, starts, n))
+                   real=market.is_real, tax=fund_taxes(tax, market, funds, starts, n),
+                   deposits=run_deposits(market, funds, schedule, n, pos), daily_drawdown=False)
     res.starts, res.real = starts, market.is_real
     return starts, res
 
@@ -431,6 +413,7 @@ def _main() -> None:
     ap.add_argument("--strategy", choices=["fixed_rate", "percent_of_value"], help="with --withdraw")
     ap.add_argument("--day", default="month_end",
                     help="contribution day: month_end (default) or 1-28 (first trading day on or after it)")
+    ap.add_argument("--frequency", choices=FREQUENCIES, help="how often contributions arrive (default from settings)")
     args = ap.parse_args()
     if args.withdraw:
         _withdraw_report(args)
@@ -452,14 +435,15 @@ def _main() -> None:
     portfolios = load_portfolios()
     rules = default_rules(settings)
     d = settings["defaults"]
-    sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"])
+    freq = args.frequency or d["contribution_frequency"]
+    sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], frequency=freq)
     costs = None if args.no_costs else cost_rates(settings)
     tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
     print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
           f"{'real (start-date) dollars' if args.real else 'nominal dollars'}; "
           f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}; "
           f"{'taxable' if tax else 'tax-deferred'} account; "
-          f"{_day_words(market.step_day)}" + (f" (built in {t_day:.2f}s)" if market.step_day else ""))
+          f"{freq} contributions, {_day_words(market.step_day)}" + (f" (built in {t_day:.2f}s)" if market.step_day else ""))
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 50)
@@ -491,7 +475,8 @@ def _withdraw_report(args) -> None:
     market = load_market(settings).for_day(args.day)
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], withdraw_years=w["years"],
                                  withdraw_strategy=args.strategy or w["strategy"],
-                                 withdraw_rate=w["rate"] if args.rate is None else args.rate)
+                                 withdraw_rate=w["rate"] if args.rate is None else args.rate,
+                                 frequency=args.frequency or d["contribution_frequency"])
     years = int(w["accumulate_years"]) + int(w["years"])
     costs = None if args.no_costs else cost_rates(settings)
     t0 = time.perf_counter()

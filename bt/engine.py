@@ -41,6 +41,11 @@ drag on returns, and on each anniversary the tax on the year's realized gains co
 step's cash (contribution minus tax, or withdrawal plus tax), so the rule sells for it when the cash
 turns negative. Like costs, taxes lower holdings and NAV and aren't an investor cash flow. With no
 tax (a tax-deferred account) the step is skipped, so results are bit-identical.
+
+Contribution schedules (optional, decisions D32-D37; see `bt.deposits`): a month's contribution can
+also arrive twice a month, weekly or daily, on days leading up to its step. Only that part changes:
+the engine walks through the days of each month instead of applying its return at once. A monthly
+schedule doesn't use any of it, so results are bit-identical.
 """
 from __future__ import annotations
 
@@ -52,6 +57,7 @@ import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
 from bt.data import SplicedSeries, month_end_label, monthly_inflation
+from bt.deposits import FREQUENCIES, DayLoop, Deposits, day_growth, deposit_table, span_days
 from bt.rules import Rule, StepContext
 from bt.tax import FundTaxes, TaxPlan, TaxState
 
@@ -75,6 +81,9 @@ class ContributionSchedule:
                         by CPI on each anniversary (the "4% rule").
       percent_of_value  x of the value at the last anniversary, paid in 12 equal monthly parts.
     Both are actual-dollar amounts; in real mode they are restated in start-date dollars.
+
+    frequency: how often the money arrives (`bt.deposits.FREQUENCIES`). `monthly` stays the month's total:
+    the other schedules split it evenly over the days leading up to each monthly step.
     """
 
     initial: float
@@ -83,8 +92,11 @@ class ContributionSchedule:
     withdraw_years: int = 0
     withdraw_strategy: str = "fixed_rate"
     withdraw_rate: float = 0.04
+    frequency: str = "monthly"
 
     def __post_init__(self):
+        if self.frequency not in FREQUENCIES:
+            raise ValueError(f"frequency must be one of {FREQUENCIES}")
         if self.withdraw_strategy not in WITHDRAW_STRATEGIES:
             raise ValueError(f"withdraw_strategy must be one of {WITHDRAW_STRATEGIES}")
         if self.withdraw_years < 0 or int(self.withdraw_years) != self.withdraw_years:
@@ -95,6 +107,10 @@ class ContributionSchedule:
     @property
     def withdraws(self) -> bool:
         return self.withdraw_years > 0
+
+    def spreads(self, n_months: int) -> bool:
+        """True if a run of n_months has contributions inside its months (so `simulate` needs `deposits`)."""
+        return self.frequency != "monthly" and bool(self.amounts(n_months)[1:].any())
 
     def withdraw_start(self, n_months: int) -> int:
         """First withdrawal step: n_months - 12 x withdraw_years (n_months when there are no withdrawals)."""
@@ -273,6 +289,7 @@ class MarketData:
     step_month: pd.DatetimeIndex | None = None  # contribution day only: month-end label of each step's month
     daily_inflation: pd.Series | None = None  # contribution day only: per-day CPI rate on `daily.index`
     interest: pd.DataFrame | None = None  # bond funds' payout yield (annual) by month-end x fund, for taxes
+    _deposits: dict = field(default_factory=dict, repr=False, compare=False)  # frequency -> DepositTable
     _real: MarketData | None = field(default=None, repr=False, compare=False)
     _nominal: MarketData | None = field(default=None, repr=False, compare=False)  # real copies: the nominal market
     _base: MarketData | None = field(default=None, repr=False, compare=False)  # contribution day: month-end market
@@ -583,7 +600,9 @@ class RunResult:
     units: np.ndarray  # (n_runs, n+1) units outstanding after each step
     effective_leverage: np.ndarray  # (n_runs, n+1) net: sum of weight x leverage (negative for inverse funds)
     gross_leverage: np.ndarray | None = None  # (n_runs, n+1) gross exposure: sum of weight x |leverage|
-    trades: np.ndarray | None = None  # (n_runs, n+1, k) if keep_trades
+    # (n_runs, n+1, k) if keep_trades; with contributions inside the month, includes what they bought since the
+    # previous step
+    trades: np.ndarray | None = None
     dates: pd.DatetimeIndex | None = None  # (n+1,) step labels (month-ends by default), single runs only
     starts: pd.DatetimeIndex | None = None  # (n_runs,) start labels, batched runs
     real: bool = False  # True: values are in start-date dollars (inflation-adjusted)
@@ -600,6 +619,12 @@ class RunResult:
     final_tax: np.ndarray | None = None  # (n_runs,) tax due if everything is sold at the end
     basis: np.ndarray | None = None  # (n_runs, k) cost basis at the end
     dividend_drag: np.ndarray | None = None  # (n_runs, n, k) monthly dividend-tax drag, for daily paths
+    # Contributions inside the month only (None on a monthly schedule). Holdings then change between steps, so
+    # the engine measures the daily drawdown itself:
+    daily_drawdown: np.ndarray | None = None  # (n_runs,) daily max drawdown of the NAV (if asked for)
+    daily_value: np.ndarray | None = None  # (n_runs, n, max days) value before each day's contribution, if keep_daily
+    daily_nav: np.ndarray | None = None  # the same for the NAV
+    flow_times: np.ndarray | None = None  # (n_runs, n+1) when each step's cash flow happens, in months, for IRR
 
     @property
     def n_months(self) -> int:
@@ -715,6 +740,9 @@ def simulate(
     real: bool = False,
     withdraw_rate: np.ndarray | float | None = None,
     tax: FundTaxes | None = None,
+    deposits: Deposits | None = None,
+    daily_drawdown: bool = True,
+    keep_daily: bool = False,
 ) -> RunResult:
     """Simulate one or many runs. `returns` is (n_months, k) or (n_runs, n_months, k).
 
@@ -727,6 +755,11 @@ def simulate(
       withdraw_rate: per-run override of schedule.withdraw_rate, shape (n_runs,) or scalar.
     tax: a taxable account's rates for these funds (`TaxPlan.for_funds`), or None for no tax. With
       real=True it needs `inflation` too, because tax is on nominal gains.
+    deposits: for a schedule that adds money inside the month (see `run_deposits`); its daily growth must
+      compound to `returns`. Then only:
+      daily_drawdown: also walk through the days of months without contributions, to fill
+                      `RunResult.daily_drawdown` (False is faster with withdrawal years).
+      keep_daily: keep every day's value and NAV (single runs, for `daily_path`).
     """
     R = np.asarray(returns, dtype=float)
     if R.ndim == 2:
@@ -760,6 +793,16 @@ def simulate(
     cash0 = schedule.initial + (contrib[0] if s > 0 else 0.0)
     if cash0 <= 0:
         raise ValueError("initial lump sum + first contribution must be positive")
+
+    loop = None
+    if schedule.spreads(n):
+        if deposits is None:
+            raise ValueError(f"a {schedule.frequency} schedule needs `deposits` (see `run_deposits`)")
+        if deposits.months.shape != (n_runs, n):
+            raise ValueError("deposits must name one market month per run and month")
+        loop = DayLoop(deposits, targets, rule, rate, None if taxes is None else taxes.drag,
+                       None if taxes is None else taxes.inflation, check=check, keep_daily=keep_daily)
+    by_day = daily_drawdown or keep_daily
 
     value = np.empty((n_runs, n + 1))
     holdings = np.empty((n_runs, n + 1, k))
@@ -807,7 +850,11 @@ def simulate(
         trades_hist[:, 0] = h
 
     for t in range(1, n + 1):
-        h = h * (1.0 + R[:, t - 1, :])
+        new, inside = None, None
+        if loop is not None and (t < s and t < n or by_day):
+            h, units, paid_inside, inside, new = loop.month(t, h, units, contrib[t] if t < s and t < n else 0.0)
+        else:
+            h = h * (1.0 + R[:, t - 1, :])
         pre = h.sum(axis=1)
         if wd is not None and not wd.live.all():
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -816,12 +863,13 @@ def simulate(
             nav[:, t] = pre / units
         bill = None
         if taxes is not None:
-            taxes.month(t, h)
+            taxes.month(t, h, new)
             if t < n:
                 bill = taxes.bill(t, pre if rate is None else h @ (1.0 - rate))
         if t < s:
             c = contrib[t]
-            cash = np.full(n_runs, c)
+            at_step = c if loop is None else loop.step_cash(t, c)
+            cash = np.full(n_runs, c) if loop is None else at_step
             if bill is not None:
                 cash = cash - bill
             tr = rule.apply(h, targets, cash, StepContext(step=t))
@@ -836,10 +884,14 @@ def simulate(
                 taxes.trade(t, h, tr)
             h = h + tr
             h[np.abs(h) < 1e-9] = 0.0  # tidy float noise from full rebalances
-            units = units + c / nav[:, t]
+            if loop is None:
+                units = units + c / nav[:, t]
+            else:
+                units = units + np.divide(at_step, nav[:, t], out=np.zeros(n_runs), where=at_step > 0)
+                paid[:, t] += paid_inside
             total_in += c
             if keep_trades:
-                trades_hist[:, t] = tr
+                trades_hist[:, t] = tr if loop is None else tr + inside
         elif t < n:
             held = h
             h, units, tr, paid[:, t], sold[:, t] = wd.step(t, h, pre, units, nav[:, t], targets, rule, rate, check,
@@ -882,7 +934,19 @@ def simulate(
         **({} if taxes is None else dict(
             dividend_tax=taxes.dividend_tax, gains_tax=taxes.gains_tax, final_tax=taxes.final_tax(h),
             basis=taxes.basis, dividend_drag=taxes.drag)),
+        **({} if loop is None else dict(
+            daily_drawdown=loop.drawdown if by_day else None, daily_value=loop.value, daily_nav=loop.nav,
+            flow_times=_flow_times(deposits, n, s))),
     )
+
+
+def _flow_times(deposits: Deposits, n: int, s: int) -> np.ndarray:
+    """(n_runs, n+1) month at which each step's cash flow counts for IRR: a contribution step's money on its
+    average day (decision D37), everything else on the step."""
+    times = np.tile(np.arange(n + 1, dtype=float), (len(deposits.months), 1))
+    last = min(s, n)
+    times[:, 1:last] -= deposits.table.early[deposits.months[:, :last - 1]]
+    return times
 
 
 class _Withdrawals:
@@ -987,14 +1051,30 @@ def run_single(
     R = market.window(funds, start, n)
     start = market.step_label([start])[0]
     infl = step_inflation(market, schedule, [start], n, tax)
+    i = market.monthly.index.get_loc(start)
+    dep = run_deposits(market, funds, schedule, n, np.array([i]))
     res = simulate(R, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
                    costs=cost_vector(costs, funds), inflation=infl, real=market.is_real,
-                   tax=fund_taxes(tax, market, funds, [start], n), **kwargs)
+                   tax=fund_taxes(tax, market, funds, [start], n), deposits=dep, keep_daily=dep is not None, **kwargs)
     res.real = market.is_real
     res.step_day = market.step_day
-    i = market.monthly.index.get_loc(start)
     res.dates = market.monthly.index[i : i + n + 1]
     return res
+
+
+def run_deposits(market: MarketData, funds: list[str], schedule: ContributionSchedule, n_months: int,
+                 pos: np.ndarray, growth: np.ndarray | None = None) -> Deposits | None:
+    """What `simulate` needs for contributions inside the month, or None on a monthly schedule.
+
+    pos: which market months each run goes through, as in `intramonth_max_drawdown`: (n_runs,) start
+    positions, or (n_runs, n_months) positions. growth: `intramonth_growth(market, funds)` without dividend
+    tax (the engine applies it), if already computed.
+    """
+    if not schedule.spreads(n_months):
+        return None
+    growth = intramonth_growth(market, funds) if growth is None else growth
+    months = pos[:, None] + np.arange(1, n_months + 1) if pos.ndim == 1 else pos
+    return Deposits(deposit_table(market, schedule.frequency), day_growth(growth), months)
 
 
 def fund_taxes(tax: TaxPlan | None, market: MarketData, funds: list[str], starts, n_months: int) -> FundTaxes | None:
@@ -1041,8 +1121,34 @@ def dividend_decay(labels: pd.DatetimeIndex, drag: np.ndarray) -> np.ndarray:
     return (1.0 - np.asarray(drag)) ** share[:, None]
 
 
+def intramonth_growth(market: MarketData, funds: list[str], drag: np.ndarray | None = None) -> np.ndarray:
+    """(n_months_total, max_days, k): cumulative growth of each fund within each step's span
+    (a calendar month by default; the days after the previous step up to this one with a contribution day).
+
+    Days past a span's last trading day repeat the final value (no effect on min/max).
+    drag: (k,) or (n_months_total, k) monthly dividend-tax drag of a taxable account, spread over each
+    span's days.
+    """
+    days, mpos, day = span_days(market)
+    d = market.daily[funds].loc[days].fillna(0.0)
+    labels = market.monthly.index[mpos]
+    growth = (1.0 + d).groupby(labels).cumprod().to_numpy()
+    if drag is not None:
+        growth = growth * dividend_decay(labels, drag if drag.ndim == 1 else drag[mpos])
+
+    n_days = int(day.max()) + 1 if len(day) else 1
+    G = np.full((len(market.monthly.index), n_days, len(funds)), np.nan)
+    G[mpos, day] = growth
+    G[:, 0][np.isnan(G[:, 0])] = 1.0  # months with no daily data
+    for j in range(1, n_days):  # pad short months with their last value
+        gap = np.isnan(G[:, j])
+        G[:, j][gap] = G[:, j - 1][gap]
+    return G
+
+
 def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFrame:
-    """Daily portfolio value and NAV for a single run (holdings fixed between steps).
+    """Daily portfolio value and NAV for a single run (holdings fixed between steps, except for
+    contributions inside the month: those values come from the engine, before each day's contribution).
 
     The value on each step's trading day (a month's last one by default) equals the engine's pre-trade
     value for that step. Uses the result's contribution day, the deflated daily returns if the
@@ -1056,6 +1162,14 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     d = d.fillna(0.0)
     label = market.span_labels(d.index)
     step = pd.Index(dates).get_indexer(label)  # step t covers the days labelled dates[t]
+    first = pd.DataFrame({"value": [result.value[run, 0]], "nav": [1.0]}, index=[dates[0]])
+    if result.flow_times is not None:
+        if result.daily_value is None:
+            raise ValueError("daily_path needs a run simulated with keep_daily=True")
+        day = pd.Series(step).groupby(step).cumcount().to_numpy()
+        value, nav = (x[run, step - 1, day] for x in (result.daily_value, result.daily_nav))
+        nav = np.where(np.isnan(nav), result.nav[run][step], nav)  # frozen once a run is out
+        return pd.concat([first, pd.DataFrame({"value": value, "nav": nav}, index=d.index)])
     growth = (1.0 + d).groupby(label).cumprod().to_numpy()
     if result.dividend_drag is not None:
         growth = growth * dividend_decay(label, result.dividend_drag[run][step - 1])
@@ -1065,5 +1179,4 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     with np.errstate(divide="ignore", invalid="ignore"):  # no units left once a run is out: NAV frozen
         nav = np.where(units > 0, value / units, result.nav[run][step])
     out = pd.DataFrame({"value": value, "nav": nav}, index=d.index)
-    first = pd.DataFrame({"value": [result.value[run, 0]], "nav": [1.0]}, index=[dates[0]])
     return pd.concat([first, out])

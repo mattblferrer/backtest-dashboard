@@ -131,7 +131,7 @@ with st.expander("How the paths are made"):
            "- **Jump** to another random month every month, until the plan is over.\n")
         + "- **Every fund and inflation** replay the same month together, so they move together the way they did. "
         "Every rule runs on the same paths.\n"
-        "- **Your plan** (contribution day, costs, taxes, withdrawals) then runs as on the other pages, with daily "
+        "- **Your plan** (contribution schedule, costs, taxes, withdrawals) then runs as on the other pages, with daily "
         "drawdowns.\n\n"
         "What this can't do: patterns slower than a stretch get cut up, such as a crash and the recovery that followed "
         "over many years, or a decade of high inflation. That tends to widen the range; try a longer average "

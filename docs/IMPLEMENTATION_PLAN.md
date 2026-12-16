@@ -627,7 +627,7 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 
 **Approach.** The engine keeps its 12 steps a year, and contributions also arrive on days inside each month. The alternative, a daily engine, was rejected: 12 steps a year is built into the rules, tax years, withdrawals and Monte Carlo, and it would run rules 21 times as often, which changes results for a different reason.
 
-**What to expect** (prototype, 2026-12-11: $1,000 plus $100 a month, 20-year windows, no costs). Monthly run through the new loop matches the engine to 14 digits. Change in final value against month-end, median and 5th–95th percentile:
+**What to expect** (prototype, 2026-12-11: $1,000 plus $100 a month with a $10 yearly raise, 20-year windows, no costs). Monthly run through the new loop matches the engine to 14 digits. Change in final value against month-end, median and 5th–95th percentile:
 
 | | Semi-monthly | Weekly | Daily |
 |---|---|---|---|
@@ -638,42 +638,44 @@ Every phase starts by updating `docs/SPEC.md` for its feature and ends by updati
 So the schedule hardly matters, and most of what's there is the half month's head start (D34). The exception is threshold rules on leveraged funds, where a small nudge moves a sale by a month. The page should say both.
 
 ### 15a. Contribution days (`bt/engine.py`, `config/settings.yaml`)
-- [ ] Update `docs/SPEC.md` first; remove "Semi-monthly or bi-weekly schedules are out of scope"
-- [ ] `ContributionSchedule.frequency` (default `monthly`) and `defaults.contribution_frequency`. It travels in the schedule, so every cache key picks it up.
-- [ ] `deposit_table(market, frequency)`: for each month of market data, the share of the month's amount arriving on each trading day (rows sum to 1), and how early it arrives on average. Memoized on the market; works with any contribution day.
+- [x] Update `docs/SPEC.md` first; remove "Semi-monthly or bi-weekly schedules are out of scope"
+- [x] `ContributionSchedule.frequency` (default `monthly`) and `defaults.contribution_frequency`. It travels in the schedule, so every cache key picks it up.
+- [x] `deposit_table(market, frequency)`: for each month of market data, the share of the month's amount arriving on each trading day (rows sum to 1), and how early it arrives on average. Memoized on the market; works with any contribution day. *(In a new module, `bt/deposits.py`, with the day loop; `ContributionSchedule` and `run_deposits` stay in `bt/engine.py`. A span with no contribution day gets its money on the step.)*
 
 ### 15b. Engine (`bt/engine.py`, `bt/rules.py`, `bt/tax.py`, `bt/metrics.py`)
-- [ ] `simulate(..., deposits=)` takes that table, the within-month growth table `intramonth_growth` already builds, and which market months each run goes through (`pos`, as in `intramonth_max_drawdown`). Rolling windows and Monte Carlo then work the same way. `monthly` passes nothing and takes today's code path.
-- [ ] `Rule.place(holdings, targets, cash)`: D35's placement, which never sells
-- [ ] Units are bought at that day's NAV. Holdings now change inside a month, so the engine tracks the daily drawdown itself, and `daily_path` uses the engine's daily values.
-- [ ] Trading costs on every contribution. They are per dollar, so frequency adds none; say so, since a fixed fee per order would.
-- [ ] Taxes: money added mid-month earns and is taxed on part of that month's dividend, and its basis is deflated for part of the month in real mode. Shares count as bought at the step that ends their month, so none turns long-term early.
-- [ ] IRR dates each month's flow by the table's average day (D37): `irr` takes flow times per run
-- [ ] Pass it through `run_single`, `run_batch`, `success_by_rate`, `value_paths` and `montecarlo_paths`
+- [x] `simulate(..., deposits=)` takes that table, the within-month growth table `intramonth_growth` already builds, and which market months each run goes through (`pos`, as in `intramonth_max_drawdown`). Rolling windows and Monte Carlo then work the same way. `monthly` passes nothing and takes today's code path. *(`Deposits` = the table, the daily growth and each run's market months. `DayLoop` walks the days.)*
+- [x] `Rule.place(holdings, targets, cash)`: D35's placement, which never sells *(Runs are the last axis, (k, n_runs), unlike `apply`: 2 times faster or more.)*
+- [x] Units are bought at that day's NAV. Holdings now change inside a month, so the engine tracks the daily drawdown itself, and `daily_path` uses the engine's daily values.
+- [x] Trading costs on every contribution. They are per dollar, so frequency adds none; say so, since a fixed fee per order would.
+- [x] Taxes: money added mid-month earns and is taxed on part of that month's dividend, and its basis is deflated for part of the month in real mode. Shares count as bought at the step that ends their month, so none turns long-term early. *(By trading days held. A tax bill is set against the money arriving on the step itself, so off monthly it leads to sales more often.)*
+- [x] IRR dates each month's flow by the table's average day (D37): `irr` takes flow times per run
+- [x] Pass it through `run_single`, `run_batch`, `success_by_rate`, `value_paths` and `montecarlo_paths`
 
 ### 15c. Speed
 Monte Carlo, 2,000 paths × 30 years, 4 funds, one rule, daily contributions: the simple loop took 4 s for target-split rules and 19–23 s for `buy_only` / `hybrid`, far over budget.
-- [ ] Target-split rules a month at a time instead of a day at a time (prototype: 0.8 s)
-- [ ] A water-fill without sorting for contributions inside a month (prototype: 3× faster, same answer to 1e-11). Monthly steps keep the current one, to stay bit-identical.
-- [ ] Budget: rolling benchmark under ~5 s on any schedule; Monte Carlo with 5 rules under ~15 s (tax-deferred), ~30 s (taxable). If it misses, weekly and daily start at 1,000 paths.
+- [x] Target-split rules a month at a time instead of a day at a time (prototype: 0.8 s) *(Not needed: one day loop for every rule, with the runs last, is fast enough, so there is one code path instead of two.)*
+- [x] A water-fill without sorting for contributions inside a month (prototype: 3× faster, same answer to 1e-11). Monthly steps keep the current one, to stay bit-identical.
+- [x] Budget: rolling benchmark under ~5 s on any schedule; Monte Carlo with 5 rules under ~15 s (tax-deferred), ~30 s (taxable). If it misses, weekly and daily start at 1,000 paths. *(Met, so paths stay at 2,000. Rolling benchmark 2.1 s at most. Monte Carlo, 4 funds, 30 years, 5 rules: daily 6.8 s tax-deferred and 18.4 s taxable; weekly 7.5 s and 17.2 s.)*
 
 ### 15d. UI
-- [ ] "Your plan": a **How often** selector (Monthly, Twice a month, Weekly, Daily) under the monthly contribution, persisted, with a caption giving the rough size of each contribution. Off monthly, "Contribution day" becomes "Monthly check day", because rules and withdrawals still run then.
-- [ ] What if… page: "Does the contribution day matter?" gains the four schedules, with a takeaway that separates the head start from the schedule
-- [ ] Glossary and narrative; README and CLAUDE.md at the end
+- [x] "Your plan": a **How often** selector (Monthly, Twice a month, Weekly, Daily) under the monthly contribution, persisted, with a caption giving the rough size of each contribution. Off monthly, "Contribution day" becomes "Monthly check day", because rules and withdrawals still run then.
+- [x] What if… page: "Does the contribution day matter?" gains the four schedules, with a takeaway that separates the head start from the schedule *(A second table in the same expander. The "From the head start" column values the earlier arrival at the run's own IRR (`bt.metrics.head_start`).)*
+- [x] Glossary and narrative; README and CLAUDE.md at the end
 
 ### 15e. Tests
-- [ ] `monthly` is bit-identical (the golden values in `tests/test_timing.py`, plus a real-data snapshot)
-- [ ] The table: shares sum to 1; the right number of days per schedule; holidays, short weeks, pre-1952 Saturdays; never outside its month's span
-- [ ] Total contributed by each step is the same on every schedule
-- [ ] An independent day-by-day simulation in plain Python matches, for every rule, with costs, taxes, real dollars, a contribution day and withdrawals
-- [ ] Constant daily return: the final value matches the closed form
-- [ ] `place` never sells and places all the cash; weights still sum to 1
-- [ ] Rolling matches single runs, and the engine's drawdown matches `daily_path`
-- [ ] Monte Carlo fed the rolling windows' own months still reproduces `run_rolling`
-- [ ] IRR against the exact daily cash flows; speed within budget; network AppTest scenario
+- [x] `monthly` is bit-identical (the golden values in `tests/test_timing.py`, plus a real-data snapshot) *(48 real-data frames: rolling, Monte Carlo and single runs; month-end and day 15; nominal and real; both accounts; with and without withdrawals.)*
+- [x] The table: shares sum to 1; the right number of days per schedule; holidays, short weeks, pre-1952 Saturdays; never outside its month's span
+- [x] Total contributed by each step is the same on every schedule
+- [x] An independent day-by-day simulation in plain Python matches, for every rule, with costs, taxes, real dollars, a contribution day and withdrawals
+- [x] Constant daily return: the final value matches the closed form
+- [x] `place` never sells and places all the cash; weights still sum to 1
+- [x] Rolling matches single runs, and the engine's drawdown matches `daily_path`
+- [x] Monte Carlo fed the rolling windows' own months still reproduces `run_rolling`
+- [x] IRR against the exact daily cash flows; speed within budget; network AppTest scenario
 
 **Gate 15:** run `pytest`, `pytest -m network` and both benchmarks, report how much each schedule changes outcomes by rule, wait for go-ahead.
+
+- [x] Gate 15 run (2026-12-16): 1,230 offline + 29 network tests pass; `monthly` is bit-identical. Median change in final value against monthly, 20-year windows ($1,000 + $100 a month, no raise, no costs): 100% VOO +0.1% / +0.2% / +0.2% (twice a month / weekly / daily), 60/40 VOO/BND +0.1–0.2% / +0.3–0.4% / +0.3%, UPRO/TMF 55/45 +0.3% / +0.7–1.1% / +0.6–0.9%. Trading costs don't change the picture. The 5th–95th percentile range stays within about ±3% except for hybrid on UPRO/TMF (daily: −29% to +10%), where a sale moves to another month. That tail is luck, not an effect: it is −5% to +76% with a $10 yearly raise (what the prototype table above used), and swings as much for k between 1.3 and 1.6. The independent simulation matches the engine to the cent on both extreme windows.
 
 ---
 
@@ -760,10 +762,10 @@ Parametric models stay out because shifted history already keeps the fat tails, 
 
 ## Out of scope (for now)
 
-Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes and Monte Carlo were added in Phases 8–14. Three of the items below are proposed for Phases 15–16 and stay out of scope until those phases are approved:
+Inflation, trading costs, bid/ask spreads, withdrawals, contribution timing, taxes, Monte Carlo and more frequent contributions were added in Phases 8–15. Two of the items below are proposed for Phase 16 and stay out of scope until that phase is approved:
 
 - Choosing tax lots (HIFO, specific shares), state taxes, tax-loss harvesting, wash sales, and spreading money across several accounts
 - Spreads that change over time (for example wider in older proxy periods or during crashes), market impact, and fund closures
-- Semi-monthly, weekly or daily contributions (*proposed: Phase 15*); bi-weekly contributions
+- Bi-weekly contributions
 - Parametric Monte Carlo (normal or fat-tailed models) (stays out); user-set expected returns (*proposed: Phase 16*)
 - Forecasting of any kind beyond resampling the past (*proposed amendment: Phase 16*)

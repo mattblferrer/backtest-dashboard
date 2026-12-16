@@ -123,7 +123,19 @@ backtest-dashboard/
 - **Drawdowns**: daily paths and the rolling runner's daily drawdowns hold units fixed within each span between steps, so they still match.
 - **Inflation**: each calendar month's CPI change is spread evenly (geometrically) across its trading days, as in real mode's daily returns. A span's inflation compounds those daily rates, so a span across two months gets each month's inflation pro rata by trading days. Real mode and the CPI raise of fixed-rate withdrawals use the span inflation. For the data's unfinished last month, the daily rate assumes at least as many trading days as weekdays.
 - **UI**: "Your plan" has a Contribution day selector (Month-end, Day 1 … Day 28) that applies to every page and every cache key. The What if… page compares the same plan with month-end, day-1 and day-15 contributions, plus the plan's own day if it is different.
-- Semi-monthly or bi-weekly schedules are out of scope.
+- Bi-weekly schedules are out of scope; twice a month, weekly and daily are covered next.
+
+## Contribution schedules (`bt/deposits.py`, `bt/engine.py`)
+
+- **How often**: `monthly` (the default, unchanged and bit-identical), `semi_monthly`, `weekly` or `daily`. The plan keeps its monthly amount, split evenly over that month's contribution days, so every schedule has put in the same total by each monthly step.
+- **Which days**: the days leading up to each monthly step, after the previous one. `daily` = every trading day; `weekly` = the last trading day of each week; `semi_monthly` = the step plus a partner day about half a month earlier (the 15th for a month-end step; for a day-N step, day N + 15 if N ≤ 13, day N − 15 if N ≥ 16, month-end if N is 14 or 15). A span with no such day gets its money on the step. The start date is unchanged (lump sum plus the first month's amount), and nothing is added after the last contribution step, so more frequent also means about half a month earlier at most.
+- **Rules**: between monthly steps a rule only places new money and never sells: `none`, `calendar` and `band` split it by target; `buy_only` and `hybrid` fill the most underweight funds first. Calendar dates, bands and `k × target` are checked at the monthly steps only.
+- **Still monthly**: withdrawals, tax bills, the yearly raise, Monte Carlo sampling and every result reported by month.
+- **Units** are bought at that day's NAV, so drawdowns aren't masked by the new money.
+- **Trading costs** are charged on every contribution. They are per dollar, so a more frequent schedule costs no more; a fixed fee per order would.
+- **Taxes**: money added inside a month is taxed on the part of that month's dividend it was held for (by trading days), and in real mode its basis is deflated for the same part. Its shares count as bought at the step that ends the month. A tax bill comes out of the money arriving on the step itself, so off `monthly` it leads to sales more often.
+- **IRR** counts each month's money as one cash flow on its average day.
+- **UI**: a "How often" selector in "Your plan" for every page. The What if… page compares the four schedules.
 
 ## Inflation: nominal or real dollars (`bt/data.py`, `bt/engine.py`)
 

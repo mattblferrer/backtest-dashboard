@@ -609,6 +609,8 @@ FORMATTERS = {
     "reach_target": fmt_chance,
     "end_below": fmt_chance,
     "vs_month_end": lambda x: "-" if pd.isna(x) else ("same" if abs(x) < 5e-4 else f"{x:+.1%}"),
+    "vs_monthly": lambda x: "-" if pd.isna(x) else ("same" if abs(x) < 5e-4 else f"{x:+.1%}"),
+    "head_start": lambda x: "-" if pd.isna(x) else ("none" if abs(x) < 5e-5 else f"{x:+.2%}"),
 }
 
 

@@ -26,21 +26,23 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from bt.deposits import FREQUENCIES
 from bt.engine import (
     ContributionSchedule,
     MarketData,
     RunResult,
     cost_rates,
     cost_vector,
+    intramonth_growth,
     needs_inflation,
     normalize_targets,
+    run_deposits,
     simulate,
 )
 from bt.rolling import (
     PERCENTILES,
     RollingTimings,
     default_rules,
-    intramonth_growth,
     percentile_table,
     run_batch,
     run_rolling,
@@ -169,10 +171,10 @@ def run_montecarlo(
     n = int(years * 12)
     timings = timings if timings is not None else RollingTimings()
     all_funds = sorted({f for w in portfolios.values() for f in w})
-    drag = None
-    if tax is not None:
+    drag, spreads = None, schedule.spreads(n)
+    if tax is not None and not spreads:  # the engine applies the drag itself when it walks through the days
         drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
-    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown else None
+    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown or spreads else None
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -182,7 +184,8 @@ def run_montecarlo(
             continue
         months = bootstrap_months(pool, sample.n_paths, n, sample.mean_block, sample.seed)
         paths = gather(market, funds, months, schedule, tax)
-        G = G_all[:, :, [all_funds.index(f) for f in funds]] if daily_drawdown else None
+        G = None if G_all is None else G_all[:, :, [all_funds.index(f) for f in funds]]
+        dep = run_deposits(market, funds, schedule, n, months, G)
         lev, rate = market.leverage[funds].to_numpy(), cost_vector(costs, funds)
         timings.windows += time.perf_counter() - t0
         first_df = None
@@ -192,8 +195,9 @@ def run_montecarlo(
                 df["rule"] = repr(rule)
                 timings.runs += len(df)
             else:
-                df, _ = run_batch(paths.returns, targets, schedule, rule, lev, G, months, timings, funds=funds,
-                                  costs=rate, inflation=paths.inflation, real=market.is_real, tax=paths.tax)
+                df, _ = run_batch(paths.returns, targets, schedule, rule, lev, G if daily_drawdown else None, months,
+                                  timings, funds=funds, costs=rate, inflation=paths.inflation, real=market.is_real,
+                                  tax=paths.tax, deposits=dep)
                 df.insert(0, "variant", variant)
                 df.insert(1, "rule", repr(rule))
                 df.insert(2, "path", np.arange(len(df)))
@@ -227,7 +231,8 @@ def montecarlo_paths(
     paths = gather(market, funds, months, schedule, tax)
     res = simulate(paths.returns, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
                    check=False, costs=cost_vector(costs, funds), inflation=paths.inflation, real=market.is_real,
-                   tax=paths.tax)
+                   tax=paths.tax, deposits=run_deposits(market, funds, schedule, int(years * 12), months),
+                   daily_drawdown=False)
     res.real, res.step_day = market.is_real, market.step_day
     return res
 
@@ -285,6 +290,7 @@ def _main() -> None:
     ap.add_argument("--taxable", action="store_true")
     ap.add_argument("--withdraw", action="store_true", help="the withdrawal plan in settings.yaml defaults.withdraw")
     ap.add_argument("--day", default="month_end", help="contribution day: month_end (default) or 1-28")
+    ap.add_argument("--frequency", choices=FREQUENCIES, help="how often contributions arrive (default from settings)")
     args = ap.parse_args()
 
     from bt.config import load_portfolios, load_settings
@@ -296,16 +302,18 @@ def _main() -> None:
     picks = dict(n_paths=args.paths, mean_block=args.block, seed=args.seed, from_year=args.from_year)
     sample = sampling(settings, **{k: v for k, v in picks.items() if v is not None})
     plan, years_list = (d["initial"], d["monthly"], d["yearly_step"]), args.years or d["window_years"]
-    sched = ContributionSchedule(*plan)
+    freq = args.frequency or d["contribution_frequency"]
+    sched = ContributionSchedule(*plan, frequency=freq)
     if args.withdraw:
-        sched = ContributionSchedule(*plan, w["years"], w["strategy"], w["rate"])
+        sched = ContributionSchedule(*plan, w["years"], w["strategy"], w["rate"], freq)
         years_list = [int(w["accumulate_years"]) + int(w["years"])]
     kw = dict(real=args.real, costs=None if args.no_costs else cost_rates(settings),
               tax=tax_plan(settings, account="taxable" if args.taxable else "tax_deferred"))
     ports, rules = load_portfolios(), default_rules(settings)
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 50)
-    print(f"{sample.n_paths:,} paths, {sample.mean_block:g}-month blocks on average, seed {sample.seed}")
+    print(f"{sample.n_paths:,} paths, {sample.mean_block:g}-month blocks on average, seed {sample.seed}; "
+          f"{freq} contributions")
     print(pool_table(market, ports, sample.from_year).to_string())
     for years in years_list:
         tm = RollingTimings()

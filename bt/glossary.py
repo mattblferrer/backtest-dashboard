@@ -126,6 +126,16 @@ METRICS: dict[str, Term] = {
         "Final value compared with the same plan contributing at each month-end instead. The run also starts "
         "and ends on a different day, so part of the gap is just the market's moves in those weeks.",
     ),
+    "vs_monthly": Term(
+        "vs. monthly",
+        "Final value compared with the same plan putting in each month's money all at once, on the monthly check day.",
+    ),
+    "head_start": Term(
+        "From the head start",
+        "The part of the gap you'd expect just because the money goes in sooner (about half a month on average for "
+        "weekly and daily), at the run's own yearly return. The rest is which days' prices it happened to buy at, "
+        "and a rebalancing rule selling in a different month.",
+    ),
 }
 
 TERMS: dict[str, Term] = {
@@ -248,6 +258,21 @@ TERMS: dict[str, Term] = {
         "withdrawal), then any rebalancing. Month-end is the month's last trading day. Day N is the first "
         "trading day on or after the Nth, so a weekend or holiday pushes it a little later (a day-28 "
         "February step can land on 1 or 2 March). Either way there are 12 a year.",
+    ),
+    "frequency": Term(
+        "How often",
+        "The monthly amount is split evenly over that month's contribution days, so every choice puts in the same "
+        "total. Twice a month adds a day about half a month before the monthly one, weekly uses each week's last "
+        "trading day, and daily uses every trading day. The money arrives in the days leading up to each monthly "
+        "check, as if invested as you earn it. New money is only placed, never a reason to sell: rebalancing "
+        "checks, withdrawals and tax bills stay monthly. Trading costs are per dollar, so more frequent "
+        "contributions cost no more here; a broker with a fixed fee per order would charge more.",
+    ),
+    "check_day": Term(
+        "Monthly check day",
+        "Contributions arrive more than once a month, but rebalancing checks, withdrawals and tax bills still "
+        "happen once, on this day. Month-end is the month's last trading day. Day N is the first trading day on or "
+        "after the Nth.",
     ),
     "account": Term(
         "Taxable vs. tax-deferred",
@@ -377,6 +402,37 @@ def withdraw_phrase(strategy: str, rate: float, years: int) -> str:
     if strategy == "fixed_rate":
         return f"{rate:.4g}% of the starting value a year, raised with inflation, for {years} years"
     return f"{rate:.4g}% of the value each year for {years} years"
+
+
+FREQUENCY_LABELS = {"monthly": "Monthly", "semi_monthly": "Twice a month", "weekly": "Weekly", "daily": "Daily"}
+
+
+def frequency_size(frequency: str, monthly: float) -> str:
+    """Rough size of each contribution: 'About $23 a week' ('' for monthly)."""
+    per_year, unit = {"semi_monthly": (24, "twice a month"), "weekly": (52, "a week"),
+                      "daily": (252, "every trading day")}.get(frequency, (12, ""))
+    each = monthly * 12 / per_year
+    amount = f"${each:,.0f}" if each >= 10 else f"${each:,.2f}"
+    return f"About {amount} {unit}" if unit else ""
+
+
+def frequency_phrase(frequency: str, day: int | None) -> str:
+    """When contributions go in, in running text: 'weekly, on each week's last trading day'."""
+    return {"monthly": contribution_day_phrase(day),
+            "semi_monthly": "twice a month",
+            "weekly": "weekly, on each week's last trading day",
+            "daily": "every trading day"}[frequency]
+
+
+def frequency_hint(frequency: str, day: int | None) -> str:
+    """Which days a schedule uses, for the comparison table."""
+    if frequency == "monthly":
+        return contribution_day_hint(day)
+    if frequency == "semi_monthly":
+        other = (contribution_day_label(15) if day is None else "Month-end" if day in (14, 15)
+                 else contribution_day_label(day + 15 if day <= 13 else day - 15))
+        return f"{contribution_day_label(day)} and {other[0].lower() + other[1:]}"
+    return "Each week's last trading day" if frequency == "weekly" else "Every trading day"
 
 
 def contribution_day_label(day: int | None) -> str:

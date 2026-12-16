@@ -406,6 +406,38 @@ def contribution_days(sums: dict[str, dict]) -> str:
                    "in those few weeks.")
 
 
+def frequencies(sums: dict[str, dict], threshold_rule: bool = False) -> str:
+    """One plan, start month and rule on several contribution schedules.
+
+    sums: 'Monthly' first, then the other labels -> summary dict with final_value, irr and head_start
+    (dollars, see `bt.metrics.head_start`), plus success with a withdrawal phase. threshold_rule: the rule
+    sells when a fund crosses a limit (band, hybrid).
+    """
+    names = [n for n in sums if n != "Monthly"]
+    if "Monthly" not in sums or not names:
+        return ""
+    base = float(sums["Monthly"]["final_value"])
+    if base <= 0:
+        return "The money ran out on the monthly schedule, so there is no final value to compare the others with."
+    gap = {n: float(sums[n]["final_value"]) / base - 1 for n in names}
+    start = {n: float(sums[n].get("head_start", 0.0)) / base for n in names}
+    far = max(names, key=lambda n: abs(gap[n]))
+    if all(abs(g) < 5e-4 for g in gap.values()):
+        text = f"How often you contribute made almost no difference: every schedule ended near {money(base)}."
+    else:
+        text = (f"The biggest gap to contributing monthly was {gap[far]:+.1%} ({far.lower()}: "
+                f"{money(float(sums[far]['final_value']))} against {money(base)}).")
+    text += (f" Going in sooner accounts for about {start[far]:+.2%} of the {far.lower()} result, at this run's own "
+             f"return; the other {gap[far] - start[far]:+.2%} is which days' prices the money met")
+    text += (" and when the rule sold. This rule sells when a fund crosses a limit, so a small nudge can move a sale by "
+             "a month, and the gap can go either way from another start month." if threshold_rule else ".")
+    if "success" in sums["Monthly"]:
+        failed = [n for n in sums if float(sums[n]["success"]) == 0]
+        if failed:
+            text += f" The money ran out with {_and([n.lower() for n in failed])} contributions."
+    return text
+
+
 def _and(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 

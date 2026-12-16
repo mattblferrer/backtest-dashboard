@@ -36,6 +36,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from bt.deposits import MonthBuys
+
 ACCOUNTS = ("tax_deferred", "taxable")
 MAX_BILL_SHARE = 0.99  # a bill never takes more than this share of the portfolio; the rest is owed next year
 LONG_TERM_STEPS = 12  # shares held this many monthly steps are long-term
@@ -183,8 +185,12 @@ class TaxState:
         self.shares = h.copy()
         self.recent[0] = h
 
-    def month(self, t: int, h: np.ndarray) -> None:
-        """After step t's market move: `h` are holdings net of dividend tax."""
+    def month(self, t: int, h: np.ndarray, new: MonthBuys | None = None) -> None:
+        """After step t's market move: `h` are holdings net of dividend tax.
+
+        new: what contributions bought inside the month (included in `h`). It is taxed on the part of the
+        month's dividend it was held for, and its shares count as bought at step t.
+        """
         if self.inflation is not None:
             p = 1.0 + self.inflation[:, t - 1]
             self.basis = self.basis / p[:, None]
@@ -192,11 +198,28 @@ class TaxState:
             self.carryforward, self.carryforward_short = self.carryforward / p, self.carryforward_short / p
             self.owed = self.owed / p
         drag, reinvested = self.drag[:, t - 1], self.reinvested[:, t - 1]
+        if new is None:
+            bought = self.shares * (reinvested / (1.0 - reinvested))
+        else:
+            added = self._new_shares(h, new.value)
+            self.basis = self.basis + new.basis
+            full, h = h, h - new.missed  # from here on, `h` is what earned the month's dividend
+            self.shares = self.shares + added
+            part = reinvested * np.divide(h, full, out=np.zeros_like(h), where=full > 0)
+            bought = added + self.shares * (part / (1.0 - part))
+            self.shares = self.shares - added
         self.basis = self.basis + h * reinvested
-        bought = self.shares * (reinvested / (1.0 - reinvested))
         self.shares = self.shares + bought
         self.recent[t % LONG_TERM_STEPS] = bought  # replaces the shares that just turned long-term
         self.dividend_tax[:, t] = (h * (drag / (1.0 - drag))).sum(axis=1)
+
+    def _new_shares(self, h: np.ndarray, value: np.ndarray) -> np.ndarray:
+        """Shares that purchases now worth `value` got, at the price of the shares already held."""
+        old = h - value
+        dead = old <= 1e-12 * h  # nothing was held, or it was wiped out: start a new count
+        self.shares = np.where(dead, 0.0, self.shares)
+        self.recent = np.where(dead, 0.0, self.recent)
+        return np.where(dead, value, value * np.divide(self.shares, old, out=np.zeros_like(h), where=~dead))
 
     def bill(self, t: int, liquid: np.ndarray) -> np.ndarray:
         """(n_runs,) tax to pay at step t: 0 except on anniversaries. `liquid`: cash the portfolio could raise."""
