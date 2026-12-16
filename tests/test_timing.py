@@ -330,7 +330,7 @@ def test_span_inflation_is_pro_rata_by_trading_days(synthetic_universe, market_c
         if months[-1] > pi_m.index[-1]:
             continue
         expected = np.prod([(1 + pi_m[m]) ** (1 / n_days[m]) for m in months]) - 1
-        assert md.inflation.iloc[j] == pytest.approx(expected, rel=1e-12, abs=1e-15)
+        assert md.inflation.iloc[j] == pytest.approx(expected, rel=1e-12, abs=1e-13)  # ~22 rounded products
         checked += 1
     assert checked > 100
     # the CPI rise over 12 steps compounds the 12 spans
