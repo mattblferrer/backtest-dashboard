@@ -7,10 +7,16 @@ finance logic lives in bt/.
 """
 import streamlit as st
 
+from bt.config import public_mode
 from ui import state as S
 
 st.set_page_config(page_title="Backtest Dashboard", page_icon=":material/stacked_line_chart:", layout="wide")
 st.html(f"<style>{S.CSS}</style>")
+if public_mode() and S.use_snapshot() is None:
+    st.title("Backtest Dashboard")
+    st.error("The market data couldn't be loaded, so nothing can run right now. Please try again in a few minutes.",
+             icon=":material/cloud_off:")
+    st.stop()
 S.init_state()
 
 PAGES = [

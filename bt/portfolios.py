@@ -1,4 +1,4 @@
-"""Portfolio editing helpers: validation, effective leverage, YAML save (no Streamlit imports)."""
+"""Portfolio editing helpers: validation, effective leverage, YAML save and upload (no Streamlit imports)."""
 from __future__ import annotations
 
 import json
@@ -10,17 +10,23 @@ from pathlib import Path
 
 import yaml
 
-from bt.config import CONFIG_DIR, reload_config
+from bt.config import CONFIG_DIR, public_mode, reload_config
 
 PORTFOLIOS_FILE = CONFIG_DIR / "portfolios.yaml"
 TOLERANCE = 1e-6  # percent
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.+-]{0,39}$")
+MAX_UPLOAD_BYTES = 50_000  # far more than any real file of portfolios
 
 HEADER = """\
 # Named allocations. Weights are in percent and must sum to 100.
 # Fund keys must exist under `funds` in config/settings.yaml.
 # Quote portfolio names: YAML reads 60_40 as the integer 6040.
 # The dashboard's Portfolios page can edit and save this file.
+"""
+
+DOWNLOAD_HEADER = """\
+# Portfolios from the backtest dashboard. Upload this file on its Portfolios page to load them again.
+# Weights are in percent and must sum to 100.
 """
 
 
@@ -90,9 +96,9 @@ def _num(w: float):
     return int(w) if w.is_integer() else round(w, 6)
 
 
-def dump_yaml(portfolios: dict[str, dict[str, float]]) -> str:
+def dump_yaml(portfolios: dict[str, dict[str, float]], header: str = HEADER) -> str:
     """portfolios.yaml text: header comment, quoted names, weights in percent."""
-    lines = [HEADER]
+    lines = [header]
     for name, weights in portfolios.items():
         lines.append(f"{json.dumps(str(name))}:")  # double-quoted YAML scalar (names are ASCII)
         for fund, w in weights.items():
@@ -101,8 +107,72 @@ def dump_yaml(portfolios: dict[str, dict[str, float]]) -> str:
     return "\n".join(lines)
 
 
+def _entries(node) -> list[tuple[str, yaml.Node]]:
+    """A YAML mapping's (key text, value node) pairs."""
+    if not isinstance(node, yaml.MappingNode) or any(not isinstance(k, yaml.ScalarNode) for k, _ in node.value):
+        raise ValueError("This doesn't look like a portfolios file. Each portfolio needs a name, with its funds and "
+                         "weights listed under it.")
+    return [(k.value.strip(), v) for k, v in node.value]
+
+
+def parse_yaml(data: bytes, known_funds, max_portfolios: int) -> dict[str, dict[str, float]]:
+    """Portfolios from an uploaded file. Raises ValueError with a plain-language reason if it can't be used.
+
+    The file comes from a stranger, so nothing in it is turned into Python objects: names and weights are
+    read as text (which also keeps an unquoted 60_40 from becoming 6040), and aliases and deep nesting,
+    which can make a tiny file expand into a huge one, are refused before the tree is built.
+    """
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"The file is too big (the limit is {MAX_UPLOAD_BYTES // 1000} KB).")
+    try:
+        text = data.decode("utf-8-sig")
+        depth = 0
+        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(event, yaml.AliasEvent):
+                raise ValueError("The file uses YAML aliases (*name), which aren't supported.")
+            depth += isinstance(event, yaml.CollectionStartEvent) - isinstance(event, yaml.CollectionEndEvent)
+            if depth > 2:
+                raise ValueError("The file has lists inside lists. Put each fund and its weight on a line of its own.")
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except UnicodeDecodeError:
+        raise ValueError("The file isn't plain text.") from None
+    except yaml.MarkedYAMLError as e:
+        where = f" (near line {e.problem_mark.line + 1})" if e.problem_mark else ""
+        raise ValueError(f"The file isn't valid YAML{where}.") from None
+    except yaml.YAMLError:
+        raise ValueError("The file isn't valid YAML.") from None
+    if root is None:
+        raise ValueError("The file is empty.")
+    entries = _entries(root)
+    if not entries:
+        raise ValueError("The file has no portfolios in it.")
+    if len(entries) > max_portfolios:
+        raise ValueError(f"The file has {len(entries)} portfolios, and the limit here is {max_portfolios}.")
+    out: dict[str, dict[str, float]] = {}
+    for name, node in entries:
+        if err := name_problem(name, out):
+            raise ValueError(f"“{name[:40]}”: {err}")
+        weights: dict[str, float] = {}
+        for fund, value in _entries(node):
+            if fund in weights:
+                raise ValueError(f"“{name}” lists {fund[:40]} twice.")
+            try:
+                weights[fund] = float(value.value)
+            except (TypeError, ValueError):
+                raise ValueError(f"“{name}”: the weight of {fund[:40]} isn't a number.") from None
+        if errs := problems(weights, known_funds):
+            raise ValueError(f"“{name}”: {' '.join(errs)[:300]}")
+        out[name] = weights
+    return out
+
+
 def save(portfolios: dict[str, dict[str, float]], known_funds, path: Path | None = None) -> Path:
-    """Validate every portfolio, then write the YAML atomically (temp file + rename)."""
+    """Validate every portfolio, then write the YAML atomically (temp file + rename).
+
+    Never on the public site: every visitor shares that file.
+    """
+    if public_mode():
+        raise RuntimeError("portfolios can't be saved to the server in public mode")
     if not portfolios:
         raise ValueError("Keep at least one portfolio.")
     for name, weights in portfolios.items():

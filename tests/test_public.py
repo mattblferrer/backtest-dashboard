@@ -1,0 +1,198 @@
+"""The public site (BT_PUBLIC=1): nothing is saved on the server, uploads are checked, limits hold. Offline."""
+import threading
+import time
+
+import pytest
+import yaml
+
+from bt import portfolios as pf
+from bt.config import ROOT, load_portfolios, load_settings, use_cache_dir
+
+FUNDS = list(load_settings()["funds"])
+LIMIT = load_settings()["public"]["max_portfolios"]
+HARNESS = f"""
+from ui import state as S
+import streamlit as st
+S.init_state()
+st.navigation([st.Page({str(ROOT / "ui" / "page_portfolios.py")!r}, default=True)]).run()
+"""
+
+
+@pytest.fixture(autouse=True)
+def public(monkeypatch, tmp_path):
+    """Public mode with no data source, and a stand-in for the real portfolios file."""
+    monkeypatch.setenv("BT_PUBLIC", "1")
+    for name in ("BT_DATA_REPO", "BT_DATA_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    target = tmp_path / "portfolios.yaml"
+    monkeypatch.setattr(pf, "PORTFOLIOS_FILE", target)
+    yield target
+    use_cache_dir(None)
+
+
+def page():
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_string(HARNESS, default_timeout=60).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def button(at, label):
+    return next(b for b in at.button if b.label == label)
+
+
+def upload(at, text):
+    at.file_uploader[0].upload("mine.yaml", text.encode(), "application/yaml").run()
+    assert not at.exception, [e.value for e in at.exception]
+
+
+# ---------------------------------------------------------------------------
+# Reading an uploaded file
+# ---------------------------------------------------------------------------
+def test_download_then_upload_gives_the_same_portfolios():
+    ports = {"60_40": {"VOO": 60.0, "BND": 40.0}, "1.5x - mix": {"TQQQ": 12.5, "VOO": 87.5}}
+    text = pf.dump_yaml(ports, pf.DOWNLOAD_HEADER)
+    assert pf.parse_yaml(text.encode(), FUNDS, 6) == ports
+
+
+def test_an_unquoted_name_is_read_as_text():
+    assert pf.parse_yaml(b"60_40:\n  VOO: 60\n  BND: 40\n", FUNDS, 6) == {"60_40": {"VOO": 60.0, "BND": 40.0}}
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("", "empty"),
+    ("{}", "no portfolios"),
+    ("just words", "doesn't look like"),
+    ("- VOO\n- BND", "doesn't look like"),
+    ("a: 5", "doesn't look like"),
+    ("a:\n", "doesn't look like"),
+    ("a: {VOO: 60", "valid YAML"),
+    ("a: {VOO: 100}\n---\nb: {VOO: 100}", "valid YAML"),
+    ("a: &x {VOO: 100}\nb: *x", "aliases"),
+    ("a: {VOO: [100]}", "lists inside lists"),
+    ("[" * 5000, "lists inside lists"),
+    ("a: {VOO: lots}", "isn't a number"),
+    ("a: {VOO: !!python/object/apply:os.getcwd []}", "lists inside lists"),
+    ("a: {VOO: .nan}", "isn't a number"),
+    ("a: {VOO: nan}", "above 0%"),
+    ("a: {VOO: 150, BND: -50}", "above 0%"),
+    ("a: {VOO: 60}", "not 100%"),
+    ("a: {NOPE: 100}", "Unknown fund"),
+    ("a: {VOO: 50, VOO: 50}", "twice"),
+    ("a: {VOO: 100}\na: {VOO: 100}", "already exists"),
+    ("<b>x</b>: {VOO: 100}", "letters, digits"),
+    ("\n".join(f"p{i}: {{VOO: 100}}" for i in range(7)), "limit here is 6"),
+    ("# " + "x" * pf.MAX_UPLOAD_BYTES, "too big"),
+])
+def test_bad_files_are_refused_with_a_reason(text, reason):
+    with pytest.raises(ValueError, match=reason):
+        pf.parse_yaml(text.encode(), FUNDS, 6)
+
+
+def test_a_binary_file_is_refused():
+    with pytest.raises(ValueError, match="plain text"):
+        pf.parse_yaml(b"\xff\xfe\x00\x01", FUNDS, 6)
+
+
+# ---------------------------------------------------------------------------
+# The Portfolios page
+# ---------------------------------------------------------------------------
+def test_no_save_button_and_nothing_is_written(public):
+    at = page()
+    labels = [b.label for b in at.button]
+    assert "Save to portfolios.yaml" not in labels and "Discard changes" not in labels
+    assert at.download_button[0].label == "Download my portfolios"
+    with pytest.raises(RuntimeError, match="public mode"):
+        pf.save({"a": {"VOO": 100}}, FUNDS)
+    assert not public.exists()
+
+
+def test_upload_replaces_the_portfolios_and_examples_come_back():
+    at = page()
+    at.selectbox(key="builder_sel").set_value("100_qqq").run()
+    upload(at, "mine: {VOO: 60, BND: 40}")
+    assert at.session_state["portfolios"] == {"mine": {"VOO": 60.0, "BND": 40.0}}
+    assert at.selectbox(key="builder_sel").value == "mine" and not at.error
+    assert at.number_input(key="w::mine::VOO").value == 60.0
+    upload(at, "other: {VOO: 100}")  # the box is usable again
+    assert list(at.session_state["portfolios"]) == ["other"]
+    button(at, "Back to the examples").click().run()
+    assert at.session_state["portfolios"] == load_portfolios()
+
+
+def test_a_bad_upload_changes_nothing():
+    at = page()
+    before = dict(at.session_state["portfolios"])
+    upload(at, "mine: {VOO: 60}")
+    assert any("not 100%" in e.value and "unchanged" in e.value for e in at.error)
+    assert at.session_state["portfolios"] == before
+
+
+def test_portfolio_limit():
+    at = page()
+    while len(at.session_state["portfolios"]) < LIMIT:
+        assert not button(at, "New").disabled
+        button(at, "Duplicate").click().run()
+    assert button(at, "New").disabled and button(at, "Duplicate").disabled
+    button(at, "Delete").click().run()
+    assert not button(at, "New").disabled
+
+
+def test_visitors_do_not_share_portfolios():
+    one, two = page(), page()
+    upload(one, "mine: {VOO: 100}")
+    two.run()
+    assert two.session_state["portfolios"] == load_portfolios() == yaml.safe_load(
+        (ROOT / "config" / "portfolios.yaml").read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Load and startup
+# ---------------------------------------------------------------------------
+def test_limits_apply_only_in_public_mode(monkeypatch):
+    from ui import state as S
+
+    limits = load_settings()["public"]
+    assert (S.max_paths(), S.max_portfolios()) == (limits["max_paths"], limits["max_portfolios"])
+    monkeypatch.delenv("BT_PUBLIC")
+    assert (S.max_paths(), S.max_portfolios()) == (5000, None)
+
+
+@pytest.mark.parametrize("is_public, most", [(True, 1), (False, 2)])
+def test_heavy_runs_take_turns_in_public_mode(monkeypatch, is_public, most):
+    from ui import state as S
+
+    if not is_public:
+        monkeypatch.delenv("BT_PUBLIC")
+    running, seen = [], []
+    together = threading.Barrier(2)
+
+    @S.heavy
+    def work():
+        running.append(1)
+        if not is_public:
+            together.wait(timeout=10)
+        time.sleep(0.05)
+        seen.append(len(running))
+        if not is_public:
+            together.wait(timeout=10)
+        running.pop()
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join(timeout=20) for t in threads]
+    assert max(seen) == most and len(seen) == 2
+
+
+def test_app_explains_when_there_is_no_data(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    from bt import snapshot
+    from ui import state as S
+
+    S._snapshot.clear()
+    monkeypatch.setattr(snapshot, "_current", None)
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+    assert not at.exception
+    assert len(at.error) == 1 and "try again in a few minutes" in at.error[0].value

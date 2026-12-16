@@ -32,7 +32,7 @@ c2.number_input("Target ($)", 0, 1_000_000_000, step=10_000, key="mc_target", he
 c3.number_input("Use history from (year)", S.FIRST_YEAR, dt.date.today().year - 10, step=1, key="mc_from_year",
                 help=f"{t['history_from'].help} {S.FIRST_YEAR} uses everything.")
 with c4.popover("Sampling settings", icon=":material/shuffle:", width="stretch"):
-    st.number_input("Paths", 200, 5000, step=500, key="mc_paths",
+    st.number_input("Paths", 200, S.max_paths(), step=500, key="mc_paths",
                     help="How many possible futures to run. More paths make the percentages steadier, and slower.")
     st.number_input(t["block_length"].label, 1, 120, step=1, key="mc_block", help=t["block_length"].help)
     st.number_input(t["seed"].label, 0, 1_000_000, step=1, key="mc_seed", help=t["seed"].help)

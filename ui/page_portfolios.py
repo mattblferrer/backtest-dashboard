@@ -1,4 +1,6 @@
-"""Portfolios: build and edit allocations one at a time, then save them to config/portfolios.yaml."""
+"""Portfolios: build and edit allocations one at a time, then save them to config/portfolios.yaml.
+
+On the public site there is nothing to save to: visitors download their portfolios and upload them later."""
 import copy
 
 import pandas as pd
@@ -6,10 +8,11 @@ import streamlit as st
 
 from bt import charts, glossary
 from bt import portfolios as pf
-from bt.config import load_portfolios
+from bt.config import load_portfolios, public_mode
 from ui import state as S
 
 P = S.portfolios()  # the session's working copy; every page reads it
+PUBLIC = public_mode()
 
 
 def wkey(name: str, fund: str) -> str:
@@ -53,12 +56,16 @@ def scale(name: str) -> None:
 
 
 def new_portfolio() -> None:
+    if S.portfolios_full():
+        return
     name = pf.unique_name("new portfolio", P)
     P[name] = {}
     select(name)
 
 
 def duplicate(name: str) -> None:
+    if S.portfolios_full():
+        return
     copy_name = pf.unique_name(f"{name} copy", P)
     P[copy_name] = dict(P[name])
     select(copy_name)
@@ -86,10 +93,34 @@ def rename() -> None:
     select(new)
 
 
-def discard() -> None:
-    st.session_state["portfolios"] = copy.deepcopy(load_portfolios())
+def replace_all(ports: dict[str, dict[str, float]]) -> None:
+    st.session_state["portfolios"] = ports
     clear_weight_inputs()
-    select(next(iter(st.session_state["portfolios"])))
+    select(next(iter(ports)))
+
+
+def discard() -> None:
+    replace_all(copy.deepcopy(load_portfolios()))
+    st.session_state.pop("upload_error", None)
+
+
+def upload_key() -> str:
+    return f"upload::{st.session_state.get('upload_count', 0)}"
+
+
+def upload() -> None:
+    st.session_state.pop("upload_error", None)
+    file = st.session_state.get(upload_key())
+    if file is None:  # the visitor removed it
+        return
+    try:
+        ports = pf.parse_yaml(file.getvalue(), S.FUND_ORDER, S.max_portfolios())
+    except ValueError as e:
+        st.session_state["upload_error"] = f"{e} Your portfolios here are unchanged."
+        return
+    replace_all(ports)
+    st.session_state["upload_count"] = st.session_state.get("upload_count", 0) + 1  # a new key empties the box
+    st.toast(f"Loaded {len(ports)} portfolio{'s' if len(ports) > 1 else ''}.", icon=":material/check_circle:")
 
 
 def save() -> None:
@@ -106,7 +137,7 @@ def save() -> None:
 S.page_header(
     "Portfolios",
     "Build the mixes you want to compare, one at a time. Edits apply to every page right away; "
-    "save them to keep them for next time.",
+    + ("download them to keep them for next time." if PUBLIC else "save them to keep them for next time."),
 )
 
 if st.session_state.get("builder_sel") not in P:
@@ -118,10 +149,13 @@ weights = P[name]
 c1, c2, c3, c4, c5 = st.columns([2, 2, 1, 1, 1], vertical_alignment="bottom")
 c1.selectbox("Portfolio", list(P), key="builder_sel", on_change=on_select, help="Pick a portfolio to edit.")
 c2.text_input("Name", key="builder_name", on_change=rename, help="Rename this portfolio. Press Enter to apply.")
-c3.button("New", icon=":material/add:", on_click=new_portfolio, width="stretch")
-c4.button("Duplicate", icon=":material/content_copy:", on_click=duplicate, args=(name,), width="stretch")
+full = S.portfolios_full()
+full_help = f"You can have up to {S.max_portfolios()} portfolios here. Delete one to make room." if full else None
+c3.button("New", icon=":material/add:", on_click=new_portfolio, width="stretch", disabled=full, help=full_help)
+c4.button("Duplicate", icon=":material/content_copy:", on_click=duplicate, args=(name,), width="stretch",
+          disabled=full, help=full_help)
 c5.button("Delete", icon=":material/delete:", on_click=delete, args=(name,), width="stretch",
-          disabled=len(P) <= 1, help="Removes it from this session; Save to make it permanent.")
+          disabled=len(P) <= 1, help=None if PUBLIC else "Removes it from this session; Save to make it permanent.")
 if err := st.session_state.get("rename_error"):
     st.error(err, icon=":material/error:")
 
@@ -172,18 +206,33 @@ dirty = P != saved
 all_problems = {n: pf.problems(w, S.FUND_ORDER) for n, w in P.items()}
 blocked = {n: p for n, p in all_problems.items() if p}
 s1, s2, s3 = st.columns([1.4, 1, 3], vertical_alignment="center")
-s1.button("Save to portfolios.yaml", type="primary", icon=":material/save:", on_click=save,
-          disabled=not dirty or bool(blocked), width="stretch")
-s2.button("Discard changes", icon=":material/undo:", on_click=discard, disabled=not dirty, width="stretch",
-          help="Go back to the saved file.")
+if PUBLIC:
+    s1.download_button("Download my portfolios", pf.dump_yaml(P, pf.DOWNLOAD_HEADER), "portfolios.yaml",
+                       "application/yaml", type="primary", icon=":material/download:", on_click="ignore",
+                       disabled=bool(blocked), width="stretch")
+    s2.button("Back to the examples", icon=":material/undo:", on_click=discard, disabled=not dirty, width="stretch",
+              help="Replaces your portfolios with the ones the site starts with.")
+else:
+    s1.button("Save to portfolios.yaml", type="primary", icon=":material/save:", on_click=save,
+              disabled=not dirty or bool(blocked), width="stretch")
+    s2.button("Discard changes", icon=":material/undo:", on_click=discard, disabled=not dirty, width="stretch",
+              help="Go back to the saved file.")
 if blocked:
-    s3.caption("Fix before saving: " + "; ".join(f"{n} ({' '.join(p)})" for n, p in blocked.items()))
+    s3.caption(f"Fix before {'downloading' if PUBLIC else 'saving'}: " + "; ".join(f"{n} ({' '.join(p)})" for n, p in blocked.items()))
+elif PUBLIC:
+    s3.caption("Nothing is saved on this site: your portfolios are gone once you close or reload the page. "
+               "Download them to use them again later.")
 elif dirty:
     s3.caption("Unsaved changes. The other pages already use them.")
 else:
     s3.caption("Everything is saved.")
 if err := st.session_state.pop("save_error", None):
     st.error(err, icon=":material/error:")
+if PUBLIC:
+    chosen = st.file_uploader("Load portfolios from a file", type=["yaml", "yml"], key=upload_key(), on_change=upload,
+                              help="A file you downloaded here before. It replaces the portfolios on this page.")
+    if chosen is not None and (err := st.session_state.get("upload_error")):
+        st.error(err, icon=":material/error:")
 
 with st.expander("All available funds", icon=":material/list:"):
     first = S.fund_first_dates(S.data_stamp())

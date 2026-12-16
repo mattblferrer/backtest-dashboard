@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import functools
+import logging
+import threading
 from dataclasses import astuple
 from pathlib import Path
 
@@ -16,7 +19,7 @@ import streamlit as st
 
 from bt import charts, glossary
 from bt import portfolios as pf
-from bt.config import cache_dir, load_portfolios, load_settings
+from bt.config import cache_dir, load_portfolios, load_settings, public_mode
 from bt.data import build_fund, cached_first_date
 from bt.deposits import FREQUENCIES
 from bt.engine import (ContributionSchedule, cost_rates, daily_path, load_market, month_end_label, parse_step_day,
@@ -28,6 +31,7 @@ from bt.metrics import head_start, max_drawdown, summarize
 from bt.montecarlo import Sampling, fan_percentiles, history_pool, montecarlo_paths, pool_table, run_montecarlo
 from bt.rolling import TAX_METRICS, crash_overlap, percentile_table, run_rolling, success_by_rate, value_paths
 from bt.rules import make_rule
+from bt.snapshot import Snapshot, ensure_snapshot
 from bt.tax import TaxPlan, tax_plan
 
 SETTINGS = load_settings()
@@ -38,6 +42,7 @@ CATEGORIES = list(SETTINGS["categories"])
 FUND_CATEGORY = {f: spec["category"] for f, spec in SETTINGS["funds"].items()}
 LETF_FUNDS = letf_funds(SETTINGS)  # funds with a simulated history (leveraged and inverse)
 DEFAULTS = SETTINGS["defaults"]
+LIMITS = SETTINGS["public"]  # what a visitor to the public site can ask for (decision D47)
 CSS = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
 
 _RD = DEFAULTS["rules"]
@@ -107,6 +112,66 @@ PERSISTED = {
     "fc_source": "",  # where the current numbers came from; "" until first use
     **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
+
+
+# ---------------------------------------------------------------------------
+# The public site (BT_PUBLIC=1; decisions D44-D47)
+# ---------------------------------------------------------------------------
+_turn = threading.RLock()
+
+
+def heavy(fn):
+    """On the public site, run this one at a time across all visitors, so that several big simulations at once
+    can't use up the server's memory. Goes under the cache decorator, so cached results never wait.
+
+    Never put it on something another heavy function calls through a cache (such as `get_market`): one visitor
+    would hold the turn and wait for the cache entry while another holds the entry and waits for the turn.
+    """
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        if not public_mode():
+            return fn(*args, **kwargs)
+        with _turn:
+            return fn(*args, **kwargs)
+    return run
+
+
+def max_paths() -> int:
+    """Most Monte Carlo paths one run can have."""
+    return int(LIMITS["max_paths"]) if public_mode() else 5000
+
+
+def max_portfolios() -> int | None:
+    """Most portfolios one visitor can have; None = no limit."""
+    return int(LIMITS["max_portfolios"]) if public_mode() else None
+
+
+def portfolios_full() -> bool:
+    limit = max_portfolios()
+    return limit is not None and len(portfolios()) >= limit
+
+
+@st.cache_resource(show_spinner="Loading market data…", ttl=3600 * LIMITS["snapshot_check_hours"])
+def _snapshot() -> Snapshot:
+    return ensure_snapshot()
+
+
+def use_snapshot() -> Snapshot | None:
+    """Point the data layer at the published market data, looking for a newer copy every few hours.
+
+    Called on every run, because a code update resets the data layer but not Streamlit's caches.
+    None if there is no data at all (and a later run tries again).
+    """
+    try:
+        snap = _snapshot()
+        if not snap.directory.exists():  # something cleaned up the temp folder
+            _snapshot.clear()
+            snap = _snapshot()
+    except Exception:
+        logging.getLogger(__name__).exception("no market data")
+        return None
+    snap.activate()
+    return snap
 
 
 def init_state() -> None:
@@ -370,7 +435,8 @@ def data_stamp() -> float:
     return max((f.stat().st_mtime for f in files), default=0.0)
 
 
-@st.cache_resource(show_spinner="Loading and splicing price data…", max_entries=4)
+@st.cache_resource(show_spinner="Loading and splicing price data…",
+                   max_entries=int(LIMITS["max_markets"]) if public_mode() else 4)
 def get_market(letf: tuple, stamp: float):
     return load_market(letf_settings(*letf))
 
@@ -402,6 +468,7 @@ def get_spliced(fund: str, letf: tuple, stamp: float):
 
 
 @st.cache_data(show_spinner="Checking the simulated funds against the real ones…", max_entries=4)
+@heavy
 def get_tracking(letf: tuple, stamp: float) -> dict:
     """fund -> TrackingReport (simulated vs. real since launch) for every simulated fund."""
     s = letf_settings(*letf)
@@ -409,6 +476,7 @@ def get_tracking(letf: tuple, stamp: float) -> dict:
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
+@heavy
 def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                 costs: tuple = (), day: int | None = None, tax: tuple = ()):
     mkt = get_market(letf, stamp).for_day(day)
@@ -452,6 +520,7 @@ def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int
 
 
 @st.cache_data(show_spinner="Trying every withdrawal rate…", max_entries=8)
+@heavy
 def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                         costs: tuple, rates: tuple, day: int | None = None, tax: tuple = ()) -> pd.DataFrame:
     mkt = get_market(letf, stamp).for_day(day)
@@ -461,6 +530,7 @@ def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, y
 
 
 @st.cache_data(show_spinner="Running every start date…", max_entries=8)
+@heavy
 def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
                     costs: tuple = (), day: int | None = None, tax: tuple = ()):
     _, res = value_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
@@ -472,10 +542,11 @@ def sampling_key() -> tuple:
     """`Sampling` arguments from the What might happen? page; part of every Monte Carlo cache key."""
     s = st.session_state
     year = int(s["mc_from_year"])
-    return (int(s["mc_paths"]), float(s["mc_block"]), int(s["mc_seed"]), year if year > FIRST_YEAR else None)
+    return (min(int(s["mc_paths"]), max_paths()), float(s["mc_block"]), int(s["mc_seed"]), year if year > FIRST_YEAR else None)
 
 
 @st.cache_data(show_spinner="Resampling history…", max_entries=8)
+@heavy
 def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                    sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (),
                    assume: tuple = ()) -> pd.DataFrame:
@@ -485,6 +556,7 @@ def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years:
 
 
 @st.cache_data(show_spinner="Resampling history…", max_entries=16)
+@heavy
 def get_fan(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
             sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (), assume: tuple = ()) -> tuple:
     """(value percentiles by month, first withdrawal step or None) of the paths `get_montecarlo` runs."""
@@ -570,6 +642,7 @@ def assumed_returns(weights: dict[str, float], assume: tuple) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner="Making each forecast from what was known at the time…", max_entries=2)
+@heavy
 def get_track_record(letf: tuple, stamp: float) -> dict[str, pd.DataFrame]:
     return track_record(get_market(letf, stamp), SETTINGS)
 

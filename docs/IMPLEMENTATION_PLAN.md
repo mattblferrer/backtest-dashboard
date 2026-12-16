@@ -764,10 +764,10 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 **Gate 17a (hard stop):** report which series downloaded from GitHub's servers. If Yahoo blocks them, the same build runs on the dev machine through Task Scheduler instead.
 
 ### 17b. Public mode
-- [ ] Portfolios page: download / upload a YAML file instead of Save; `bt.portfolios.save` refuses to run in public mode
-- [ ] Limits (D47): paths, portfolios, cached markets; heavy cached functions share one lock
-- [ ] `app.py` installs the snapshot before any page runs, with a plain message when there is none
-- [ ] Uploads limited to 1 MB in `.streamlit/config.toml`
+- [x] Portfolios page: download / upload a YAML file instead of Save; `bt.portfolios.save` refuses to run in public mode
+- [x] Limits (D47): paths, portfolios, cached markets; heavy cached functions share one lock
+- [x] `app.py` installs the snapshot before any page runs, with a plain message when there is none
+- [x] Uploads limited to 1 MB in `.streamlit/config.toml`
 
 ### 17c. Words for newcomers
 - [ ] Short introduction on the opening page; sidebar footer with the data's date and a source link; About menu, data credits and a privacy note
