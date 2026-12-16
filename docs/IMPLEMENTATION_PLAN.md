@@ -775,11 +775,13 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 - [x] Every page checked at phone width *(on phones, charts put their title on lines of its own and the legend below: `S.plot`, `charts.for_phone`)*
 
 ### 17d. Tests and checks
-- [ ] Public mode: nothing written, uploads validated, limits enforced, sessions separate, local mode unchanged
-- [ ] Network suite: every page in public mode from a snapshot with downloads blocked
-- [ ] `.github/workflows/tests.yml`: offline tests on Linux for every push
+- [x] Public mode: nothing written, uploads validated, limits enforced, sessions separate, local mode unchanged
+- [x] Network suite: every page in public mode from a snapshot with downloads blocked
+- [x] `.github/workflows/tests.yml`: offline tests on Linux for every push
 
 **Gate 17b-d:** run every test, then a local run in public mode to try; wait for go-ahead.
+
+**Load check** (2026-12-16, dev machine): five visitors with different plans each ran 3 portfolios x 5 rules x 2,000 paths x 30 years with daily contributions at the same moment. All finished, one after another, at about 30 s each; memory peaked at 490 MB, and the server kept answering (about 40 ms) throughout.
 
 ### 17e. Deploy
 - [ ] Read-only token for the private repo; create the app on share.streamlit.io with its three secrets; make it public and searchable

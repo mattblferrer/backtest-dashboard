@@ -136,6 +136,11 @@ def heavy(fn):
     return run
 
 
+def waiting(text: str) -> str:
+    """Spinner text for a heavy function; on the public site it explains why it can take long."""
+    return f"{text} This can take a minute or two when several people are using the site." if public_mode() else text
+
+
 def max_paths() -> int:
     """Most Monte Carlo paths one run can have."""
     return int(LIMITS["max_paths"]) if public_mode() else 5000
@@ -467,7 +472,7 @@ def get_spliced(fund: str, letf: tuple, stamp: float):
     return build_fund(fund, letf_settings(*letf))
 
 
-@st.cache_data(show_spinner="Checking the simulated funds against the real ones…", max_entries=4)
+@st.cache_data(show_spinner=waiting("Checking the simulated funds against the real ones…"), max_entries=4)
 @heavy
 def get_tracking(letf: tuple, stamp: float) -> dict:
     """fund -> TrackingReport (simulated vs. real since launch) for every simulated fund."""
@@ -475,7 +480,7 @@ def get_tracking(letf: tuple, stamp: float) -> dict:
     return {f: validate_letf(f, s) for f in LETF_FUNDS}
 
 
-@st.cache_data(show_spinner="Running every start date…", max_entries=8)
+@st.cache_data(show_spinner=waiting("Running every start date…"), max_entries=8)
 @heavy
 def get_rolling(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                 costs: tuple = (), day: int | None = None, tax: tuple = ()):
@@ -519,7 +524,7 @@ def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int
                        specs, int(years), schedule(), real, cost_key(funds), contribution_day(), tax_key(funds))
 
 
-@st.cache_data(show_spinner="Trying every withdrawal rate…", max_entries=8)
+@st.cache_data(show_spinner=waiting("Trying every withdrawal rate…"), max_entries=8)
 @heavy
 def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                         costs: tuple, rates: tuple, day: int | None = None, tax: tuple = ()) -> pd.DataFrame:
@@ -529,7 +534,7 @@ def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, y
                            list(rates), real=real, costs=dict(costs) or None, tax=build_tax(tax))
 
 
-@st.cache_data(show_spinner="Running every start date…", max_entries=8)
+@st.cache_data(show_spinner=waiting("Running every start date…"), max_entries=8)
 @heavy
 def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
                     costs: tuple = (), day: int | None = None, tax: tuple = ()):
@@ -545,7 +550,7 @@ def sampling_key() -> tuple:
     return (min(int(s["mc_paths"]), max_paths()), float(s["mc_block"]), int(s["mc_seed"]), year if year > FIRST_YEAR else None)
 
 
-@st.cache_data(show_spinner="Resampling history…", max_entries=8)
+@st.cache_data(show_spinner=waiting("Resampling history…"), max_entries=8)
 @heavy
 def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years: int, sched: tuple, real: bool,
                    sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (),
@@ -555,7 +560,7 @@ def get_montecarlo(letf: tuple, stamp: float, ports: tuple, specs: tuple, years:
                           real=real, costs=dict(costs) or None, tax=build_tax(tax), assume=build_assume(assume))
 
 
-@st.cache_data(show_spinner="Resampling history…", max_entries=16)
+@st.cache_data(show_spinner=waiting("Resampling history…"), max_entries=16)
 @heavy
 def get_fan(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
             sample: tuple, costs: tuple = (), day: int | None = None, tax: tuple = (), assume: tuple = ()) -> tuple:
@@ -641,7 +646,7 @@ def assumed_returns(weights: dict[str, float], assume: tuple) -> pd.DataFrame:
     return assumption_table(mkt, funds, history_pool(mkt, funds, sampling_key()[3]), build_assume(assume))
 
 
-@st.cache_data(show_spinner="Making each forecast from what was known at the time…", max_entries=2)
+@st.cache_data(show_spinner=waiting("Making each forecast from what was known at the time…"), max_entries=2)
 @heavy
 def get_track_record(letf: tuple, stamp: float) -> dict[str, pd.DataFrame]:
     return track_record(get_market(letf, stamp), SETTINGS)

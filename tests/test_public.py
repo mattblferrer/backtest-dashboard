@@ -258,3 +258,81 @@ def test_phones_are_recognized(monkeypatch, agent, phone):
     headers = {"User-Agent": agent} if agent else {}
     monkeypatch.setattr(S, "st", SimpleNamespace(context=SimpleNamespace(headers=headers)))
     assert S.on_phone() is phone
+
+
+# ---------------------------------------------------------------------------
+# The whole site (needs the real price cache, so it runs with the network suite)
+# ---------------------------------------------------------------------------
+@pytest.mark.network
+def test_every_page_runs_from_a_snapshot_without_downloading(monkeypatch, tmp_path):
+    """app.py in public mode on a snapshot of the local cache, with every outside connection refused."""
+    import hashlib
+    import socket
+    from types import SimpleNamespace
+
+    from streamlit.testing.v1 import AppTest
+
+    from bt import snapshot as snap
+    from bt.config import cache_dir
+    from ui import state as S
+
+    settings = load_settings()
+    local = cache_dir(settings)
+    snap.pack(local, tmp_path / "snapshot.zip", settings)
+    data = (tmp_path / "snapshot.zip").read_bytes()
+    asset = {"name": snap.ASSET, "id": 1, "url": "asset", "size": len(data),
+             "digest": f"sha256:{hashlib.sha256(data).hexdigest()}"}
+    monkeypatch.setattr(snap, "_github",
+                        lambda *a, **kw: SimpleNamespace(content=data, json=lambda: {"assets": [asset]}))
+    monkeypatch.setattr(snap, "_current", None)
+    base = tmp_path / "installed"
+    base.mkdir()
+    monkeypatch.setattr(snap, "_base_dir", lambda: base)
+    monkeypatch.setenv("BT_DATA_REPO", "owner/name")
+    S._snapshot.clear()
+
+    tried, here = [], ("localhost", "127.0.0.1", "::1", None)
+    lookup, connect = socket.getaddrinfo, socket.socket.connect
+
+    def blocked_lookup(host, *args, **kw):
+        if host not in here:
+            tried.append(host)
+            raise OSError("blocked")
+        return lookup(host, *args, **kw)
+
+    def blocked_connect(self, address):
+        if isinstance(address, tuple) and address[0] not in here:
+            tried.append(address)
+            raise OSError("blocked")
+        return connect(self, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", blocked_lookup)
+    monkeypatch.setattr(socket.socket, "connect", blocked_connect)
+
+    def check(at, where):
+        assert not at.exception, (where, [e.value for e in at.exception])
+        assert not at.error, (where, [e.value for e in at.error])
+        shown = [e.value for kind in ("caption", "markdown", "warning", "info") for e in getattr(at, kind)]
+        shown += [x for b in at.button for x in (b.label, b.help)]
+        assert not [x for x in shown if "settings.yaml" in x or "portfolios.yaml" in x], where
+
+    try:
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
+        check(at, "opening page")
+        assert cache_dir().is_relative_to(base)
+        assert any(c.value.startswith("Prices through") for c in at.sidebar.caption)
+        assert at.main.expander[0].label == "New here? Start with this"
+        for name in ("portfolios", "start_dates", "last", "might_happen", "leverage", "data"):
+            at.switch_page(f"ui/page_{name}.py").run()
+            check(at, name)
+        at.toggle(key="withdraw_on").set_value(True).run()
+        at.switch_page("ui/page_last.py").run()
+        check(at, "withdrawing")
+        at.switch_page("ui/page_might_happen.py").run()
+        assert at.number_input(key="mc_paths").max == settings["public"]["max_paths"]
+        next(w for w in at.get("segmented_control") if w.key == "returns_mode").set_value("assumed").run()
+        check(at, "assumed returns")
+        assert "FRED" in at.session_state["fc_source"] and "couldn't be loaded" not in at.session_state["fc_source"]
+        assert not tried
+    finally:
+        S._snapshot.clear()
