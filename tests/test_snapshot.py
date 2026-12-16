@@ -224,3 +224,14 @@ def test_public_mode_never_downloads(monkeypatch, tmp_path):
 def test_age_counts_from_the_last_price():
     s = snap.Snapshot(1, None, {"prices_through": "2026-12-14"})
     assert s.age_days("2026-12-16 23:00") == 2
+
+
+def test_check_fails_when_a_series_was_not_refreshed(world, tmp_path):
+    """The scheduled job ends with this check, so GitHub emails the owner about a partly failed refresh."""
+    today = pd.Timestamp.now().normalize()
+    world["yahoo_A"] = lambda: pd.Series(1.0, index=pd.date_range(end=today, periods=10))
+    snap.build(tmp_path / "old.zip", **QUICK)
+    assert snap._main(["--check", str(tmp_path / "old.zip")]) == 0
+    world["fred_B"] = broken
+    snap.build(tmp_path / "new.zip", tmp_path / "old.zip", **QUICK)
+    assert snap._main(["--check", str(tmp_path / "new.zip")]) == 1

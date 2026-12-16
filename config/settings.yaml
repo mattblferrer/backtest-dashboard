@@ -327,7 +327,7 @@ public:
   max_portfolios: 6
   max_markets: 3            # spliced markets kept in memory (one per set of leveraged-fund costs)
   snapshot_check_hours: 6   # how often to look for newer data
-  stale_days: 7             # warn when prices are older than this
+  stale_days: 10            # warn when prices are older than this (weekly refresh: 9 is normal, 10 after a Friday holiday)
 
 # ---------------------------------------------------------------------------
 # Crash periods for the rolling-window overlap check (approx. peak to trough).

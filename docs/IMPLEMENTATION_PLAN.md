@@ -757,9 +757,9 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 - [x] `bt/config.py`: `public_mode()`, a switchable cache folder, and a "no downloads" switch that `bt.data.cached` respects
 - [x] Build: refresh each raw series once, keep the previous copy of any that fail or come back shorter, check the market builds from the files alone, write `snapshot.zip` with a manifest
 - [x] Install: download the newest snapshot from the private repo's release, check it, switch to it in one step; keep the current one if that fails
-- [x] `deploy/refresh-data.yml`: the scheduled job (weekdays, after the US close) to copy into the private repo
+- [x] `deploy/refresh-data.yml`: the scheduled job (weekly, on Sundays) to copy into the private repo
 - [x] Tests: round trip, failed series, shorter series, corrupt download, no downloads while a snapshot is in use
-- [ ] Create the private repo, seed it, run the job once on GitHub's servers
+- [x] Create the private repo, seed it, run the job once on GitHub's servers
 
 **Gate 17a (hard stop):** report which series downloaded from GitHub's servers. If Yahoo blocks them, the same build runs on the dev machine through Task Scheduler instead.
 

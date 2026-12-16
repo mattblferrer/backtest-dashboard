@@ -7,7 +7,7 @@ name: Refresh data
 
 on:
   schedule:
-    - cron: "40 23 * * 1-5" # weekdays, after the US close all year round
+    - cron: "40 12 * * 0" # Sundays, when Friday's prices have settled
   workflow_dispatch:
 
 permissions:

@@ -309,14 +309,15 @@ def describe(manifest: dict) -> str:
     return "\n".join(lines)
 
 
-def _main() -> int:
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build, pack or check a data snapshot for the public site.")
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("--build", metavar="OUT", type=Path, help="refresh every series and pack them")
     what.add_argument("--pack", metavar="OUT", type=Path, help="pack the local cache without downloading")
-    what.add_argument("--check", metavar="ZIP", type=Path, help="describe a snapshot; exit 1 if its prices are old")
+    what.add_argument("--check", metavar="ZIP", type=Path, help="describe a snapshot; exit 1 if its prices are old"
+                                                                " or a series wasn't refreshed")
     ap.add_argument("--previous", metavar="ZIP", type=Path, help="with --build: the snapshot to fall back on")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
     settings = load_settings()
@@ -332,6 +333,7 @@ def _main() -> int:
         limit = settings["public"]["stale_days"]
         if age > limit:
             print(f"prices are {age} days old (limit {limit})")
+        if age > limit or manifest["not_refreshed"]:
             return 1
     return 0
 
