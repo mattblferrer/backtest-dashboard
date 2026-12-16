@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from bt import charts, glossary, narrative
+from bt.config import public_mode
 from ui import state as S
 
 S.page_header(
@@ -13,6 +14,8 @@ S.page_header(
 )
 
 T = glossary.TERMS
+PUBLIC = public_mode()  # visitors can't edit settings.yaml, so don't point them to it
+RESET = "Reset to defaults" if PUBLIC else "Reset to settings.yaml"
 st.subheader("Leveraged and inverse ETF simulations")
 st.markdown(
     f'<p class="ep-subtitle">Before each leveraged or inverse fund existed, its history is simulated from its '
@@ -65,8 +68,8 @@ m3.metric("Simulated CAGR", f"{rep.sim_cagr:.2%}", help="Yearly growth of the si
 m4.metric("Actual CAGR", f"{rep.actual_cagr:.2%}", help=f"Yearly growth of the real {sim_fund}, dividends reinvested.")
 st.caption(f"{rep.start:%d %b %Y} to {rep.end:%d %b %Y} ({rep.years:.1f} years). The one-year gap ranged from "
            f"{rep.gap_1y_min:+.1%} to {rep.gap_1y_max:+.1%}.")
-st.plotly_chart(charts.tracking_chart(rep, sim_fund), width="stretch")
-st.plotly_chart(charts.tracking_ratio_chart(rep), width="stretch")
+S.plot(charts.tracking_chart(rep, sim_fund), width="stretch")
+S.plot(charts.tracking_ratio_chart(rep), width="stretch")
 
 st.subheader("Trading costs")
 st.markdown(
@@ -86,7 +89,7 @@ costs_on = c1.toggle("Charge trading costs", key="costs_on",
                      help="Off = free trading, which reproduces the results without costs exactly.")
 c2.number_input("Commission, all funds (bp per $ traded)", 0.0, 100.0, step=0.5, format="%.2f",
                 key="cost_commission", disabled=not costs_on, help=T["commission"].help)
-c3.button("Reset to settings.yaml", on_click=reset_costs, icon=":material/restart_alt:", width="stretch")
+c3.button(RESET, on_click=reset_costs, icon=":material/restart_alt:", width="stretch")
 
 commission = st.session_state["cost_commission"]
 order = S.funds_by_category(S.FUND_ORDER)
@@ -120,7 +123,7 @@ st.caption(
     + (f"Half-spreads checked against live quotes on {checked}." if checked else
        "These half-spreads are starting estimates (0.5 bp for large, liquid funds and 3 bp for smaller, "
        "leveraged and inverse ones), not yet checked against live quotes.")
-    + " Change the defaults under `costs` in settings.yaml."
+    + ("" if PUBLIC else " Change the defaults under `costs` in settings.yaml.")
 )
 
 st.subheader("Taxes")
@@ -145,7 +148,7 @@ history_funds = S.SETTINGS["tax"]["interest_history"]
 c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
 c1.toggle(f"Use the interest bond funds actually paid ({', '.join(history_funds)})", key="tax_interest_history",
           help=T["interest_history"].help)
-c2.button("Reset to settings.yaml", on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
+c2.button(RESET, on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
           width="stretch")
 yield_col, ord_col, drag_col = "Dividend yield (%)", "Taxed as ordinary income (%)", "Tax on payouts a year"
 rate_mix = S.TaxPlan(st.session_state["tax_dividend"] / 100, ordinary_rate=st.session_state["tax_ordinary"] / 100)
@@ -181,7 +184,8 @@ st.caption(
     ("These apply now: **Account** in Your plan is Taxable. " if S.taxable() else
      "These aren't used now, because **Account** in Your plan is Tax-deferred. ")
     + "Yields are each fund's average since launch, held constant over time, including the years filled by "
-    "proxies, except for bond funds' actual interest. Change the defaults under `tax` in settings.yaml."
+    "proxies, except for bond funds' actual interest."
+    + ("" if PUBLIC else " Change the defaults under `tax` in settings.yaml.")
 )
 interest = S.market().interest
 if st.session_state["tax_interest_history"]:
@@ -200,7 +204,7 @@ st.markdown(f'<p class="ep-subtitle">{T["proxy"].help} Each fund uses its real p
 fund = S.choose("Fund", S.funds_by_category(S.FUND_ORDER), key="data_fund", default="TQQQ",
                 format_func=lambda f: f"{S.FUND_CATEGORY[f]} · {f}: {S.FUND_LABELS[f]}")
 s = S.get_spliced(fund, S.letf_key(), S.data_stamp())
-st.plotly_chart(charts.spliced_chart(s), width="stretch")
+S.plot(charts.spliced_chart(s), width="stretch")
 seg = pd.DataFrame(
     [(src, a.date(), b.date(), "real fund" if i == len(s.segments) - 1 else "proxy")
      for i, (src, a, b) in enumerate(s.segments)],
@@ -237,8 +241,8 @@ else:
         f'every return. {T["cpi"].help} FRED series <code>{infl["fred_series"]}</code>.</p>',
         unsafe_allow_html=True,
     )
-    st.plotly_chart(charts.inflation_chart(pi, mkt.inflation_filled.union(mkt.inflation_interpolated)),
-                    width="stretch")
+    S.plot(charts.inflation_chart(pi, mkt.inflation_filled.union(mkt.inflation_interpolated)),
+           width="stretch")
     st.caption(f"{pi.index[0]:%b %Y} to {pi.index[-1]:%b %Y}: prices rose {avg:.1%} a year on average. "
                "Gray bars are partial years or include estimated months.")
     notes = []
@@ -248,7 +252,7 @@ else:
                      "across the gap is known and is spread evenly over it.")
     if len(mkt.inflation_filled):
         notes.append(f"CPI isn't published yet for {', '.join(f'{d:%b %Y}' for d in mkt.inflation_filled)}, so "
-                     f"the fallback rate of {infl['fallback']:.1%} a year is used (`inflation.fallback` in "
-                     "settings.yaml).")
+                     f"the fallback rate of {infl['fallback']:.1%} a year is used"
+                     + ("." if PUBLIC else " (`inflation.fallback` in settings.yaml)."))
     if notes:
         st.info("  \n".join(notes), icon=":material/schedule:")

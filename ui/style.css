@@ -165,6 +165,16 @@
   }
 }
 
+/* Phones (Streamlit stacks columns below 640px). */
+@media (max-width: 640px) {
+  .ep-results tbody th {
+    min-width: 11rem; /* the table scrolls sideways instead of squeezing the rule names */
+  }
+  .st-key-fund_heads {
+    display: none;
+  }
+}
+
 /* Selected pills and segments: body-colored text (the primary color stays on the border and tint),
    because the dark theme's primary is too dim to read as text on the blueprint surface. */
 [data-testid="stButtonGroup"] button[data-selected="true"] {

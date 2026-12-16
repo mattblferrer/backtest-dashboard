@@ -89,8 +89,8 @@ st.caption(
 
 st.subheader("Success rate by withdrawal rate")
 sweep = S.dedupe_single_fund(S.success_sweep(chosen, specs, window_years, real))
-st.plotly_chart(charts.success_rate_chart(sweep, order, plan_rate=st.session_state["withdraw_rate"] / 100),
-                width="stretch")
+S.plot(charts.success_rate_chart(sweep, order, plan_rate=st.session_state["withdraw_rate"] / 100,
+                                 cols=1 if S.on_phone() else 3), width="stretch")
 strategy = glossary.WITHDRAW_STRATEGY_LABELS[st.session_state["withdraw_strategy"]]
 st.caption(f"Each point reruns every start month at that withdrawal rate ({strategy.lower()}); the dashed "
            "line is your plan's rate.")
@@ -106,8 +106,8 @@ with c2:
                     format_func=lambda r: charts.rule_label(charts.ANY_RULE if single_fund else r))
 log_scale = c3.toggle("Log scale", value=True, key="last_log", help=glossary.TERMS["log_scale"].help)
 res = S.paths(ports[variant], names[rule], window_years, real)
-st.plotly_chart(charts.value_paths_chart(res, charts.ANY_RULE if single_fund else rule, log=log_scale, real=real),
-                width="stretch")
+S.plot(charts.value_paths_chart(res, charts.ANY_RULE if single_fund else rule, log=log_scale, real=real),
+       width="stretch")
 st.caption("Gray: windows where the money lasted. Red: windows where it ran out. For readability at most 250 "
            "windows of each kind are drawn, at quarterly points; the median uses every window and month.")
 

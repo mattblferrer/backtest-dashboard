@@ -721,6 +721,16 @@ def dedupe_single_fund(results: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Widgets shared by pages
 # ---------------------------------------------------------------------------
+def on_phone() -> bool:
+    """Whether the visitor's browser says it's a phone (tablets and desktops get the normal layout)."""
+    return "Mobi" in (st.context.headers.get("User-Agent") or "")
+
+
+def plot(fig, **kw) -> None:
+    """`st.plotly_chart`, rearranged on phones."""
+    st.plotly_chart(charts.for_phone(fig) if on_phone() else fig, **kw)
+
+
 def page_header(title: str, subtitle: str) -> None:
     st.title(title)
     st.markdown(f'<p class="ep-subtitle">{subtitle}</p>', unsafe_allow_html=True)

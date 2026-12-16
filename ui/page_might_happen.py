@@ -138,7 +138,7 @@ log_scale = c3.toggle("Log scale", value=True, key="mc_log", help=t["log_scale"]
 fan, withdraw_start = S.montecarlo_fan(weights, names[rule], years, real, assume)
 # every rule gives a single fund the same result, so its chart takes the fund's color
 color = charts.slot_color(next(iter(weights)), S.FUND_ORDER) if single_fund else charts.rule_color(rule)
-st.plotly_chart(
+S.plot(
     charts.fan_chart(fan, f"{variant}: {n_paths:,} resampled paths" + (", your assumed returns" if assumed else "")
                      + (", inflation-adjusted" if real else ""), color,
                      log=log_scale, real=real, withdraw_start=withdraw_start),

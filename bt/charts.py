@@ -5,6 +5,7 @@ categorical palette regardless of what's selected, so filtering never repaints.
 """
 from __future__ import annotations
 
+import textwrap
 from html import escape
 
 import numpy as np
@@ -95,6 +96,23 @@ def _layout(fig: go.Figure, title: str, ytitle: str = "", *, height: int = 420, 
     )
     fig.update_xaxes(showgrid=False, showline=True, linecolor=AXIS)
     fig.update_yaxes(title=ytitle, gridcolor=GRID, zeroline=False)
+    return fig
+
+
+def for_phone(fig: go.Figure) -> go.Figure:
+    """Rearrange a chart for a narrow screen: the title wraps on lines of its own and the legend goes below
+    the plot, where its rows can't cover the title. Changes and returns `fig`."""
+    title = "<br>".join(textwrap.wrap(fig.layout.title.text or "", 46))
+    lines = title.count("<br>") + 1
+    fig.update_traces(showlegend=False, selector=dict(legend="legend2"))  # only repeats the labels on the points
+    entries = sum(t.showlegend is not False and bool(t.name) for t in fig.data)
+    has_legend = fig.layout.showlegend is not False and entries > 1
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14), y=1, yref="container", yanchor="top", pad=dict(t=12)),
+        margin=dict(l=5, r=5, t=28 + 18 * lines + (22 if fig.layout.annotations else 0)),
+        height=(fig.layout.height or 420) + (22 * ((entries + 1) // 2) if has_legend else 0),
+        legend=dict(orientation="h", yref="container", y=0, yanchor="bottom", x=0, xanchor="left"),
+    )
     return fig
 
 
@@ -359,6 +377,9 @@ def success_rate_chart(sweep: pd.DataFrame, variant_order: list[str], plan_rate:
                                   title=dict(text="Rule")), margin=dict(r=170, t=80))
     fig.update_xaxes(tickformat=".1%", showgrid=True, gridcolor=GRID, title="Withdrawal rate (a year)")
     fig.update_yaxes(tickformat=".0%", range=[-0.03, 1.03])
+    if cols == 1:  # stacked panels: one axis title at the bottom, clear of the next panel's title
+        for r in range(1, rows):
+            fig.update_xaxes(title=None, row=r)
     fig.update_yaxes(title="Lasted", col=1)
     fig.update_annotations(font=dict(size=13))
     return fig

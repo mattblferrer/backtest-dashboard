@@ -770,9 +770,9 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 - [x] Uploads limited to 1 MB in `.streamlit/config.toml`
 
 ### 17c. Words for newcomers
-- [ ] Short introduction on the opening page; sidebar footer with the data's date and a source link; About menu, data credits and a privacy note
-- [ ] No mention of local files (`settings.yaml`, `portfolios.yaml`) in public mode
-- [ ] Every page checked at phone width
+- [x] Short introduction on the opening page; sidebar footer with the data's date and a source link; About menu, data credits and a privacy note
+- [x] No mention of local files (`settings.yaml`, `portfolios.yaml`) in public mode
+- [x] Every page checked at phone width *(on phones, charts put their title on lines of its own and the legend below: `S.plot`, `charts.for_phone`)*
 
 ### 17d. Tests and checks
 - [ ] Public mode: nothing written, uploads validated, limits enforced, sessions separate, local mode unchanged

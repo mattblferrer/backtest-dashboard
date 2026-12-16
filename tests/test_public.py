@@ -196,3 +196,65 @@ def test_app_explains_when_there_is_no_data(monkeypatch):
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
     assert not at.exception
     assert len(at.error) == 1 and "try again in a few minutes" in at.error[0].value
+
+
+# ---------------------------------------------------------------------------
+# Wording and the parts only the public site shows
+# ---------------------------------------------------------------------------
+FOOTER = """
+import pandas as pd
+import streamlit as st
+from bt.snapshot import Snapshot
+from ui import public
+from ui import state as S
+S.init_state()
+day = pd.Timestamp.now().normalize() - pd.Timedelta(days=st.session_state.get("age", 3))
+public.sidebar_footer(Snapshot(1, None, {"prices_through": f"{day:%Y-%m-%d}"}))
+public.introduction(opening_page=st.session_state.get("opening", True))
+"""
+
+
+def test_footer_shows_the_data_date_and_warns_when_it_is_old():
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_string(FOOTER).run()
+    assert not at.exception and "Prices through" in at.sidebar.caption[0].value and not at.sidebar.warning
+    at.session_state["age"] = load_settings()["public"]["stale_days"] + 1
+    assert "out of date" in at.run().sidebar.warning[0].value
+
+
+def test_introduction_folds_after_visiting_another_page():
+    from streamlit.testing.v1 import AppTest
+
+    def intro(at):
+        return next((e for e in at.main.expander if e.label.startswith("New here")), None)
+
+    at = AppTest.from_string(FOOTER).run()
+    assert intro(at).proto.expanded and intro(at.run()).proto.expanded
+    at.session_state["opening"] = False
+    assert intro(at.run()) is None
+    at.session_state["opening"] = True
+    assert not intro(at.run()).proto.expanded
+
+
+def test_the_portfolios_page_does_not_mention_local_files():
+    at = page()
+    shown = [e.value for kind in ("caption", "markdown", "warning", "info") for e in getattr(at, kind)]
+    shown += [x for b in at.button for x in (b.label, b.help)]
+    assert not [x for x in shown if "settings.yaml" in x or "portfolios.yaml" in x]
+
+
+@pytest.mark.parametrize("agent, phone", [
+    ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", True),
+    ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", True),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", False),
+    (None, False),
+])
+def test_phones_are_recognized(monkeypatch, agent, phone):
+    from types import SimpleNamespace
+
+    from ui import state as S
+
+    headers = {"User-Agent": agent} if agent else {}
+    monkeypatch.setattr(S, "st", SimpleNamespace(context=SimpleNamespace(headers=headers)))
+    assert S.on_phone() is phone

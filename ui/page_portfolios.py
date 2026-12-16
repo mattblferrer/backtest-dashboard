@@ -165,7 +165,7 @@ if weights:
 
 st.write("")
 if weights:
-    h = st.columns([1, 3.2, 1.4, 0.5])
+    h = st.container(key="fund_heads").columns([1, 3.2, 1.4, 0.5])  # hidden on phones, where columns stack
     h[0].markdown("**Fund**")
     h[1].markdown("**What it is**")
     h[2].markdown("**Weight (%)**")

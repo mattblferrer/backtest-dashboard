@@ -323,6 +323,7 @@ cache:
 # Public site (decisions D43-D47). Used only when the environment variable BT_PUBLIC is 1.
 # ---------------------------------------------------------------------------
 public:
+  source_url: https://github.com/mattblferrer/backtest-dashboard
   max_paths: 2000           # Monte Carlo paths a visitor can ask for
   max_portfolios: 6
   max_markets: 3            # spliced markets kept in memory (one per set of leveraged-fund costs)

@@ -46,8 +46,8 @@ out = S.single_runs(variant, weights, start, horizon, specs, real)
 if out:
     frames, _, _ = out
     S.takeaway(narrative.leverage(variant, target_lev, frames, lev_fund, fund_target, gross_target))
-    st.plotly_chart(charts.leverage_chart(frames, target_lev, gross_target), width="stretch")
-    st.plotly_chart(charts.fund_weight_chart(frames, lev_fund, fund_target), width="stretch")
+    S.plot(charts.leverage_chart(frames, target_lev, gross_target), width="stretch")
+    S.plot(charts.fund_weight_chart(frames, lev_fund, fund_target), width="stretch")
 
 st.subheader("Across every start date")
 window_years = S.window_picker()
@@ -55,8 +55,8 @@ results, _ = S.rolling_results({variant: weights}, specs, window_years, real)
 if results.empty:
     st.info(f"{variant} doesn't have {window_years} years of history.")
 else:
-    st.plotly_chart(charts.peak_leverage_box(results, variant), width="stretch")
+    S.plot(charts.peak_leverage_box(results, variant), width="stretch")
     if inverse:
-        st.plotly_chart(charts.peak_leverage_box(results, variant, "peak_gross_leverage"), width="stretch")
+        S.plot(charts.peak_leverage_box(results, variant, "peak_gross_leverage"), width="stretch")
     st.caption("Each box is the spread of peak effective leverage across all windows: the box covers the middle "
                "half of windows and the whiskers the rest, up to 1.5 times the box height.")

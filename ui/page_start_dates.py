@@ -56,8 +56,8 @@ S.percentile_section(shown, real, {f for v in variants for f in ports[v]}, key="
 _, c2 = st.columns([4, 1])
 box_log = c2.toggle("Log scale", value=True, key="box_log", help=glossary.TERMS["log_scale"].help)
 outcome = "multiple_after_tax" if S.taxable() else "multiple"
-st.plotly_chart(charts.multiple_box(shown, order, log=box_log, real=real, metric_key=outcome), width="stretch")
-st.plotly_chart(charts.median_vs_p5_scatter(shown, order, outcome, real=real), width="stretch")
+S.plot(charts.multiple_box(shown, order, log=box_log, real=real, metric_key=outcome), width="stretch")
+S.plot(charts.median_vs_p5_scatter(shown, order, outcome, real=real), width="stretch")
 
 st.subheader("Windows per portfolio")
 ov = overlap.copy()

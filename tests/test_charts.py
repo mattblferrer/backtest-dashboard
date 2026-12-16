@@ -193,3 +193,13 @@ def test_outcome_charts_can_show_after_tax_multiples():
     sc = charts.median_vs_p5_scatter(df, ["a"], "multiple_after_tax")
     assert "after-tax final value ÷ contributed" in sc.layout.xaxis.title.text
     assert "final value ÷ contributed" in charts.median_vs_p5_scatter(df, ["a"]).layout.xaxis.title.text
+
+
+def test_phone_layout_keeps_the_legend_off_the_title():
+    rows = [{"variant": v, "rule": r, "multiple": m} for v in "ab" for r, m in (("none", 2.0), ("buy_only", 3.0))]
+    df = pd.DataFrame(rows)
+    fig = charts.for_phone(charts.median_vs_p5_scatter(df, ["a", "b"]))
+    assert "<br>" in fig.layout.title.text and fig.layout.title.yanchor == "top"
+    assert (fig.layout.legend.y, fig.layout.legend.yanchor) == (0, "bottom")
+    assert not [t for t in fig.data if t.legend == "legend2" and t.showlegend is not False]
+    assert fig.layout.height > charts.median_vs_p5_scatter(df, ["a", "b"]).layout.height

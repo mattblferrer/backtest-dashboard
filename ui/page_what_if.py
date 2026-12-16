@@ -141,9 +141,9 @@ with st.expander("Does the contribution day or schedule matter?", icon=":materia
 
 _, c2 = st.columns([4, 1])
 log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)
-st.plotly_chart(charts.value_chart(frames, log=log_scale, real=real, withdraw_start=first.get("withdraw_start")),
-                width="stretch")
-st.plotly_chart(charts.drawdown_chart(paths), width="stretch")
+S.plot(charts.value_chart(frames, log=log_scale, real=real, withdraw_start=first.get("withdraw_start")),
+       width="stretch")
+S.plot(charts.drawdown_chart(paths), width="stretch")
 wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label,
                              default=list(frames)[0], required=True, key="weights_rule")
-st.plotly_chart(charts.weights_area(frames[wrule], list(weights), S.FUND_ORDER, wrule), width="stretch")
+S.plot(charts.weights_area(frames[wrule], list(weights), S.FUND_ORDER, wrule), width="stretch")
