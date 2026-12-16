@@ -1,0 +1,47 @@
+# Refreshes the public site's market data (decision D44).
+#
+# This file does nothing here. It belongs in the private data repo as .github/workflows/refresh-data.yml:
+# it runs there so it can publish with GitHub's built-in token, and so the raw data stays private.
+# It checks out this public repo's main branch, so changes to bt/ take effect on the next run.
+name: Refresh data
+
+on:
+  schedule:
+    - cron: "40 23 * * 1-5" # weekdays, after the US close all year round
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: refresh-data
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: mattblferrer/backtest-dashboard
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      # The release must already exist (the first snapshot is uploaded by hand), so a failed download
+      # stops the job instead of building without anything to fall back on.
+      - name: Get the current snapshot
+        run: gh release download data --pattern snapshot.zip --output previous.zip
+      - name: Refresh every series
+        run: python -m bt.snapshot --build snapshot.zip --previous previous.zip
+      - name: Publish
+        run: gh release upload data snapshot.zip --clobber
+
+      # Runs after publishing: a failure here only means GitHub emails the owner that prices are getting old.
+      - name: Check how old the prices are
+        run: python -m bt.snapshot --check snapshot.zip

@@ -65,6 +65,16 @@ The spec leaves these open. The plan uses the recommended default unless you cha
 | D41 | What about leveraged and inverse funds? | They follow from the numbers above and can't be set on their own: yearly log return changes by `L × (the underlying's change) + (1 − L) × (change in the T-bill rate)`. |
 | D42 | Where do forecasts show? | Only on "What might happen?", behind a switch: **As in history** (default, unchanged) or **My assumptions**. Every other page stays purely historical. |
 
+### Decisions for Phase 17 (confirmed 2026-12-16)
+
+| # | Question | Decision |
+|---|----------|----------|
+| D43 | Where is the public site hosted? | Streamlit Community Cloud, from `main` of this repo. Free; sleeps after 12 hours without visitors. |
+| D44 | Where does the public site's data come from? | A private GitHub repo. A scheduled job there refreshes every series and publishes one `snapshot.zip`; the site only reads that file and never contacts Yahoo, FRED or Ken French. Local use keeps downloading as before. |
+| D45 | How do visitors keep their portfolios? | Edits last for the visit; they can download them as a YAML file and upload it later. Nothing a visitor does writes to the server's config. |
+| D46 | What turns public mode on? | The environment variable `BT_PUBLIC=1` (a Streamlit secret on the host). Unset means exactly today's behavior. |
+| D47 | What limits protect the shared server? | `public` in `settings.yaml`: 2,000 Monte Carlo paths, 6 portfolios, 3 cached markets, and heavy runs take turns. |
+
 ---
 
 ## Phase 0: Project setup
@@ -736,6 +746,45 @@ Parametric models stay out because shifted history already keeps the fat tails, 
 - *Track record* (typical miss, points a year): BND's starting yield 0.5 against 3.2 for the average so far, TLT's 2.3 against 4.2 (10 years). Stocks' 1 / CAPE 2.3 against 3.7 since 1926, but 2.2 against 1.7 since 1985 (20 years). The 5th–95th percentile range held 98% of 10-year and 99% of 20-year outcomes (the prototype said 99% and 97%), from only about 8 and 4 separate periods.
 - *Chance of reaching $100,000 in 20 years* (default plan), as in history → assumed (stocks 8.1%): 100_voo 66% → 59%, 100_qqq 88% → 59%, 100_tqqq 77% → 40%.
 - *Chance of ending below what was put in*: 3% → 5%, 1% → 9%, 13% → 41%.
+
+---
+
+## Phase 17: Public site on Streamlit Community Cloud
+
+Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that refreshes itself, while the local app behaves exactly as before.
+
+### 17a. Data snapshot (new `bt/snapshot.py`)
+- [x] `bt/config.py`: `public_mode()`, a switchable cache folder, and a "no downloads" switch that `bt.data.cached` respects
+- [x] Build: refresh each raw series once, keep the previous copy of any that fail or come back shorter, check the market builds from the files alone, write `snapshot.zip` with a manifest
+- [x] Install: download the newest snapshot from the private repo's release, check it, switch to it in one step; keep the current one if that fails
+- [x] `deploy/refresh-data.yml`: the scheduled job (weekdays, after the US close) to copy into the private repo
+- [x] Tests: round trip, failed series, shorter series, corrupt download, no downloads while a snapshot is in use
+- [ ] Create the private repo, seed it, run the job once on GitHub's servers
+
+**Gate 17a (hard stop):** report which series downloaded from GitHub's servers. If Yahoo blocks them, the same build runs on the dev machine through Task Scheduler instead.
+
+### 17b. Public mode
+- [ ] Portfolios page: download / upload a YAML file instead of Save; `bt.portfolios.save` refuses to run in public mode
+- [ ] Limits (D47): paths, portfolios, cached markets; heavy cached functions share one lock
+- [ ] `app.py` installs the snapshot before any page runs, with a plain message when there is none
+- [ ] Uploads limited to 1 MB in `.streamlit/config.toml`
+
+### 17c. Words for newcomers
+- [ ] Short introduction on the opening page; sidebar footer with the data's date and a source link; About menu, data credits and a privacy note
+- [ ] No mention of local files (`settings.yaml`, `portfolios.yaml`) in public mode
+- [ ] Every page checked at phone width
+
+### 17d. Tests and checks
+- [ ] Public mode: nothing written, uploads validated, limits enforced, sessions separate, local mode unchanged
+- [ ] Network suite: every page in public mode from a snapshot with downloads blocked
+- [ ] `.github/workflows/tests.yml`: offline tests on Linux for every push
+
+**Gate 17b-d:** run every test, then a local run in public mode to try; wait for go-ahead.
+
+### 17e. Deploy
+- [ ] Read-only token for the private repo; create the app on share.streamlit.io with its three secrets; make it public and searchable
+- [ ] README (link, deployment, token renewal, rollback), `CLAUDE.md`, `docs/SPEC.md`
+- [ ] Check the live site: every page, light and dark, phone width, two visitors at once; next day, the data moved forward by itself
 
 ---
 

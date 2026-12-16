@@ -9,6 +9,7 @@ PyYAML==6.0.4
 yfinance==1.8.0
 pandas-datareader==0.11.1
 setuptools==84.2.1
+requests==2.34.2
 
 # UI
 streamlit==1.68.0

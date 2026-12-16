@@ -27,7 +27,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from bt.config import cache_dir, load_settings
+from bt.config import cache_dir, downloads_allowed, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -109,12 +109,18 @@ def cached(
 ) -> pd.Series:
     """Return the cached series for `key`, re-fetching when stale or when `refresh` is set.
 
-    If the fetch fails and a cached copy exists, the stale copy is returned with a warning.
+    If the fetch fails and a cached copy exists, the stale copy is returned with a warning. When downloads
+    are off (a published snapshot is in use), the cached copy is returned whatever its age.
     """
     settings = load_settings()
     directory = directory or cache_dir(settings)
     max_age_hours = settings["cache"]["max_age_hours"] if max_age_hours is None else max_age_hours
     path = _cache_file(key, directory)
+
+    if not downloads_allowed():
+        if path.exists():
+            return _read_series(path)
+        raise RuntimeError(f"no cached data for {key}, and downloads are off")
 
     if path.exists() and not refresh:
         age_h = (time.time() - path.stat().st_mtime) / 3600
@@ -242,6 +248,16 @@ def _fetch_payouts(ticker: str) -> pd.Series:
     return paid[df["Dividends"] > 0].dropna().astype(float).rename(ticker)
 
 
+def load_payouts(ticker: str, refresh: bool = False) -> pd.Series:
+    return cached(f"payouts_{ticker}", lambda: _fetch_payouts(ticker), refresh=refresh)
+
+
+def interest_tickers(fund: str, settings: dict) -> list[str]:
+    """The Yahoo tickers whose payouts make up a bond fund's interest history, the fund itself first."""
+    sources = [settings["sources"][key] for key in fund_chain(fund, settings)]
+    return [src["ticker"] for src in sources if src["type"] == "yahoo"]
+
+
 def payout_yield(payouts: pd.Series, window: int = 12, min_payments: int = 6) -> pd.Series:
     """Yearly yield by month-end from a monthly payer's distributions: 12 x the median of the last 12.
 
@@ -262,12 +278,8 @@ def load_interest(settings: dict | None = None, refresh: bool = False) -> pd.Dat
     out = {}
     for fund in settings["tax"].get("interest_history", []):
         series = None
-        for key in fund_chain(fund, settings):
-            src = settings["sources"][key]
-            if src["type"] != "yahoo":
-                continue
-            y = payout_yield(cached(f"payouts_{src['ticker']}", lambda t=src["ticker"]: _fetch_payouts(t),
-                                    refresh=refresh))
+        for ticker in interest_tickers(fund, settings):
+            y = payout_yield(load_payouts(ticker, refresh))
             # Proxies only come before the fund's own payouts; they don't fill months it paid nothing.
             # A fund's first few payments are irregular, so the proxy's are used until the sixth.
             series = y if series is None else pd.concat([y[y.index < series.index[6]], series.iloc[6:]])

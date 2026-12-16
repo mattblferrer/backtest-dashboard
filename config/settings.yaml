@@ -320,6 +320,16 @@ cache:
   max_age_hours: 24
 
 # ---------------------------------------------------------------------------
+# Public site (decisions D43-D47). Used only when the environment variable BT_PUBLIC is 1.
+# ---------------------------------------------------------------------------
+public:
+  max_paths: 2000           # Monte Carlo paths a visitor can ask for
+  max_portfolios: 6
+  max_markets: 3            # spliced markets kept in memory (one per set of leveraged-fund costs)
+  snapshot_check_hours: 6   # how often to look for newer data
+  stale_days: 7             # warn when prices are older than this
+
+# ---------------------------------------------------------------------------
 # Crash periods for the rolling-window overlap check (approx. peak to trough).
 # ---------------------------------------------------------------------------
 crashes:
