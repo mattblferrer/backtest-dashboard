@@ -784,9 +784,10 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 **Load check** (2026-12-16, dev machine): five visitors with different plans each ran 3 portfolios x 5 rules x 2,000 paths x 30 years with daily contributions at the same moment. All finished, one after another, at about 30 s each; memory peaked at 490 MB, and the server kept answering (about 40 ms) throughout.
 
 ### 17e. Deploy
-- [ ] Read-only token for the private repo; create the app on share.streamlit.io with its three secrets; make it public and searchable
-- [ ] README (link, deployment, token renewal, rollback), `CLAUDE.md`, `docs/SPEC.md`
-- [ ] Check the live site: every page, light and dark, phone width, two visitors at once; next day, the data moved forward by itself
+- [x] Read-only token for the private repo; create the app on share.streamlit.io with its three secrets; make it public and searchable
+- [x] README (link, deployment, token renewal, rollback), `CLAUDE.md`, `docs/SPEC.md`
+- [x] Check the live site: every page, light and dark, phone width, two visitors at once *(2026-12-17: no errors; new Monte Carlo runs take about 1-3 s)*
+- [ ] After the first Sunday refresh (2026-12-20), check the data moved forward by itself
 
 ---
 

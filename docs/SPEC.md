@@ -197,6 +197,14 @@ Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly st
   4. **Data check**: spliced series with proxy boundaries, simulated vs. actual for every leveraged and inverse fund, and yearly CPI inflation.
 - A small footer: "Simulation based on historical data, not advice."
 
+## Public site (`bt/snapshot.py`, `ui/public.py`)
+
+- The same code serves a public, searchable site on Streamlit Community Cloud when `BT_PUBLIC=1`. Without it, the local app is unchanged.
+- Visitors keep their portfolios by downloading and uploading a YAML file. Nothing they enter is written to disk, and visitors never see each other's portfolios.
+- Market data comes from a file refreshed weekly (Sundays) by a job in a private repo. The site never downloads from the data providers, and shows the date prices run through, with a warning when they are old.
+- Paths and portfolios are capped, and heavy calculations queue, to stay within the free host's memory.
+- A short introduction, data credits, a privacy note, and the "not advice" line on every page. Pages must be usable at phone width.
+
 ## Tests (`tests/`)
 
 - Weights always sum to 1 (within tolerance) after every step.

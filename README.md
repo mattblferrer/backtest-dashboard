@@ -1,5 +1,7 @@
 # Backtest Dashboard
 
+**Try it online: [backtest-dashboard.streamlit.app](https://backtest-dashboard.streamlit.app)** (it may take a minute to wake up)
+
 A personal Streamlit tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history, and can show what a plan would do under returns you assume; it doesn't predict markets or give advice.
 
 What it does that testfol.io / Portfolio Visualizer don't:
@@ -59,6 +61,39 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, how often it go
 | **Data and assumptions** | A tracking table for every simulated fund, per-fund cost inputs with simulated vs. actual charts, trading costs (on/off, commission, an editable half-spread per fund), tax rates, an editable dividend yield and ordinary-income share per fund, and a switch for the interest bond funds actually paid, each fund's spliced history with proxy hand-over points marked, and yearly CPI inflation. |
 
 The look ("Engineering paper": drafting blue on cool paper, or blueprint in dark mode, Barlow type) is set in `.streamlit/config.toml` and `ui/style.css`. Switch light/dark in Streamlit's Settings menu.
+
+## The public site
+
+The same code also runs as a [public site](https://backtest-dashboard.streamlit.app) on Streamlit Community Cloud, switched on by the environment variable `BT_PUBLIC=1`. Without it, nothing below applies. On the public site:
+
+- Visitors **download** their portfolios as a YAML file and **upload** it next time. Nothing is saved on the server, and each visitor has their own portfolios.
+- Monte Carlo paths and the number of portfolios are capped, and heavy calculations run one at a time (`public` in `config/settings.yaml`).
+- Market data comes only from a file that a weekly job publishes. The site never contacts Yahoo, FRED or Ken French itself.
+
+**How the data gets there.** The private repo `backtest-data` runs `deploy/refresh-data.yml` (a copy of its `.github/workflows/refresh-data.yml`: keep the two the same) every Sunday. It checks out this repo's `main`, refreshes every series, checks that the market builds, and replaces `snapshot.zip` on the release named `data`. A series that fails or comes back shorter keeps its previous copy, and the job then fails after publishing so that GitHub sends an email. The site looks for a newer file every 6 hours.
+
+**Secrets**, in the app's settings on Streamlit (all in quotes):
+
+```toml
+BT_PUBLIC = "1"
+BT_DATA_REPO = "mattblferrer/backtest-data"
+BT_DATA_TOKEN = "github_pat_..."
+```
+
+The token is a fine-grained GitHub token limited to the `backtest-data` repo with **Contents: Read-only**. Never commit it.
+
+**Looking after it**
+
+- *Deploy a change*: push to `main`, which goes live without waiting for the tests. Run `pytest` first; the same tests then run on Linux (`.github/workflows/tests.yml`).
+- *Undo a change*: `git revert` the commit and push.
+- *Refresh the data now*: in `backtest-data`, **Actions**, then run the job by hand.
+- *Renew the token* before it expires: create a new one on GitHub and replace `BT_DATA_TOKEN` in the app's secrets. With an expired token the running site keeps the data it has, but can't load any after a restart.
+- *Try public mode locally*:
+
+```powershell
+$env:BT_PUBLIC = "1"; $env:BT_DATA_REPO = "mattblferrer/backtest-data"; $env:BT_DATA_TOKEN = gh auth token
+streamlit run app.py      # close this window afterwards to go back to normal
+```
 
 ## Command-line tools
 
@@ -171,11 +206,13 @@ Timing: the initial lump sum and first monthly contribution are invested at targ
 app.py                  Streamlit entry point: theme CSS, sidebar ("Your plan"), page navigation
 ui/state.py             shared session state, cached computation, widgets used by several pages
 ui/page_*.py            one file per page
+ui/public.py            what only the public site shows: introduction, credits, privacy note
 ui/style.css            "Engineering paper" details (numerals, hover terms, graph-paper charts)
 .streamlit/config.toml  theme: colors (light and dark), fonts
 config/portfolios.yaml  named allocations (also saved from the Portfolios page)
 config/settings.yaml    data sources, proxy chains, LETF costs, trading costs, crash dates, defaults
 bt/data.py              downloads, parquet cache, proxy splicing
+bt/snapshot.py          the public site's data file: build, check, publish, install
 bt/letf.py              leveraged and inverse ETF simulation and validation
 bt/engine.py            monthly portfolio engine (batched over start dates)
 bt/rules.py             rebalancing rules
@@ -189,6 +226,7 @@ bt/charts.py            Plotly figures, table formatting, HTML results table and
 bt/glossary.py          plain-language help for every metric, term and rule
 bt/narrative.py         auto-written takeaways for each page
 bt/portfolios.py        portfolio validation, effective leverage, YAML save
+deploy/refresh-data.yml weekly data job, copied into the private data repo
 docs/SPEC.md            original spec
 docs/IMPLEMENTATION_PLAN.md   build checklist with results and decisions per phase
 tests/                  pytest (offline by default; `-m network` for real data)
