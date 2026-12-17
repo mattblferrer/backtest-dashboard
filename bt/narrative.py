@@ -34,6 +34,24 @@ def _prices(change: float) -> str:
     return f"{'rose' if change >= 0 else 'fell'} {abs(change):.0%}"
 
 
+def _price_range(lo: float, hi: float) -> str:
+    """'consumer prices rose between 37% and 245%', or with falls: 'consumer prices changed by −26% to +45%'."""
+    if lo >= 0:
+        return f"consumer prices rose between {lo:.0%} and {hi:.0%}"
+    return f"consumer prices changed by {lo:+.0%} to {hi:+.0%}".replace("-", "−")
+
+
+def count_range(counts) -> str:
+    """'254–947', or '254' when all the counts are the same."""
+    lo, hi = int(min(counts)), int(max(counts))
+    return f"{lo:,}" if lo == hi else f"{lo:,}–{hi:,}"
+
+
+def independent_stretches(counts) -> str:
+    """'1 independent stretch of history' or '2–4 independent stretches of history'."""
+    return f"{count_range(counts)} independent stretch{'' if max(counts) == 1 else 'es'} of history"
+
+
 def real_note_single(start, inflation: float) -> str:
     """Real-mode sentence for one run: which dollars, and how much prices moved over the run."""
     return (f" All amounts are in {month(start)} dollars (inflation-adjusted): consumer prices "
@@ -44,7 +62,7 @@ def real_note_rolling(inflation: pd.Series, window_years: int) -> str:
     """Real-mode sentence for rolling windows: the range of cumulative inflation across windows."""
     lo, med, hi = float(inflation.min()), float(inflation.median()), float(inflation.max())
     return (f" Amounts are in each window's start-month dollars (inflation-adjusted). Over a {window_years}-year "
-            f"window, consumer prices rose between {lo:.0%} and {hi:.0%} (median {med:.0%}).")
+            f"window, {_price_range(lo, hi)} (median {med:.0%}).")
 
 
 def single_run(
@@ -133,7 +151,8 @@ def _single_run_withdraw(variant: str, start, end, sums: dict[str, dict], withdr
         first, last = dep.idxmin(), dep.idxmax()
         text += (f" The money ran out under every rule: first under {rule_label(first)} in {month(dep[first])}, "
                  f"{float(rows.loc[first, 'years_lasted']):.1f} years into withdrawals")
-        text += "." if first == last or dep[first] == dep[last] else f", last under {rule_label(last)} in {month(dep[last])}."
+        text += ("." if first == last or dep[first] == dep[last]
+                 else f", last under {rule_label(last)} in {month(dep[last])}.")
     else:
         failed = rows[~lasted]
         dep = pd.to_datetime(failed["depleted_at"])
@@ -142,6 +161,7 @@ def _single_run_withdraw(variant: str, start, end, sums: dict[str, dict], withdr
     if not np.allclose(out, out.iloc[0]):
         text += f" Payouts ranged from {money(out.min())} to {money(out.max())}."
     return text + _drawdowns(rows)
+
 
 def costs_note_single(sums: dict[str, dict]) -> str:
     """Trading-cost sentence for one run: which rule traded the most and what costs came to.
@@ -208,11 +228,13 @@ def tax_note_single(sums: dict[str, dict]) -> str:
     num = lambda c: rows[c].astype(float)  # noqa: E731
     paid, gains, net, drag = num("taxes_paid"), num("gains_tax"), num("final_after_tax"), num("tax_drag")
     if len(rows) == 1 or np.allclose(paid, paid.iloc[0]) and np.allclose(net, net.iloc[0]):
-        split = (f" ({money(num('dividend_tax').iloc[0])} on dividends and interest, {money(gains.iloc[0])} on gains from selling)"
+        split = (f" ({money(num('dividend_tax').iloc[0])} on dividends and interest, {money(gains.iloc[0])} on gains "
+                 "from selling)"
                  if gains.iloc[0] >= 0.5 else " on dividends and interest")
         text = f" Taxes took {money(paid.iloc[0])}{split} along the way"
         if net.iloc[0] > 0:
-            text += f"; selling everything at the end would cost {money(num('final_tax').iloc[0])} more and leave {money(net.iloc[0])}"
+            text += (f"; selling everything at the end would cost {money(num('final_tax').iloc[0])} more and leave "
+                     f"{money(net.iloc[0])}")
         if np.isfinite(drag.iloc[0]):
             text += f". In all, taxes lowered the IRR by {_points(drag.iloc[0])} a year"
         return text + "."
@@ -262,21 +284,22 @@ def rolling(results: pd.DataFrame, window_years: int) -> str:
     taxed = "multiple_after_tax" in results
     g = results.groupby(["variant", "rule"], sort=False)["multiple_after_tax" if taxed else "multiple"]
     med, p5 = g.median(), g.quantile(0.05)
-    counts = results.groupby("variant")["start"].nunique() if "start" in results else g.size()
-    lo, hi = int(counts.min()), int(counts.max())
-    starts = f"{lo:,}" if lo == hi else f"{lo:,}–{hi:,}"
-    (bv, br), (sv, sr) = med.idxmax(), p5.idxmax()
+    starts = count_range(results.groupby("variant")["start"].nunique() if "start" in results else g.size())
+    best, safe, worst = med.idxmax(), p5.idxmax(), p5.idxmin()
     withdraws = "success" in results
-    text = (f"Across {starts} start months per portfolio, {_combo(bv, br)} had the best median "
-            f"{window_years}-year outcome: {med.max():.2f}× what you put in"
-            + (f" left at the end, after withdrawals{' and taxes' if taxed else ''}." if withdraws
-               else ", after selling everything and paying the taxes." if taxed else "."))
-    if (bv, br) == (sv, sr):
-        text += f" It also held up best in the worst 5% of windows, at {p5.max():.2f}×."
+    put_in = "what you put in" + (
+        f" left at the end, after withdrawals{' and taxes' if taxed else ''}" if withdraws
+        else ", after selling everything and paying the taxes" if taxed else "")
+    if len(med) == 1:
+        text = (f"Across {starts} start months, {_combo(*best)} had a median {window_years}-year outcome of "
+                f"{med[best]:.2f}× {put_in}. The worst 5% of windows ended at {p5[best]:.2f}× or less.")
     else:
-        text += f" In the worst 5% of windows, {_combo(sv, sr)} held up best, at {p5.max():.2f}×."
-    worst = p5.idxmin()
-    text += f" The weakest bad case was {_combo(*worst)}, at {p5.min():.2f}×."
+        text = (f"Across {starts} start months per portfolio, {_combo(*best)} had the best median {window_years}-year "
+                f"outcome: {med[best]:.2f}× {put_in}.")
+        text += (f" It also held up best in the worst 5% of windows, at {p5[safe]:.2f}×." if best == safe else
+                 f" In the worst 5% of windows, {_combo(*safe)} held up best, at {p5[safe]:.2f}×.")
+        if worst != safe:
+            text += f" The weakest bad case was {_combo(*worst)}, at {p5[worst]:.2f}×."
     if withdraws:  # whether the money lasted matters more than what was left
         text = withdraw_note_rolling(results).strip() + " " + text
     text += costs_note_rolling(results) + tax_note_rolling(results)
@@ -322,8 +345,7 @@ def montecarlo(results: pd.DataFrame, outcomes: pd.DataFrame, years: int, target
     text += tax_note_rolling(results)
     if "inflation" in results:
         lo, hi = results["inflation"].quantile(0.05), results["inflation"].quantile(0.95)
-        text += (f" Amounts are in start-date dollars (inflation-adjusted): in 90% of paths, consumer prices rose "
-                 f"between {lo:.0%} and {hi:.0%}.")
+        text += f" Amounts are in start-date dollars (inflation-adjusted): in 90% of paths, {_price_range(lo, hi)}."
     return text
 
 
@@ -469,14 +491,23 @@ def leverage(
 
     gross_target is given when the portfolio holds an inverse fund; the text then also covers gross exposure.
     """
-    peaks = pd.Series({r: float(f["effective_leverage"].max()) for r, f in frames.items()})
-    hi = peaks.idxmax()
-    w_peak = float(frames[hi][f"w_{fund}"].max())
-    text = (f"{variant} targets {target:.2f}× effective leverage. In this run {rule_label(hi)} let it reach "
-            f"{peaks[hi]:.2f}×, with {fund} peaking at {w_peak:.0%} of the portfolio against a {fund_target:.0%} target.")
-    if len(peaks) > 1:
-        lo = peaks.idxmin()
-        text += f" {rule_label(lo)} kept it at or below {peaks[lo]:.2f}×."
+    if fund_target >= 1:  # nothing to drift against
+        text = (f"{variant} holds only {fund}, so its effective leverage stays at {target:.2f}× under every rule. "
+                "Pick a portfolio that mixes it with other funds to see leverage drift.")
+    else:
+        peaks = pd.Series({r: float(f["effective_leverage"].max()) for r, f in frames.items()})
+        weights = pd.Series({r: float(f[f"w_{fund}"].max()) for r, f in frames.items()})
+        hi, lo = peaks.idxmax(), peaks.idxmin()
+        text = f"{variant} targets {target:.2f}× effective leverage. "
+        if peaks[hi] < target + 0.005:  # such as a mix of funds that are all 3x
+            hi = weights.idxmax()
+            text += (f"In this run it never rose above that, but the mix still drifted: {fund} grew to as much as "
+                     f"{weights[hi]:.0%} of the portfolio with {rule_label(hi)}, against a {fund_target:.0%} target.")
+        else:
+            text += (f"In this run it peaked at {peaks[hi]:.2f}× with {rule_label(hi)}, where {fund} grew to as much as "
+                     f"{weights[hi]:.0%} of the portfolio against a {fund_target:.0%} target.")
+            if lo != hi:
+                text += f" With {rule_label(lo)} it never went above {peaks[lo]:.2f}×."
     if gross_target is not None:
         gross = pd.Series({r: float(f["gross_leverage"].max()) for r, f in frames.items()})
         text += (f" Because it holds an inverse fund, its gross exposure (target {gross_target:.2f}×) is higher than "

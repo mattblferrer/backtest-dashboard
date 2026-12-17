@@ -789,6 +789,29 @@ Goal: anyone can use the dashboard at `<name>.streamlit.app`, with data that ref
 - [x] Check the live site: every page, light and dark, phone width, two visitors at once *(2026-12-17: no errors; new Monte Carlo runs take about 1-3 s)*
 - [ ] After the first Sunday refresh (2026-12-20), check the data moved forward by itself
 
+## Phase 18: Review before the first release (1.0.0)
+
+A review of the whole codebase. Every result of the engine, rolling windows, withdrawals, taxes, Monte Carlo and return assumptions that was compared before and after is bit-identical (221 results).
+
+### Bugs fixed
+- [x] A fund whose newer prices couldn't be downloaded was treated as flat (0% a month) to the end of the data. Its history now ends with the last step its prices reach, and the pages that use it name it (`MarketData.stopped`, `S.check_plan`)
+- [x] A page's own choices (portfolio, pills, log scale, metrics…) were lost on visiting another page (`S.remember`)
+- [x] Portfolios with less history than one window disappeared without a word; they are now named, with the month their history starts
+- [x] Takeaways and notes: "19–19 independent stretches", "321.0 (50%)", one portfolio called both best and weakest, prices that "rose between −26%…", and "None kept it at or below"
+- [x] Leverage charts zoomed in on rounding noise when every fund has the same leverage (found with the new UPRO/TMF example)
+
+### Usability
+- [x] Two mixed examples, `60_40` (first) and `upro_tmf_55_45`
+- [x] Windows of 10, 15, 20, 25 and 30 years (`defaults.window_choices`); still 20 at first
+- [x] The `none` rule is shown as "No rebalancing"; its name in code, files and CSV downloads is unchanged
+
+### Under the hood
+- [x] A failed download isn't tried again for `cache.retry_minutes` (opening the app offline tried 127 downloads for 46 series, now 46)
+- [x] A market keeps the 6 contribution days used last (all 28 in both dollar modes: 315 MB before, 72 MB now)
+- [x] "Every window's path" caches only what its chart draws (about a tenth), and CSV files are built when Download is clicked
+- [x] Unused code removed, repeated code shared, US spelling throughout the app
+- [x] Version 1.0.0
+
 ---
 
 ## Reference: data availability (approximate, check against the downloaded data)

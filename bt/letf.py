@@ -50,7 +50,8 @@ def simulate_letf(
     r = index_returns.dropna().astype(float)
     b = align_rate(borrow_rate, r.index, fallback_rate)
     L = float(leverage)
-    out = L * r - expense_ratio / TRADING_DAYS + (1.0 - L) * b / TRADING_DAYS - abs(1.0 - L) * borrow_spread / TRADING_DAYS
+    out = (L * r - expense_ratio / TRADING_DAYS + (1.0 - L) * b / TRADING_DAYS
+           - abs(1.0 - L) * borrow_spread / TRADING_DAYS)
     return floor_wipeout(out).rename(f"{L:g}x {r.name}" if r.name else None)
 
 
@@ -74,7 +75,8 @@ def letf_funds(settings: dict) -> list[str]:
 def underlying_returns(
     fund: str, settings: dict, refresh: bool = False, include_dividends: bool | None = None
 ) -> pd.Series:
-    """Daily total returns of a simulated fund's underlying: a source (`underlying`) or a fund's chain (`underlying_fund`)."""
+    """Daily total returns of what a simulated fund tracks: a source (`underlying`) or a fund's chain
+    (`underlying_fund`)."""
     spec = settings["letf"][fund]
     if "underlying_fund" in spec:
         if include_dividends is False:
@@ -224,9 +226,11 @@ def validation_figure(report: TrackingReport, title: str = "Simulated vs. actual
         rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.06,
         subplot_titles=("Growth of $1 (log scale)", "Simulated / actual"),
     )
-    fig.add_trace(go.Scatter(x=report.actual_level.index, y=report.actual_level, name="Actual", line=dict(width=1.6)), 1, 1)
-    fig.add_trace(go.Scatter(x=report.sim_level.index, y=report.sim_level, name="Simulated", line=dict(width=1.6, dash="dot")), 1, 1)
-    fig.add_trace(go.Scatter(x=report.sim_level.index, y=report.sim_level / report.actual_level, name="Ratio", showlegend=False, line=dict(width=1.2, color="gray")), 2, 1)
+    sim, actual = report.sim_level, report.actual_level
+    fig.add_trace(go.Scatter(x=actual.index, y=actual, name="Actual", line=dict(width=1.6)), 1, 1)
+    fig.add_trace(go.Scatter(x=sim.index, y=sim, name="Simulated", line=dict(width=1.6, dash="dot")), 1, 1)
+    fig.add_trace(go.Scatter(x=sim.index, y=sim / actual, name="Ratio", showlegend=False,
+                             line=dict(width=1.2, color="gray")), 2, 1)
     fig.add_hline(y=1.0, line=dict(color="black", width=0.6), row=2, col=1)
     fig.update_yaxes(type="log", row=1, col=1)
     fig.update_layout(

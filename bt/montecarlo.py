@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from bt.config import load_portfolios, load_settings
 from bt.deposits import FREQUENCIES
 from bt.engine import (
     ContributionSchedule,
@@ -37,6 +38,7 @@ from bt.engine import (
     cost_rates,
     cost_vector,
     intramonth_growth,
+    load_market,
     needs_inflation,
     normalize_targets,
     run_deposits,
@@ -47,6 +49,7 @@ from bt.rolling import (
     PERCENTILES,
     RollingTimings,
     default_rules,
+    growth_lookup,
     percentile_table,
     run_batch,
     run_rolling,
@@ -181,11 +184,7 @@ def run_montecarlo(
     market = market.for_mode(real)
     n = int(years * 12)
     timings = timings if timings is not None else RollingTimings()
-    all_funds = sorted({f for w in portfolios.values() for f in w})
-    drag, spreads = None, schedule.spreads(n)
-    if tax is not None and not spreads:  # the engine applies the drag itself when it walks through the days
-        drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
-    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown or spreads else None
+    growth = growth_lookup(market, portfolios, schedule, n, tax, daily_drawdown)
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -196,7 +195,7 @@ def run_montecarlo(
         months = bootstrap_months(pool, sample.n_paths, n, sample.mean_block, sample.seed)
         shift = None if assume is None else monthly_shift(market, funds, pool, assume)
         paths = gather(market, funds, months, schedule, tax, shift)
-        G = None if G_all is None else G_all[:, :, [all_funds.index(f) for f in funds]]
+        G = growth(funds)
         if G is not None and shift is not None:
             G = shift.growth(market, G)
         dep = run_deposits(market, funds, schedule, n, months, G)
@@ -241,17 +240,18 @@ def montecarlo_paths(
 ) -> RunResult:
     """Every path's run for one portfolio and rule: the same paths `run_montecarlo` uses."""
     market = market.for_mode(real)
+    n = int(years * 12)
     funds, targets = normalize_targets(weights)
     pool = history_pool(market, funds, sample.from_year)
-    months = bootstrap_months(pool, sample.n_paths, int(years * 12), sample.mean_block, sample.seed)
+    months = bootstrap_months(pool, sample.n_paths, n, sample.mean_block, sample.seed)
     shift = None if assume is None else monthly_shift(market, funds, pool, assume)
     paths = gather(market, funds, months, schedule, tax, shift)
     growth = None
-    if shift is not None and schedule.spreads(int(years * 12)):
+    if shift is not None and schedule.spreads(n):
         growth = shift.growth(market, intramonth_growth(market, funds))
     res = simulate(paths.returns, targets, schedule, rule, market.leverage[funds].to_numpy(), funds=funds,
                    check=False, costs=cost_vector(costs, funds), inflation=paths.inflation, real=market.is_real,
-                   tax=paths.tax, deposits=run_deposits(market, funds, schedule, int(years * 12), months, growth),
+                   tax=paths.tax, deposits=run_deposits(market, funds, schedule, n, months, growth),
                    daily_drawdown=False)
     res.real, res.step_day = market.is_real, market.step_day
     return res
@@ -312,9 +312,6 @@ def _main() -> None:
     ap.add_argument("--day", default="month_end", help="contribution day: month_end (default) or 1-28")
     ap.add_argument("--frequency", choices=FREQUENCIES, help="how often contributions arrive (default from settings)")
     args = ap.parse_args()
-
-    from bt.config import load_portfolios, load_settings
-    from bt.engine import load_market
 
     settings = load_settings()
     d, w = settings["defaults"], settings["defaults"]["withdraw"]

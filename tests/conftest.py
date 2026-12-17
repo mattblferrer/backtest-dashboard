@@ -81,7 +81,7 @@ def market(synthetic_universe):
 
 @pytest.fixture
 def synthetic_cpi() -> pd.Series:
-    """Monthly CPI levels labelled FRED-style (first of the month), Dec 1999 to Jun 2009.
+    """Monthly CPI levels labeled FRED-style (first of the month), Dec 1999 to Jun 2009.
 
     Inflation varies month to month (including deflation); the last few months of the
     market data (Jul-Nov 2009) are "not yet published".

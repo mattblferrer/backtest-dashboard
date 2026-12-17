@@ -6,11 +6,7 @@ from bt.portfolios import effective_leverage
 from ui import state as S
 
 S.page_header("What if I'd started in…?", "One portfolio, one start month, every rebalancing rule side by side.")
-S.broken_portfolios_note()
-ports = S.runnable()
-if not ports:
-    st.info("No portfolio is ready to run. Fix one on the Portfolios page.")
-    st.stop()
+ports = S.ready_portfolios()
 
 c1, c2, c3 = st.columns([1.2, 1, 1.6])
 with c1:
@@ -22,17 +18,13 @@ if not specs:
     st.stop()
 
 weights = ports[variant]
-S.check_plan()
+S.check_plan(weights)
 real = S.real_mode()
 single_fund = len(weights) == 1
-if single_fund:  # every rule gives the same result: run one, label it "any rule"
-    specs = specs[:1]
 out = S.single_runs(variant, weights, start, horizon, specs, real)
 if not out:
     st.stop()
 frames, paths, sums = out
-if single_fund:
-    frames, paths, sums = ({charts.ANY_RULE: next(iter(d.values()))} for d in (frames, paths, sums))
 end = next(iter(frames.values())).index[-1]
 target_lev = effective_leverage(weights, S.LEVERAGE)
 
@@ -44,7 +36,6 @@ with left:
 with right:
     st.html(f'<p class="ep-meta">{variant} target mix</p>')
     S.mix_summary(weights)
-
 
 
 def hint(rule: str) -> str:
@@ -80,7 +71,7 @@ if S.contributes() and (plan_day is not None or plan_freq != "monthly"):
 st.caption(
     f"{start:%b %Y} to {end:%b %Y}. You put in {narrative.money(first['contributed'])} in total.{plan_note}{day_note} "
     f"Amounts are in {glossary.dollars_phrase(real)}, {S.costs_phrase(costs_on)}. Hover a column name for what it "
-    f"means."
+    "means."
 )
 
 
@@ -89,12 +80,12 @@ def day_hint(day: int | None) -> str:
 
 
 with st.expander("Does the contribution day or schedule matter?", icon=":material/event_repeat:"):
-    names = list(sums)
-    rule = names[0]
+    names = S.rules_by_name(weights, specs)
+    rule = next(iter(names))
     if len(names) > 1:
-        rule = st.segmented_control("For rule", names, format_func=charts.rule_label, default=names[0],
-                                    required=True, key="timing_rule")
-    spec = specs[names.index(rule)]
+        rule = st.segmented_control("For rule", list(names), format_func=charts.rule_label, required=True,
+                                    key=S.remember_choice("timing_rule", list(names)))
+    spec = names[rule]
     runs, missing = {}, []
     for day in S.compare_days():
         out = S.single_runs(variant, weights, start, horizon, (spec,), real, day=day, warn=False)
@@ -114,9 +105,9 @@ with st.expander("Does the contribution day or schedule matter?", icon=":materia
     st.html(charts.results_table_html(day_rows, day_metrics, real=real, first_col="Contribution day"))
     same = "plan and start month" if single_fund else f"plan, start month and rule ({charts.rule_label(rule)})"
     st.caption(
-        f"The same {same}; only the day of the month the "
-        f"contribution, any withdrawal and the rebalancing happen changes. Day N is the first trading day on or "
-        f"after the Nth, so a weekend or holiday pushes it later. Pick your plan's day under **Your plan**."
+        f"The same {same}; only the day of the month the contribution, any withdrawal and the rebalancing happen "
+        "changes. Day N is the first trading day on or after the Nth, so a weekend or holiday pushes it later. Pick "
+        "your plan's day under **Your plan**."
         + (f" Left out: {', '.join(missing)}, which can't start in {start:%b %Y} for {horizon} years."
            if missing else "")
     )
@@ -140,10 +131,10 @@ with st.expander("Does the contribution day or schedule matter?", icon=":materia
                    "Rebalancing checks stay monthly.")
 
 _, c2 = st.columns([4, 1])
-log_scale = c2.toggle("Log scale", value=True, help=glossary.TERMS["log_scale"].help)
+log_scale = S.log_toggle(c2, "single_log")
 S.plot(charts.value_chart(frames, log=log_scale, real=real, withdraw_start=first.get("withdraw_start")),
        width="stretch")
 S.plot(charts.drawdown_chart(paths), width="stretch")
-wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label,
-                             default=list(frames)[0], required=True, key="weights_rule")
+wrule = st.segmented_control("Weights over time for", list(frames), format_func=charts.rule_label, required=True,
+                             key=S.remember_choice("weights_rule", list(frames)))
 S.plot(charts.weights_area(frames[wrule], list(weights), S.FUND_ORDER, wrule), width="stretch")

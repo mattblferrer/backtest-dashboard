@@ -6,7 +6,7 @@ import copy
 import pandas as pd
 import streamlit as st
 
-from bt import charts, glossary
+from bt import glossary
 from bt import portfolios as pf
 from bt.config import load_portfolios, public_mode
 from ui import state as S
@@ -143,7 +143,7 @@ S.page_header(
 if st.session_state.get("builder_sel") not in P:
     select(next(iter(P)))
 st.session_state.setdefault("builder_name", st.session_state["builder_sel"])
-name = st.session_state["builder_sel"]
+name = st.session_state[S.remember("builder_sel", None)]
 weights = P[name]
 
 c1, c2, c3, c4, c5 = st.columns([2, 2, 1, 1, 1], vertical_alignment="bottom")
@@ -218,7 +218,8 @@ else:
     s2.button("Discard changes", icon=":material/undo:", on_click=discard, disabled=not dirty, width="stretch",
               help="Go back to the saved file.")
 if blocked:
-    s3.caption(f"Fix before {'downloading' if PUBLIC else 'saving'}: " + "; ".join(f"{n} ({' '.join(p)})" for n, p in blocked.items()))
+    s3.caption(f"Fix before {'downloading' if PUBLIC else 'saving'}: "
+               + "; ".join(f"{n} ({' '.join(p)})" for n, p in blocked.items()))
 elif PUBLIC:
     s3.caption("Nothing is saved on this site: your portfolios are gone once you close or reload the page. "
                "Download them to use them again later.")
@@ -263,4 +264,4 @@ config["Effective leverage"] = st.column_config.NumberColumn(
     format="%.2f×", help=glossary.TERMS["effective_leverage"].help
 )
 config["Gross exposure"] = st.column_config.NumberColumn(format="%.2f×", help=glossary.TERMS["gross_exposure"].help)
-st.dataframe(table, width="stretch", column_config=config, height=35 * (len(table) + 1) + 3)
+S.table(table, column_config=config)

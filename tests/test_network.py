@@ -1,4 +1,6 @@
 """Tests against real downloaded data. Run with `pytest -m network`."""
+import re
+
 import numpy as np
 import pytest
 
@@ -89,7 +91,7 @@ def test_cpi_downloads_from_1913():
     from bt.data import load_cpi
 
     cpi = load_cpi()
-    assert cpi.index[0] == pd.Timestamp("1913-01-31")  # FRED's 1913-01-01, relabelled to month-end
+    assert cpi.index[0] == pd.Timestamp("1913-01-31")  # FRED's 1913-01-01, relabeled to month-end
     assert cpi.index.is_unique and cpi.index.is_monotonic_increasing and (cpi > 0).all()
     assert cpi.index[-1] > pd.Timestamp.today() - pd.DateOffset(months=4)
     yoy = cpi.pct_change(12).dropna()
@@ -424,6 +426,8 @@ def test_contribution_day_pages_run_without_errors():
     next(w for w in at.get("segmented_control") if w.key == "dollars").set_value("real").run()
     ok(at, "will it last, day 10, real")
     at.switch_page("ui/page_what_if.py").run()
+    assert at.selectbox(key="single_variant").value == "new portfolio"  # remembered across all those pages
+    at.selectbox(key="single_variant").set_value("100_voo")  # the only one with a history back to 1972
     at.date_input(key="start").set_value(dt.date(1972, 5, 20)).run()
     ok(at, "what if, withdrawals on day 10")
     assert "Years lasted" in day_table(at)
@@ -562,11 +566,12 @@ def test_montecarlo_page_runs_without_errors():
     assert any("Resampled history, not a forecast." in w.value for w in at.warning)
     assert "Across 2,000 resampled 20-year paths" in takeaway(at)
     assert len(at.get("plotly_chart")) == 1 and len(at.dataframe) == 3  # chances, percentiles, pools
-    assert any("replay different stretches of history" in i.value and "to 1986" in i.value for i in at.info)
+    note = next(i.value for i in at.info if "replay different stretches of history" in i.value)
+    assert all(v in note for v in at.session_state["portfolios"])
     first = takeaway(at)
 
-    at.number_input(key="mc_from_year").set_value(1986).run()
-    ok(at, "from 1986")
+    at.number_input(key="mc_from_year").set_value(int(re.search(r"\*\* to (\d{4})", note)[1])).run()
+    ok(at, "from the year it suggests")
     assert not any("different stretches" in i.value for i in at.info)
     assert takeaway(at) != first
     at.number_input(key="mc_seed").set_value(1).run()

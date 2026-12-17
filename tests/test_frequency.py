@@ -102,7 +102,7 @@ def reference(market, start, years, sched, rule, *, costs=None, tax=None, real=F
     if market._base:
         cal = [d.date() for d in market._base._daily_all.index]
     steps = [d.date() for d in market.monthly.index]
-    if market.step_day is None:  # labelled by calendar month-end: use the last trading day
+    if market.step_day is None:  # labeled by calendar month-end: use the last trading day
         steps = [max((d for d in cal if d <= s), default=s) for s in steps]
     at = market.monthly.index.get_loc(market.step_label([start])[0])
     targets = [WEIGHTS[f] / 100 for f in FUNDS]

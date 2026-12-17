@@ -49,8 +49,8 @@ def deposit_table(market, frequency: str) -> DepositTable:
     """The contribution days of every month in `market`, on any contribution day. Memoized on the market."""
     if frequency not in FREQUENCIES:
         raise ValueError(f"frequency must be one of {FREQUENCIES}, not {frequency!r}")
-    if market.is_real and market._nominal is not None:
-        return deposit_table(market._nominal, frequency)  # same days
+    if market.is_real:
+        return deposit_table(market.nominal(), frequency)  # same days
     if frequency not in market._deposits:
         days, mpos, day = span_days(market)
         S, D = len(market.monthly.index), int(day.max()) + 1

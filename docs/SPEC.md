@@ -43,7 +43,7 @@ backtest-dashboard/
 
 ## Data layer (`bt/data.py`, `bt/letf.py`)
 
-- Download daily adjusted close for: VOO, QQQ, QQQM, TQQQ, AVUV, AVDV, VYMI, plus index proxies ^GSPC and ^NDX. Cache to parquet and refresh only when stale.
+- Download daily adjusted close for: VOO, QQQ, QQQM, TQQQ, AVUV, AVDV, VYMI, plus index proxies ^GSPC and ^NDX. Cache to parquet and refresh only when stale. If a fund's newer prices can't be downloaded, its history ends with its last complete month (never filled in as flat), and the app says so.
 - **Splicing:** for any date before a fund launched, use a proxy series scaled to meet the real fund's first price. Proxies:
   - VOO → SPY → ^GSPC total return (add an assumed dividend yield if only price return is available; make this a config value)
   - QQQM → QQQ → ^NDX
@@ -91,7 +91,7 @@ backtest-dashboard/
 
 ## Withdrawals (`bt/engine.py`, `bt/rules.py`, `bt/rolling.py`)
 
-- **Plan**: contribute for A years, then withdraw for W years (either may be 0; W = 0 is the original behaviour, bit-identical). Contributions stop when withdrawals begin, and a single run or rolling window is A + W years long. A withdrawal is taken at each month-end step in place of the contribution, so there are 12 a year; the final month-end stays valuation only. With A = 0 the first withdrawal comes straight out of the lump sum on the start date.
+- **Plan**: contribute for A years, then withdraw for W years (either may be 0; W = 0 is the original behavior, bit-identical). Contributions stop when withdrawals begin, and a single run or rolling window is A + W years long. A withdrawal is taken at each month-end step in place of the contribution, so there are 12 a year; the final month-end stays valuation only. With A = 0 the first withdrawal comes straight out of the lump sum on the start date.
 - **Amounts** (rate x a year):
   - `fixed_rate` (default 4%, the "4% rule"): x of the value when withdrawals start, paid monthly, and raised by CPI on each anniversary whatever the market did.
   - `percent_of_value`: x of the value at the last anniversary, paid in 12 equal monthly parts. It runs out only if the portfolio loses nearly everything within a year (e.g. a 3x fund in 2000-01).
@@ -172,16 +172,18 @@ backtest-dashboard/
 
 ## Rolling windows (`bt/rolling.py`)
 
-- For window lengths of 20 and 30 years (configurable), run every monthly start date where full data exists.
+- For window lengths of 20 and 30 years (configurable; the app offers 10, 15, 20, 25 and 30), run every monthly start date where full data exists. Name the portfolios left out because their history is shorter than one window.
 - For each variant × rule, report the 5th, 25th, 50th, 75th and 95th percentiles of: final value, final value / total contributed, money-weighted return (IRR), max drawdown, and peak effective leverage.
 - Flag the overlap problem in the UI: show how many windows there are and how many of them include each major crash (2000–02, 2008–09, 2020, 2022).
 - Must be fast enough for interactive use: about 600 start dates × 6 variants × 5 rules in under ~30s. Vectorize or use numba if needed.
 
 ## Portfolios to preload (`config/portfolios.yaml`)
 
+- `60_40`: VOO 60, BND 40 (first, so the app opens on a mix whose rules differ)
 - `100_voo`: VOO 100
 - `100_qqq`: QQQ 100
 - `100_tqqq`: TQQQ 100
+- `upro_tmf_55_45`: UPRO 55, TMF 45
 
 Contribution defaults are placeholders: initial = 1000, monthly = 100, yearly step = 10. I'll set the real values in the UI.
 

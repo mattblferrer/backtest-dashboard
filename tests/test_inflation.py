@@ -212,7 +212,7 @@ def test_metric_labels_say_which_dollars():
         for real in (False, True):
             t = glossary.metric(key, real)
             assert t.label and t.help.endswith("."), (key, real)
-    for key in ["nominal", "real", "cpi", "start_date_dollars"]:
+    for key in ["nominal", "real", "cpi"]:
         assert key in glossary.TERMS
 
 
@@ -266,7 +266,7 @@ def test_dollar_aware_chart_and_table_labels(market_cpi):
     frames = {"none": res.frame()}
     assert charts.value_chart(frames, real=True).layout.yaxis.title.text == "Value (start-date $)"
     assert charts.value_chart(frames).layout.yaxis.title.text == "Value (nominal $)"
-    row = dict(name="None", hint="h", color="#000", **summarize(res, SCHED).iloc[0].to_dict())
+    row = dict(name="No rebalancing", hint="h", color="#000", **summarize(res, SCHED).iloc[0].to_dict())
     assert "Final value (start-date $)" in charts.results_table_html([row], ["final_value", "irr"], real=True)
     assert "Real IRR" in charts.results_table_html([row], ["final_value", "irr"], real=True)
     assert "Final value (nominal $)" in charts.results_table_html([row], ["final_value", "irr"])

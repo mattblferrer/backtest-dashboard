@@ -104,7 +104,7 @@ def starting_numbers(settings: dict, valuation: bool = False, load=load_fred) ->
 
 def history_numbers(market, settings: dict, pool: np.ndarray) -> dict[str, float]:
     """What each number was over the months in `pool`, taking each group's `reference` fund."""
-    market = _nominal(market)
+    market = market.nominal()
     out = {}
     for group, spec in settings["forecast"]["groups"].items():
         r = market.monthly[spec["reference"]].to_numpy()[pool]
@@ -117,10 +117,6 @@ def history_numbers(market, settings: dict, pool: np.ndarray) -> dict[str, float
 # ---------------------------------------------------------------------------
 # Applying them
 # ---------------------------------------------------------------------------
-def _nominal(market):
-    return market._nominal if market.is_real else market
-
-
 def _inflation(market) -> np.ndarray:
     return market.inflation.reindex(market.monthly.index).to_numpy()
 
@@ -156,7 +152,7 @@ def monthly_shift(market, funds: list[str], pool: np.ndarray, assume: Assumption
 
     market may be nominal or real: the assumptions are in actual dollars either way.
     """
-    nominal = _nominal(market)
+    nominal = market.nominal()
     returns, underlying = dict(assume.returns), dict(assume.underlying)
 
     def unleveraged(fund: str) -> float:
@@ -181,7 +177,7 @@ def monthly_shift(market, funds: list[str], pool: np.ndarray, assume: Assumption
 def assumption_table(market, funds: list[str], pool: np.ndarray, assume: Assumptions) -> pd.DataFrame:
     """Compound yearly return of each fund over `pool` (`history`) and with the assumptions (`assumed`), in
     actual dollars, plus rows for `T-bills` and `Inflation`."""
-    market = _nominal(market)
+    market = market.nominal()
     shift = monthly_shift(market, funds, pool, assume)
     with np.errstate(divide="ignore"):  # a fund that was wiped out: -100% either way
         logs = np.log1p(market.monthly[funds].to_numpy()[pool]).mean(axis=0)
@@ -265,7 +261,7 @@ def track_record(market, settings: dict) -> dict[str, pd.DataFrame]:
     """The three checks: `bonds` and `stocks` (typical miss of each forecast) and `range` (how often what
     happened fell inside the 5th-95th percentile range). `stocks` is the S&P after inflation in Shiller's data,
     whose average so far goes back to 1871; `range` is 100% VOO's chain after inflation."""
-    market = _nominal(market).for_day(None)
+    market = market.nominal().for_day(None)
     cfg = settings["forecast"]
     bonds = {}
     for group in ("bonds", "long_treasuries"):

@@ -32,7 +32,7 @@ purchasing power.
 
 Contribution timing (decision D25) is a property of the market data, not the engine: by default
 each month's step is its calendar month-end. `MarketData.for_day(N)` gives the same market with
-each month's step on the first trading day on or after day N, labelled by that date; its
+each month's step on the first trading day on or after day N, labeled by that date; its
 "monthly" returns compound the daily returns between consecutive steps. The whole step moves
 (returns, then contribution or withdrawal, then trades), so the engine runs unchanged.
 
@@ -49,19 +49,26 @@ schedule doesn't use any of it, so results are bit-identical.
 """
 from __future__ import annotations
 
+import logging
+import threading
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-
 from numpy.lib.stride_tricks import sliding_window_view
 
-from bt.data import SplicedSeries, month_end_label, monthly_inflation
+from bt.config import load_settings
+from bt.data import (SplicedSeries, build_universe, load_borrow_rate, load_cpi, load_interest, month_end_label,
+                     monthly_inflation)
 from bt.deposits import FREQUENCIES, DayLoop, Deposits, day_growth, deposit_table, span_days
+from bt.letf import align_rate
 from bt.rules import Rule, StepContext
 from bt.tax import FundTaxes, TaxPlan, TaxState
 
+log = logging.getLogger(__name__)
+
 TOL = 1e-9
+MAX_DAY_MARKETS = 6  # contribution days a market keeps built: each takes ~6 MB (11 with real dollars), 0.03 s to build
 WITHDRAW_STRATEGIES = ("fixed_rate", "percent_of_value")
 
 
@@ -273,12 +280,16 @@ def step_dates(calendar, day: int) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
 # ---------------------------------------------------------------------------
 # Market data (monthly returns for the engine, daily returns for drawdown paths)
 # ---------------------------------------------------------------------------
+_DAYS_LOCK = threading.Lock()
+
+
 @dataclass
 class MarketData:
-    # One return per month, labelled by step: the calendar month-end by default, or the actual step date
+    # One return per month, labeled by step: the calendar month-end by default, or the actual step date
     # with a contribution day (`for_day`). NaN where the fund has no full span of data.
     monthly: pd.DataFrame
-    daily: pd.DataFrame  # union trading calendar x fund; NaN before a fund starts, 0 on its missing days
+    # union trading calendar x fund; 0 on a fund's missing days, NaN before its first price and after its last one
+    daily: pd.DataFrame
     leverage: pd.Series  # fund -> leverage factor
     boundaries: dict = field(default_factory=dict)  # fund -> list[Boundary]
     inflation: pd.Series | None = None  # CPI change over each step's span, on `monthly.index`
@@ -292,8 +303,9 @@ class MarketData:
     tbill: pd.Series | None = None  # T-bill rate (annual decimal) on every trading day, for return assumptions
     _deposits: dict = field(default_factory=dict, repr=False, compare=False)  # frequency -> DepositTable
     _real: MarketData | None = field(default=None, repr=False, compare=False)
-    _nominal: MarketData | None = field(default=None, repr=False, compare=False)  # real copies: the nominal market
-    _base: MarketData | None = field(default=None, repr=False, compare=False)  # contribution day: month-end market
+    # The nominal month-end market a real copy or contribution-day market comes from (None on that market itself).
+    # A day's market isn't linked from its real copy, or the two would keep each other in memory once dropped.
+    _base: MarketData | None = field(default=None, repr=False, compare=False)
     _days: dict = field(default_factory=dict, repr=False, compare=False)  # month-end market: day N -> market
     _daily_all: pd.DataFrame | None = field(default=None, repr=False, compare=False)  # daily, unfinished month kept
     _cpi: pd.Series | None = field(default=None, repr=False, compare=False)  # CPI levels as loaded (FRED labels)
@@ -343,9 +355,13 @@ class MarketData:
                 daily_inflation=self.daily_inflation,
                 interest=self.interest,
                 tbill=self.tbill,
-                _nominal=self,
+                _base=self if self._base is None else self._base,
             )
         return self._real
+
+    def nominal(self) -> MarketData:
+        """The market a real copy was made from (this one, if it isn't a real copy)."""
+        return self._base.for_day(self.step_day) if self.is_real else self
 
     def for_mode(self, real: bool) -> MarketData:
         return self.real() if real else self
@@ -353,19 +369,26 @@ class MarketData:
     def for_day(self, day) -> MarketData:
         """This market with each month's step on `day`: "month_end" (or None) or 1-28 (decision D25).
 
-        A contribution-day market is built once from the month-end market's daily data, then reused.
-        Called on a real copy, it returns the real copy of that day's market.
+        A contribution-day market is built from the month-end market's daily data, then reused while it is among
+        the `MAX_DAY_MARKETS` used last. Called on a real copy, it returns the real copy of that day's market.
         """
         day = parse_step_day(day)
         if day == self.step_day:
             return self
-        if self.is_real:
-            return self._nominal.for_day(day).real()
-        if self.step_day is not None:
-            return self._base.for_day(day)
-        if day not in self._days:
-            self._days[day] = _step_market(self, day)
-        return self._days[day]
+        if self._base is not None:
+            return self._base.for_day(day).for_mode(self.is_real)
+        with _DAYS_LOCK:  # visitors to the public site share one market
+            built = self._days.pop(day, None) or _step_market(self, day)
+            self._days[day] = built  # last = used last
+            while len(self._days) > MAX_DAY_MARKETS:
+                del self._days[next(iter(self._days))]
+        return built
+
+    def stopped(self) -> dict[str, pd.Timestamp]:
+        """Funds whose prices end before the last step -> their last price's date. It means that newer prices
+        couldn't be downloaded: their returns end with the last step they reach."""
+        missing = self.daily.columns[self.daily.iloc[-1].isna()]
+        return {f: last for f in missing if (last := self.daily[f].last_valid_index()) is not None}
 
     def step_label(self, dates) -> pd.DatetimeIndex:
         """The step each date stands for, as a label of `monthly.index` (NaT if there is no such step).
@@ -390,15 +413,27 @@ class MarketData:
         pos = idx.searchsorted(pd.DatetimeIndex(dates), side="left")
         return pd.DatetimeIndex(idx[np.minimum(pos, len(idx) - 1)]).where(pos < len(idx))
 
-    def inflation_windows(self, starts, n_months: int) -> np.ndarray:
-        """(n_starts, n_months) CPI change over each of the n_months steps after each start."""
+    def _inflation_from(self, starts, n_months: int) -> tuple[np.ndarray, np.ndarray]:
+        """(CPI change over each step of `monthly`, position of each start in it), checking that the data
+        covers n_months steps after every start."""
         if self.inflation is None:
             raise ValueError("no inflation data loaded")
-        pos = self.monthly.index.get_indexer(self.step_label(np.atleast_1d(pd.to_datetime(starts))))
-        if (pos < 0).any() or (pos + n_months >= len(self.monthly.index)).any():
+        index = self.monthly.index
+        pos = index.get_indexer(self.step_label(np.atleast_1d(pd.to_datetime(starts))))
+        if (pos < 0).any() or (pos + n_months >= len(index)).any():
             raise ValueError("start dates outside the data range")
-        pi = self.inflation.reindex(self.monthly.index).to_numpy()
+        return self.inflation.reindex(index).to_numpy(), pos
+
+    def inflation_windows(self, starts, n_months: int) -> np.ndarray:
+        """(n_starts, n_months) CPI change over each of the n_months steps after each start."""
+        pi, pos = self._inflation_from(starts, n_months)
         return sliding_window_view(pi[1:], n_months)[pos]
+
+    def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
+        """CPI rise over the n_months steps after each start (e.g. 0.8 = prices up 80%)."""
+        pi, pos = self._inflation_from(starts, n_months)
+        growth = np.concatenate([[1.0], np.cumprod(1.0 + pi)])
+        return growth[pos + 1 + n_months] / growth[pos + 1] - 1.0
 
     def yield_table(self, funds: list[str]) -> np.ndarray | None:
         """(n_steps, n_funds) payout yields of the bond funds whose actual history is known, aligned with
@@ -416,16 +451,6 @@ class MarketData:
         return (pd.Series(self.tbill.reindex(days).to_numpy()).groupby(mpos).mean()
                 .reindex(range(len(self.monthly.index))).to_numpy())
 
-    def cumulative_inflation(self, starts, n_months: int) -> np.ndarray:
-        """CPI rise over the n_months steps after each start (e.g. 0.8 = prices up 80%)."""
-        if self.inflation is None:
-            raise ValueError("no inflation data loaded")
-        pos = self.monthly.index.get_indexer(self.step_label(np.atleast_1d(pd.to_datetime(starts))))
-        if (pos < 0).any() or (pos + n_months >= len(self.monthly.index)).any():
-            raise ValueError("start dates outside the data range")
-        growth = np.concatenate([[1.0], np.cumprod(1.0 + self.inflation.reindex(self.monthly.index).to_numpy())])
-        return growth[pos + 1 + n_months] / growth[pos + 1] - 1.0
-
     def valid_starts(self, funds: list[str], n_months: int) -> pd.DatetimeIndex:
         """Step labels from which every fund in `funds` has n_months of full data."""
         ok = self.monthly[funds].notna().all(axis=1).to_numpy()
@@ -438,16 +463,14 @@ class MarketData:
     def window(self, funds: list[str], start, n_months: int) -> np.ndarray:
         """Monthly returns (n_months, n_funds) for the n_months steps after `start` (see `step_label`)."""
         label = self.step_label([start])[0]
-        idx = self.monthly.index
-        if pd.isna(label) or label not in idx:
+        if label not in self.monthly.index:  # NaT isn't either
             raise ValueError(f"start {pd.Timestamp(start).date()} is outside the data range")
-        start = label
-        i = idx.get_loc(start)
+        i = self.monthly.index.get_loc(label)
         block = self.monthly[funds].iloc[i + 1 : i + 1 + n_months]
         if len(block) < n_months or block.isna().any().any():
             missing = block.columns[block.isna().any()].tolist()
             raise ValueError(
-                f"not enough data for {n_months} months from {start.date()} "
+                f"not enough data for {n_months} months from {label.date()} "
                 f"(have {len(block)} months; gaps in {missing or 'none'})"
             )
         return block.to_numpy()
@@ -485,9 +508,12 @@ def prepare_market(
     monthly = pd.DataFrame(monthly).sort_index()
     daily = pd.DataFrame(daily).sort_index()
 
-    # After a fund starts, a missing day means "no move" (calendar mismatch between sources).
-    started = daily.notna().cummax()
-    daily_all = daily.where(~started | daily.notna(), 0.0)  # kept whole for contribution-day markets
+    # Between a fund's first and last price, a missing day means "no move" (calendar mismatch between sources).
+    # After its last price there is no data, so a month it doesn't reach the end of doesn't count.
+    has = daily.notna()
+    covered = has.cummax() & has[::-1].cummax()[::-1]
+    daily_all = daily.where(has | ~covered, 0.0)  # kept whole for contribution-day markets
+    monthly = monthly.where(covered.groupby(month_end_label(covered.index)).last())
     daily = daily_all
     last_day = daily.index[-1]
     if last_day < (last_day + pd.offsets.BMonthEnd(0)).normalize():
@@ -497,7 +523,6 @@ def prepare_market(
     inflation, filled, interpolated = None, pd.DatetimeIndex([]), pd.DatetimeIndex([])
     if cpi is not None:
         inflation, filled, interpolated = monthly_inflation(cpi, monthly.index, inflation_fallback)
-    from bt.letf import align_rate
 
     market = MarketData(
         monthly=monthly,
@@ -520,10 +545,11 @@ def _step_market(base: MarketData, day: int) -> MarketData:
     """The month-end market `base` with each month's step on day `day` (decision D25).
 
     Step returns compound the daily returns after one step up to and including the next. A fund's
-    return for a span counts only if it had started by the previous step (as a month-end return
-    needs the previous month-end's price). Days after the last step are an unfinished span and are
-    dropped. Inflation: each calendar month's CPI change is spread evenly (geometrically) over its
-    trading days, and a span's inflation is the product of its days' rates.
+    return for a span counts only if it has data at both steps (as a month-end return needs both
+    month-ends' prices). Days after the last step are an unfinished span and are dropped.
+
+    Inflation: each calendar month's CPI change is spread evenly (geometrically) over its trading days, and a
+    span's inflation is the product of its days' rates.
     """
     daily_all = base._daily_all if base._daily_all is not None else base.daily
     funds = list(base.monthly.columns)
@@ -537,9 +563,9 @@ def _step_market(base: MarketData, day: int) -> MarketData:
     daily, span = daily_all[keep], span[keep]
 
     growth = (1.0 + daily.fillna(0.0)).groupby(span).prod().to_numpy()
-    started = daily.notna().to_numpy()[daily.index.get_indexer(steps)]  # (steps, funds): data by each step
+    covered = daily.notna().to_numpy()[daily.index.get_indexer(steps)]  # (steps, funds): has data at each step
     R = growth - 1.0
-    R[1:][~started[:-1]] = np.nan
+    R[1:][~(covered[:-1] & covered[1:])] = np.nan
     R[0] = np.nan
     monthly = pd.DataFrame(R, index=steps, columns=funds)
 
@@ -584,23 +610,18 @@ def load_market(settings: dict | None = None, refresh: bool = False, step_day=No
     the bond funds' payouts, their interest is taxed at their constant yields.
     step_day: the contribution day ("month_end" / None, or 1-28); see `MarketData.for_day`.
     """
-    import logging
-
-    from bt.config import load_settings
-    from bt.data import build_universe, load_borrow_rate, load_cpi, load_interest
-
     settings = settings or load_settings()
     universe = build_universe(settings, refresh)
     lev = {f: spec.get("leverage", 1) for f, spec in settings["funds"].items()}
     try:
         cpi = load_cpi(settings, refresh)
     except Exception as exc:  # network down and nothing cached
-        logging.getLogger(__name__).warning("CPI unavailable (%s): real-dollar mode is off", exc)
+        log.warning("CPI unavailable (%s): real-dollar mode is off", exc)
         cpi = None
     try:
         interest = load_interest(settings, refresh)
     except Exception as exc:
-        logging.getLogger(__name__).warning("bond payouts unavailable (%s): using constant yields", exc)
+        log.warning("bond payouts unavailable (%s): using constant yields", exc)
         interest = None
     return prepare_market(universe, lev, cpi, settings["inflation"]["fallback"], step_day=step_day, interest=interest,
                           tbill=load_borrow_rate(settings), tbill_fallback=settings["letf"]["borrow_rate"]["fallback"])
@@ -1180,7 +1201,7 @@ def daily_path(market: MarketData, result: RunResult, run: int = 0) -> pd.DataFr
     d = market.daily.loc[(market.daily.index > dates[0]) & (market.daily.index <= dates[-1]), result.funds]
     d = d.fillna(0.0)
     label = market.span_labels(d.index)
-    step = pd.Index(dates).get_indexer(label)  # step t covers the days labelled dates[t]
+    step = pd.Index(dates).get_indexer(label)  # step t covers the days labeled dates[t]
     first = pd.DataFrame({"value": [result.value[run, 0]], "nav": [1.0]}, index=[dates[0]])
     if result.flow_times is not None:
         if result.daily_value is None:

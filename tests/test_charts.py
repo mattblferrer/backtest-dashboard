@@ -6,7 +6,7 @@ import pytest
 from bt import charts
 from bt.engine import ContributionSchedule, daily_path, run_single
 from bt.rolling import run_rolling
-from bt.rules import Band, BuyOnly, Calendar, Hybrid, NoRebalance
+from bt.rules import Band, BuyOnly, Calendar, Hybrid, NoRebalance, make_rule, parse_rule_name
 
 SCHED = ContributionSchedule(1_000, 100, 10)
 PORTS = {"two": {"AAA": 60, "BBB": 40}, "lev": {"AAA": 50, "BBB": 30, "DDD": 20}}
@@ -16,7 +16,7 @@ ORDER = list(PORTS)
 @pytest.mark.parametrize(
     "name,label",
     [
-        ("none", "None"),
+        ("none", "No rebalancing"),
         ("calendar_yearly", "Calendar (yearly)"),
         ("band_abs0.05", "Band (±5pp)"),
         ("band_abs0.05_rel0.25", "Band (±5pp, ±25% of target)"),
@@ -29,15 +29,28 @@ def test_rule_labels(name, label):
     assert charts.rule_label(name) == label
 
 
-def test_rule_labels_match_rule_reprs():
-    for rule in [NoRebalance(), Calendar("quarterly"), Band(0.05), BuyOnly(), Hybrid(1.25)]:
-        assert charts.rule_kind(repr(rule)) in charts.RULE_KINDS
+def test_rule_names_parse_back_to_the_same_rule():
+    rules = [NoRebalance(), Calendar("quarterly"), Band(0.05), Band(None, 0.25), Band(0.05, 0.25), BuyOnly(), Hybrid(1.25)]
+    for rule in rules:
+        kind, settings = parse_rule_name(repr(rule))
+        assert kind in charts.RULE_KINDS and repr(make_rule(kind, **settings)) == repr(rule)
 
 
 def test_colors_follow_entity_not_selection():
     assert charts.rule_color("hybrid_k1.5") == charts.rule_color("hybrid_k2") == charts.SERIES[4]
     assert charts.rule_color("buy_only") == charts.SERIES[3]  # not confused with "band"
     assert charts.slot_color("b", ["a", "b"]) == charts.SERIES[1]
+
+
+def test_leverage_charts_do_not_zoom_in_on_rounding_noise():
+    idx = pd.date_range("2000-01-31", periods=4, freq="ME")
+    noise = np.array([3.0, np.nextafter(3.0, 4), np.nextafter(3.0, 2), np.nan])  # every fund is 3x
+    flat = charts.leverage_chart({"none": pd.DataFrame({"effective_leverage": noise}, idx)}, 3.0)
+    assert flat.layout.yaxis.range == pytest.approx((2.5, 3.5))
+    box = charts.peak_leverage_box(pd.DataFrame(dict(variant="v", rule="none", peak_leverage=noise)), "v")
+    assert box.layout.yaxis.range == pytest.approx((2.5, 3.5))
+    moving = charts.leverage_chart({"none": pd.DataFrame({"effective_leverage": [1.3, 1.5, 2.2, 1.9]}, idx)}, 1.3)
+    assert moving.layout.yaxis.range is None
 
 
 def test_log_ticks_are_1_2_5():
@@ -74,7 +87,7 @@ def test_all_figures_build(market):
     ]
     for f in figs:
         assert f.to_dict()["data"], f.layout.title.text
-    # one value line per rule + the contributions line, coloured by rule
+    # one value line per rule + the contributions line, colored by rule
     v = figs[0]
     assert len(v.data) == len(rules) + 1
     assert [t.line.color for t in v.data[:-1]] == [charts.rule_color(repr(r)) for r in rules]
@@ -143,7 +156,7 @@ def test_withdrawal_figures_build(market):
     res.value[0, 20:] = 0.0  # pretend one window ran out
     res.depleted_step[0] = 20
     for log in [True, False]:
-        f = charts.value_paths_chart(res, "buy_only", log=log)
+        f = charts.value_paths_chart(res.value, res.depleted, res.withdraw_start, "buy_only", log=log)
         names = [t.name for t in f.data]
         assert names[0].startswith("Lasted (") and names[1] == "Ran out (1)" and names[-1].startswith("Median")
         assert f.data[-1].line.color == charts.rule_color("buy_only")

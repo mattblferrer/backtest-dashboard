@@ -4,6 +4,7 @@ import streamlit as st
 
 from bt import charts, glossary, narrative
 from bt.config import public_mode
+from bt.letf import underlying_name
 from ui import state as S
 
 S.page_header(
@@ -16,6 +17,27 @@ S.page_header(
 T = glossary.TERMS
 PUBLIC = public_mode()  # visitors can't edit settings.yaml, so don't point them to it
 RESET = "Reset to defaults" if PUBLIC else "Reset to settings.yaml"
+
+
+def reset(keys: list[str]) -> None:
+    for key in keys:
+        st.session_state[key] = S.PERSISTED[key]
+
+
+def apply_edits(edited: pd.DataFrame, columns: dict[str, str]) -> None:
+    """Store a table's edited columns ({input prefix: column}) in the per-fund inputs they show. If anything changed,
+    start over, so the table's computed columns follow."""
+    changed = False
+    for prefix, col in columns.items():
+        for f, v in zip(edited["Fund"], edited[col]):
+            key, v = f"{prefix}::{f}", 0.0 if pd.isna(v) else float(v)
+            if v != st.session_state[key]:
+                st.session_state[key] = v
+                changed = True
+    if changed:
+        st.rerun()
+
+
 st.subheader("Leveraged and inverse ETF simulations")
 st.markdown(
     f'<p class="ep-subtitle">Before each leveraged or inverse fund existed, its history is simulated from its '
@@ -23,11 +45,10 @@ st.markdown(
     unsafe_allow_html=True,
 )
 reports = S.get_tracking(S.letf_key(), S.data_stamp())
-letf_cfg = S.SETTINGS["letf"]
 st.dataframe(
     pd.DataFrame([{
         "Fund": f, "Leverage": S.LEVERAGE[f],
-        "Index": letf_cfg[f].get("underlying_fund") or letf_cfg[f]["underlying"],
+        "Index": underlying_name(f, S.SETTINGS),
         "Expense ratio": st.session_state[f"letf_er::{f}"] / 100,
         "Borrow spread": st.session_state[f"letf_spread::{f}"] / 100,
         "Since": r.start.date(), "Tracking difference": r.tracking_difference,
@@ -76,20 +97,13 @@ st.markdown(
     f'<p class="ep-subtitle">{T["trading_costs"].help} {T["bid_ask_spread"].help}</p>',
     unsafe_allow_html=True,
 )
-cost_cfg = S.SETTINGS["costs"]
-
-
-def reset_costs() -> None:
-    for key in ["costs_on", "cost_commission"] + [f"cost_spread::{f}" for f in S.FUND_ORDER]:
-        st.session_state[key] = S.PERSISTED[key]
-
-
 c1, c2, c3 = st.columns([1, 1.4, 1], vertical_alignment="bottom")
 costs_on = c1.toggle("Charge trading costs", key="costs_on",
                      help="Off = free trading, which reproduces the results without costs exactly.")
 c2.number_input("Commission, all funds (bp per $ traded)", 0.0, 100.0, step=0.5, format="%.2f",
                 key="cost_commission", disabled=not costs_on, help=T["commission"].help)
-c3.button(RESET, on_click=reset_costs, icon=":material/restart_alt:", width="stretch")
+c3.button(RESET, on_click=reset, args=(["costs_on", "cost_commission", *(f"cost_spread::{f}" for f in S.FUND_ORDER)],),
+          key="reset_costs", icon=":material/restart_alt:", width="stretch")
 
 commission = st.session_state["cost_commission"]
 order = S.funds_by_category(S.FUND_ORDER)
@@ -109,15 +123,8 @@ edited = st.data_editor(
                                                            help="Commission plus half-spread, per dollar traded."),
     },
 )
-changed = False
-for f, v in zip(edited["Fund"], edited[spread_col]):
-    v = 0.0 if pd.isna(v) else float(v)
-    if v != st.session_state[f"cost_spread::{f}"]:
-        st.session_state[f"cost_spread::{f}"] = v
-        changed = True
-if changed:
-    st.rerun()  # rebuild the table (and its cost column) from the new values
-checked = cost_cfg.get("checked")
+apply_edits(edited, {"cost_spread": spread_col})
+checked = S.SETTINGS["costs"].get("checked")
 st.caption(
     "The same cost applies throughout, including the years filled by proxies, and on the start date's purchase. "
     + (f"Half-spreads checked against live quotes on {checked}." if checked else
@@ -128,14 +135,6 @@ st.caption(
 
 st.subheader("Taxes")
 st.markdown(f'<p class="ep-subtitle">{T["account"].help}</p>', unsafe_allow_html=True)
-
-
-def reset_taxes() -> None:
-    for key in ["tax_dividend", "tax_gains", "tax_ordinary", "tax_interest_history"] + [
-            f"{k}::{f}" for k in ("div_yield", "ord_share") for f in S.FUND_ORDER]:
-        st.session_state[key] = S.PERSISTED[key]
-
-
 c1, c2, c3 = st.columns(3)
 c1.number_input("Dividend tax rate (%)", 0.0, 60.0, step=0.5, format="%.2f", key="tax_dividend",
                 help="Tax on qualified dividends, paid each month.")
@@ -148,8 +147,9 @@ history_funds = S.SETTINGS["tax"]["interest_history"]
 c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
 c1.toggle(f"Use the interest bond funds actually paid ({', '.join(history_funds)})", key="tax_interest_history",
           help=T["interest_history"].help)
-c2.button(RESET, on_click=reset_taxes, key="reset_taxes", icon=":material/restart_alt:",
-          width="stretch")
+tax_inputs = ["tax_dividend", "tax_gains", "tax_ordinary", "tax_interest_history",
+              *(f"{k}::{f}" for k in ("div_yield", "ord_share") for f in S.FUND_ORDER)]
+c2.button(RESET, on_click=reset, args=(tax_inputs,), key="reset_taxes", icon=":material/restart_alt:", width="stretch")
 yield_col, ord_col, drag_col = "Dividend yield (%)", "Taxed as ordinary income (%)", "Tax on payouts a year"
 rate_mix = S.TaxPlan(st.session_state["tax_dividend"] / 100, ordinary_rate=st.session_state["tax_ordinary"] / 100)
 tax_table = pd.DataFrame([{
@@ -171,15 +171,7 @@ edited = st.data_editor(
                                                      "every year, at the yield in this table."),
     },
 )
-changed = False
-for prefix, col in [("div_yield", yield_col), ("ord_share", ord_col)]:
-    for f, v in zip(edited["Fund"], edited[col]):
-        v = 0.0 if pd.isna(v) else float(v)
-        if v != st.session_state[f"{prefix}::{f}"]:
-            st.session_state[f"{prefix}::{f}"] = v
-            changed = True
-if changed:
-    st.rerun()
+apply_edits(edited, {"div_yield": yield_col, "ord_share": ord_col})
 st.caption(
     ("These apply now: **Account** in Your plan is Taxable. " if S.taxable() else
      "These aren't used now, because **Account** in Your plan is Tax-deferred. ")
@@ -211,20 +203,18 @@ seg = pd.DataFrame(
     columns=["Source", "From", "To", "Type"],
 )
 st.dataframe(seg, width="stretch", hide_index=True)
-notes = [f"`{k}` adds an assumed {v['dividend_yield']:.1%} a year of dividends"
-         for k, v in S.SETTINGS["sources"].items()
-         if v["type"] == "yahoo_index" and k in [x[0] for x in s.segments]]
-used = [x[0] for x in s.segments]
-for k in used:
+notes = []
+for k in [x[0] for x in s.segments]:
     src = S.SETTINGS["sources"][k]
-    if src["type"] == "blend":
+    if src["type"] == "yahoo_index":
+        notes.append(f"`{k}` adds an assumed {src['dividend_yield']:.1%} a year of dividends")
+    elif src["type"] == "blend":
         notes.append(f"`{k}` mixes " + " and ".join(f"{w:.0%} {f}" for f, w in src["parts"].items())
                      + ", rebalanced daily")
     elif src["type"] == "fama_french" and "columns" in src:
         notes.append(f"`{k}` is the Ken French market return (excess return plus the T-bill rate)")
     elif src["type"] == "letf":
-        notes.append(f"`{k}` is simulated from {letf_cfg[src['fund']].get('underlying_fund') or letf_cfg[src['fund']]['underlying']} "
-                     "(see the table above)")
+        notes.append(f"`{k}` is simulated from {underlying_name(src['fund'], S.SETTINGS)} (see the table above)")
 if notes:
     st.caption("Proxies: " + "; ".join(notes) + ".")
 

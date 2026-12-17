@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import argparse
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
+from bt.config import load_portfolios, load_settings
 from bt.deposits import FREQUENCIES
 from bt.engine import (
     ContributionSchedule,
@@ -46,22 +48,20 @@ from bt.engine import (
     cost_vector,
     fund_taxes,
     intramonth_growth,
+    load_market,
     normalize_targets,
     run_deposits,
     simulate,
     step_inflation,
 )
-from bt.glossary import METRICS as GLOSSARY_METRICS
 from bt.metrics import summarize
 from bt.rules import Rule, make_rule
 from bt.tax import FundTaxes, TaxPlan, tax_plan
 
 PERCENTILES = (5, 25, 50, 75, 95)
 METRICS = ["final_value", "multiple", "irr", "max_drawdown", "peak_leverage"]
-WITHDRAW_METRICS = ["success", "years_lasted", "retire_value", "lowest_value", "total_withdrawn"]
 TAX_METRICS = ["final_after_tax", "multiple_after_tax", "irr_after_tax", "taxes_paid", "final_tax", "tax_drag"]
 SHARE_METRICS = {"success"}  # 0/1 per window: tables show the share of windows, not percentiles
-METRIC_LABELS = {key: term.label for key, term in GLOSSARY_METRICS.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +133,22 @@ class RollingTimings:
     runs: int = 0
     batches: int = 0
 
-    def total(self) -> float:
-        return self.windows + self.simulate + self.metrics + self.drawdown
+
+def growth_lookup(market: MarketData, portfolios: dict[str, dict[str, float]], schedule: ContributionSchedule,
+                  n_months: int, tax: TaxPlan | None, daily_drawdown: bool) -> Callable[[list[str]], np.ndarray | None]:
+    """funds -> their growth within each month (`intramonth_growth`), computed once for every portfolio's funds.
+
+    Gives None when nothing needs it: no daily drawdown, and no contributions inside the month.
+    """
+    spreads = schedule.spreads(n_months)
+    if not daily_drawdown and not spreads:
+        return lambda funds: None
+    all_funds = sorted({f for w in portfolios.values() for f in w})
+    drag = None
+    if tax is not None and not spreads:  # the engine applies the drag itself when it walks through the days
+        drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
+    growth = intramonth_growth(market, all_funds, drag)
+    return lambda funds: growth[:, :, [all_funds.index(f) for f in funds]]
 
 
 def run_rolling(
@@ -158,11 +172,7 @@ def run_rolling(
     market = market.for_mode(real)
     n = int(window_years * 12)
     timings = timings if timings is not None else RollingTimings()
-    all_funds = sorted({f for w in portfolios.values() for f in w})
-    drag, spreads = None, schedule.spreads(n)
-    if tax is not None and not spreads:  # the engine applies the drag itself when it walks through the days
-        drag = tax.for_funds(all_funds, market.yield_table(all_funds) if tax.interest_history else None).drag
-    G_all = intramonth_growth(market, all_funds, drag) if daily_drawdown or spreads else None
+    growth = growth_lookup(market, portfolios, schedule, n, tax, daily_drawdown)
     frames = []
     for variant, weights in portfolios.items():
         t0 = time.perf_counter()
@@ -175,32 +185,30 @@ def run_rolling(
         rate = cost_vector(costs, funds)
         infl = step_inflation(market, schedule, starts, n, tax)
         ftax = fund_taxes(tax, market, funds, starts, n)
-        G = None if G_all is None else G_all[:, :, [all_funds.index(f) for f in funds]]
+        G = growth(funds)
         deposits = run_deposits(market, funds, schedule, n, pos, G)
-        ends = market.monthly.index[pos + n]
-        single_fund = len(funds) == 1  # every rule gives identical results: simulate once
         first_df = None
         for rule in rules:
-            if single_fund and first_df is not None:
+            if len(funds) == 1 and first_df is not None:  # every rule gives the same result
                 df = first_df.copy()
                 df["rule"] = repr(rule)
-                frames.append(df)
-                timings.runs += len(starts)
-                continue
-            df, res = run_batch(R, targets, schedule, rule, lev, G if daily_drawdown else None, pos, timings, funds=funds, costs=rate,
-                                inflation=infl, real=market.is_real, tax=ftax, deposits=deposits)
-            df.insert(0, "start", starts)
-            df.insert(0, "variant", variant)
-            df.insert(1, "rule", repr(rule))
-            df.insert(3, "end", ends)
-            if res.withdraws:
-                dep = res.depleted_step
-                df["depleted_at"] = pd.DatetimeIndex(
-                    np.where(dep >= 0, market.monthly.index[pos + np.maximum(dep, 0)], pd.NaT))
-            if market.is_real:
-                df["inflation"] = market.cumulative_inflation(starts, n)
+                timings.runs += len(df)
+            else:
+                df, res = run_batch(R, targets, schedule, rule, lev, G if daily_drawdown else None, pos, timings,
+                                    funds=funds, costs=rate, inflation=infl, real=market.is_real, tax=ftax,
+                                    deposits=deposits)
+                df.insert(0, "variant", variant)
+                df.insert(1, "rule", repr(rule))
+                df.insert(2, "start", starts)
+                df.insert(3, "end", market.monthly.index[pos + n])
+                if res.withdraws:
+                    dep = res.depleted_step
+                    df["depleted_at"] = pd.DatetimeIndex(
+                        np.where(dep >= 0, market.monthly.index[pos + np.maximum(dep, 0)], pd.NaT))
+                if market.is_real:
+                    df["inflation"] = market.cumulative_inflation(starts, n)
+                first_df = df
             frames.append(df)
-            first_df = df
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
@@ -366,22 +374,24 @@ def crash_overlap(
     window_years: int,
     crashes: dict[str, dict],
 ) -> pd.DataFrame:
-    """Per variant: window count, date range, ~independent windows, and how many windows touch each crash."""
+    """Per variant: window count, date range, ~independent windows, and how many windows touch each crash.
+
+    A portfolio with too little history for one window gets zeros and no dates.
+    """
     n = int(window_years * 12)
     rows = {}
     for variant, weights in portfolios.items():
         starts = market.valid_starts(list(weights), n)
-        row = {"windows": len(starts)}
-        if len(starts):
-            ends = market.monthly.index[market.monthly.index.get_indexer(starts) + n]
-            row["first_start"] = starts[0].date()
-            row["last_start"] = starts[-1].date()
-            span_months = (len(starts) - 1) + n
-            row["independent_windows"] = span_months // n
-            for label, c in crashes.items():
-                cs, ce = pd.Timestamp(c["start"]), pd.Timestamp(c["end"])
-                row[label] = int(((starts < ce) & (ends > cs)).sum())
-        rows[variant] = row
+        ends = market.monthly.index[market.monthly.index.get_indexer(starts) + n]
+        any_window = len(starts) > 0
+        rows[variant] = {
+            "windows": len(starts),
+            "first_start": starts[0].date() if any_window else None,
+            "last_start": starts[-1].date() if any_window else None,
+            "independent_windows": (len(starts) - 1 + n) // n if any_window else 0,
+            **{label: int(((starts < pd.Timestamp(c["end"])) & (ends > pd.Timestamp(c["start"]))).sum())
+               for label, c in crashes.items()},
+        }
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
@@ -415,17 +425,19 @@ def _main() -> None:
                     help="contribution day: month_end (default) or 1-28 (first trading day on or after it)")
     ap.add_argument("--frequency", choices=FREQUENCIES, help="how often contributions arrive (default from settings)")
     args = ap.parse_args()
-    if args.withdraw:
-        _withdraw_report(args)
-        return
-    if not args.bench:
+    if not args.withdraw and not args.bench:
         ap.print_help()
         return
 
-    from bt.config import load_portfolios, load_settings
-    from bt.engine import load_market
-
     settings = load_settings()
+    costs = None if args.no_costs else cost_rates(settings)
+    tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 50)
+    (_withdraw_report if args.withdraw else _bench)(args, settings, costs, tax)
+
+
+def _bench(args, settings: dict, costs: dict[str, float] | None, tax: TaxPlan | None) -> None:
     t0 = time.perf_counter()
     market = load_market(settings)
     t_load = time.perf_counter() - t0
@@ -437,16 +449,12 @@ def _main() -> None:
     d = settings["defaults"]
     freq = args.frequency or d["contribution_frequency"]
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], frequency=freq)
-    costs = None if args.no_costs else cost_rates(settings)
-    tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
     print(f"data load (cache): {t_load:.2f}s; {len(portfolios)} variants x {len(rules)} rules; "
           f"{'real (start-date) dollars' if args.real else 'nominal dollars'}; "
           f"{'no trading costs' if costs is None else 'trading costs from settings.yaml'}; "
           f"{'taxable' if tax else 'tax-deferred'} account; "
           f"{freq} contributions, {_day_words(market.step_day)}" + (f" (built in {t_day:.2f}s)" if market.step_day else ""))
 
-    pd.set_option("display.width", 250)
-    pd.set_option("display.max_columns", 50)
     for years in d["window_years"]:
         tm = RollingTimings()
         t0 = time.perf_counter()
@@ -466,11 +474,7 @@ def _main() -> None:
         print(tab.round(3).to_string())
 
 
-def _withdraw_report(args) -> None:
-    from bt.config import load_portfolios, load_settings
-    from bt.engine import load_market
-
-    settings = load_settings()
+def _withdraw_report(args, settings: dict, costs: dict[str, float] | None, tax: TaxPlan | None) -> None:
     d, w = settings["defaults"], settings["defaults"]["withdraw"]
     market = load_market(settings).for_day(args.day)
     sched = ContributionSchedule(d["initial"], d["monthly"], d["yearly_step"], withdraw_years=w["years"],
@@ -478,9 +482,7 @@ def _withdraw_report(args) -> None:
                                  withdraw_rate=w["rate"] if args.rate is None else args.rate,
                                  frequency=args.frequency or d["contribution_frequency"])
     years = int(w["accumulate_years"]) + int(w["years"])
-    costs = None if args.no_costs else cost_rates(settings)
     t0 = time.perf_counter()
-    tax = tax_plan(settings, account="taxable" if args.taxable else "tax_deferred")
     res = run_rolling(market, load_portfolios(), default_rules(settings), years, sched, real=args.real, costs=costs,
                       tax=tax)
     print(f"{w['accumulate_years']} years contributing, then {sched.withdraw_years} years withdrawing "
@@ -488,7 +490,6 @@ def _withdraw_report(args) -> None:
           f"{'real' if args.real else 'nominal'} dollars; {'taxable' if tax else 'tax-deferred'} account; "
           f"{_day_words(market.step_day)}; "
           f"{time.perf_counter() - t0:.2f}s")
-    pd.set_option("display.width", 250)
     tab = withdrawal_table(res)
     print(tab.round({c: 3 for c in tab.select_dtypes("number")}).to_string())
 

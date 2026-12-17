@@ -1,4 +1,4 @@
-# All modelling assumptions live here. Change them here, not in code.
+# All modeling assumptions live here. Change them here, not in code.
 # Rates and yields are annual decimals (0.03 = 3%).
 
 # ---------------------------------------------------------------------------
@@ -318,6 +318,7 @@ forecast:
 cache:
   dir: data/cache
   max_age_hours: 24
+  retry_minutes: 10         # after a failed download, how long the older copy is used before trying again
 
 # ---------------------------------------------------------------------------
 # Public site (decisions D43-D47). Used only when the environment variable BT_PUBLIC is 1.
@@ -346,8 +347,8 @@ defaults:
   initial: 1000
   monthly: 100
   yearly_step: 10
-  window_years: [20, 30]
-  percentiles: [5, 25, 50, 75, 95]
+  window_years: [20, 30]                      # what the command-line tools run; the first is the app's starting choice
+  window_choices: [10, 15, 20, 25, 30]        # what the app offers
   # Contribution day (decision D25): month_end, or a day of the month 1-28. With day N, each
   # month's step (returns -> contribution or withdrawal -> trades) is the first trading day on
   # or after day N; still 12 steps a year. The What if page compares `compare_days` with the plan's own day.

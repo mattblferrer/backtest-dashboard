@@ -42,7 +42,7 @@ def test_single_run_unlevered_skips_leverage_and_names_drawdown_range():
     }
     text = narrative.single_run("mix", START, END, sums, target_leverage=1.0)
     assert "leverage" not in text
-    assert "Worst drops ranged from 50% (Calendar (yearly)) to 55% (None)." in text
+    assert "Worst drops ranged from 50% (Calendar (yearly)) to 55% (No rebalancing)." in text
 
 
 def test_single_run_identical_results_reads_as_one():
@@ -68,6 +68,36 @@ def test_rolling_names_best_median_and_best_bad_case():
     )
 
 
+def test_rolling_with_one_combination_does_not_compare_it_with_itself():
+    starts = pd.date_range("1990-01-31", periods=101, freq="ME")
+    df = pd.DataFrame(dict(variant="a", rule=charts.ANY_RULE, start=starts, multiple=np.linspace(1.0, 3.0, 101)))
+    assert narrative.rolling(df, 20) == (
+        "Across 101 start months, a had a median 20-year outcome of 2.00× what you put in. "
+        "The worst 5% of windows ended at 1.10× or less.")
+
+
+def test_rolling_names_each_combination_once_when_two_are_equal():
+    starts = pd.date_range("1990-01-31", periods=101, freq="ME")
+    df = pd.concat(pd.DataFrame(dict(variant=v, rule="none", start=starts, multiple=np.linspace(1.0, 3.0, 101)))
+                   for v in ("a", "b"))
+    assert "weakest" not in narrative.rolling(df, 20)
+
+
+@pytest.mark.parametrize("counts,text", [([19, 19], "19"), ([2, 4], "2–4"), ([254.0, 1947.0], "254–1,947")])
+def test_count_range(counts, text):
+    assert narrative.count_range(pd.Series(counts)) == text
+
+
+def test_independent_stretches():
+    assert narrative.independent_stretches(pd.Series([1, 1])) == "1 independent stretch of history"
+    assert narrative.independent_stretches(pd.Series([1, 3])) == "1–3 independent stretches of history"
+
+
+def test_price_changes_that_include_falls():
+    assert narrative._price_range(0.37, 2.45) == "consumer prices rose between 37% and 245%"
+    assert narrative._price_range(-0.26, 0.45) == "consumer prices changed by −26% to +45%"
+
+
 def test_leverage_takeaway():
     idx = pd.date_range("2000-01-31", periods=4, freq="ME")
     frames = {
@@ -75,8 +105,32 @@ def test_leverage_takeaway():
         "calendar_yearly": pd.DataFrame({"effective_leverage": [1.3, 1.5, 1.3, 1.4], "w_TQQQ": [0.15, 0.25, 0.15, 0.2]}, idx),
     }
     text = narrative.leverage("mix", 1.30, frames, "TQQQ", 0.15)
-    assert "Buy-only let it reach 2.20×, with TQQQ peaking at 60% of the portfolio against a 15% target." in text
-    assert "Calendar (yearly) kept it at or below 1.50×." in text
+    assert ("In this run it peaked at 2.20× with Buy-only, where TQQQ grew to as much as 60% of the portfolio "
+            "against a 15% target.") in text
+    assert "With Calendar (yearly) it never went above 1.50×." in text
+
+
+def test_leverage_takeaway_names_a_rule_once():
+    idx = pd.date_range("2000-01-31", periods=2, freq="ME")
+    same = pd.DataFrame({"effective_leverage": [1.3, 1.8], "w_TQQQ": [0.15, 0.4]}, idx)
+    text = narrative.leverage("mix", 1.30, {"none": same, "buy_only": same}, "TQQQ", 0.15)
+    assert "peaked at 1.80× with No rebalancing" in text and "never went above" not in text
+
+
+def test_leverage_takeaway_when_every_fund_has_the_same_leverage():
+    idx = pd.date_range("2000-01-31", periods=2, freq="ME")
+    frames = {r: pd.DataFrame({"effective_leverage": [3.0, 3.0], "w_UPRO": [0.55, w]}, idx)
+              for r, w in {"calendar_yearly": 0.6, "none": 0.77}.items()}
+    text = narrative.leverage("mix", 3.0, frames, "UPRO", 0.55)
+    assert ("it never rose above that, but the mix still drifted: UPRO grew to as much as 77% of the portfolio with "
+            "No rebalancing, against a 55% target.") in text
+
+
+def test_leverage_takeaway_for_a_single_fund():
+    idx = pd.date_range("2000-01-31", periods=2, freq="ME")
+    frames = {charts.ANY_RULE: pd.DataFrame({"effective_leverage": [3.0, 3.0], "w_TQQQ": [1.0, 1.0]}, idx)}
+    text = narrative.leverage("tqqq", 3.0, frames, "TQQQ", 1.0)
+    assert text.startswith("tqqq holds only TQQQ, so its effective leverage stays at 3.00× under every rule.")
 
 
 @pytest.mark.parametrize("td,fragment", [(0.001, "close enough"), (0.012, "Adjust TQQQ's borrow spread")])
@@ -163,7 +217,7 @@ def test_single_run_withdrawals_some_rules_ran_out():
         "calendar_yearly": with_withdrawals(summary(500_000, -0.5, 1.0), True, 30.0, 1.6e6, 90_000),
     }
     text = narrative.single_run("mix", START, END, sums, withdraw=PLAN)
-    assert "It ran out under None and Buy-only (first in Jun 2008) but lasted under Calendar (yearly)." in text
+    assert "It ran out under No rebalancing and Buy-only (first in Jun 2008) but lasted under Calendar (yearly)." in text
     assert "Payouts ranged from $1.10M to $1.60M." in text
 
 
@@ -189,7 +243,7 @@ def wd_rows():
 
 def test_withdrawals_takeaway():
     text = narrative.withdrawals(wd_rows(), PLAN)
-    assert text.startswith(f"Withdrawing {PLAN}, mix with None lasted most often, in 100% of its 10 start months; "
+    assert text.startswith(f"Withdrawing {PLAN}, mix with No rebalancing lasted most often, in 100% of its 10 start months; "
                            "voo lasted in 70% of its 10 start months.")
     assert "The quickest failure started in Jan 1930: voo ran out after 10.0 years of withdrawals." in text
 
@@ -198,13 +252,13 @@ def test_withdrawals_takeaway_when_nothing_ran_out():
     df = wd_rows()
     df = df[df["variant"] == "mix"].assign(success=1.0, final_value=lambda d: 1e6 + d.index)
     text = narrative.withdrawals(df[df["rule"] == "none"], PLAN)
-    assert "mix with None lasted in 100% of its 10 start months." in text
+    assert "mix with No rebalancing lasted in 100% of its 10 start months." in text
     assert "No window ran out; the lowest ending value was" in text
 
 
 def test_rolling_takeaway_leads_with_success_when_withdrawing():
     text = narrative.rolling(wd_rows(), 30)
-    assert text.startswith("With withdrawals, mix with None lasted most often (100% of windows) and voo least "
+    assert text.startswith("With withdrawals, mix with No rebalancing lasted most often (100% of windows) and voo least "
                            "often (70%).")
     assert "what you put in left at the end, after withdrawals." in text
     assert "With withdrawals" not in narrative.rolling(wd_rows().drop(columns="success"), 30)
@@ -231,7 +285,7 @@ def test_tax_note_compares_selling_rules_with_buy_only():
         "none": _taxed(1_200.0, 0.0, 13_000.0, 200_000.0, 0.0035),
     })
     assert "Calendar (monthly) triggered the most tax on sales, $9,000, and paid $10,000" in text
-    assert "Buy-only and None paid tax only on dividends and interest." in text
+    assert "Buy-only and No rebalancing paid tax only on dividends and interest." in text
     assert "Buy-only ended highest, at $205,000; taxes cost 0.31% to 0.62% a year of IRR" in text
 
 
@@ -281,7 +335,7 @@ def test_montecarlo_takeaway_several_combinations():
     df = _mc({("a", "buy_only"): (0.5, 5.5), ("a", "none"): (1.5, 2.5), ("b", charts.ANY_RULE): (0.2, 2.0)})
     text = narrative.montecarlo(df, outcome_table(df, 250.0), 20, 250.0)
     assert text == ("Across 200 resampled 20-year paths, a with Buy-only had the best median outcome: 3.00× what you "
-                    "put in. a with None held up best when things went badly: one path in 20 ended below 1.55×, "
+                    "put in. a with No rebalancing held up best when things went badly: one path in 20 ended below 1.55×, "
                     "against 0.29× for b. a with Buy-only reached $250 most often, in 60% of paths; b least often, "
                     "in 0%.")
 
@@ -304,12 +358,12 @@ def test_montecarlo_takeaway_with_withdrawals_and_taxes():
     df["multiple_after_tax"] = np.where(df["path"] >= 20, df["multiple"] * 0.9, 0.0)
     df["final_after_tax"], df["tax_drag"] = df["multiple_after_tax"] * 100, np.where(df["variant"] == "a", 0.01, 0.02)
     text = narrative.montecarlo(df, outcome_table(df, 1_000.0), 30, 1_000.0)
-    assert text.startswith("With withdrawals, a with None lasted most often (90% of paths) and b with None least often "
-                           "(50%). Across 200 resampled 30-year paths, a with None had the best median outcome: 2.25× "
+    assert text.startswith("With withdrawals, a with No rebalancing lasted most often (90% of paths) and b with No rebalancing least often "
+                           "(50%). Across 200 resampled 30-year paths, a with No rebalancing had the best median outcome: 2.25× "
                            "what you put in, after withdrawals and taxes.")
     assert "held up best" not in text  # both bad cases ran out: 0.00× says nothing
     assert "Every combination reached $1,000 in 0% of paths." in text
-    assert "Taxes cost b with None the most (a median 2.00% a year of IRR)" in text
+    assert "Taxes cost b with No rebalancing the most (a median 2.00% a year of IRR)" in text
     lasted = df.assign(success=1.0)
     assert narrative.montecarlo(lasted, outcome_table(lasted, 0), 30, 0).startswith(
         "With withdrawals, the money lasted in every path.")

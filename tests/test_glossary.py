@@ -20,7 +20,7 @@ def test_terms_have_help():
 @pytest.mark.parametrize(
     "rule,fragment",
     [
-        (NoRebalance(), "Never rebalance"),
+        (NoRebalance(), "drifts with the market"),
         (Calendar("quarterly"), "every quarter"),
         (Calendar("yearly"), "anniversary"),
         (Band(0.05), "±5 points"),
@@ -73,7 +73,7 @@ def test_withdrawal_terms_and_labels():
 
 
 def test_montecarlo_terms_and_labels():
-    for key in ["resampled_path", "block_length", "history_from", "fan_chart", "target_value", "seed"]:
+    for key in ["block_length", "history_from", "fan_chart", "target_value", "seed"]:
         assert key in glossary.TERMS
     for key in ["reach_target", "end_below"]:
         assert key in glossary.METRICS and key in charts.FORMATTERS

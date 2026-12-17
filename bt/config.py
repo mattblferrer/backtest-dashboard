@@ -1,4 +1,4 @@
-"""Load YAML config. All modelling assumptions live in config/, not in code."""
+"""Load YAML config. All modeling assumptions live in config/, not in code."""
 from __future__ import annotations
 
 import os

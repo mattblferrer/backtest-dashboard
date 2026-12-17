@@ -15,6 +15,7 @@ from plotly.subplots import make_subplots
 
 from bt.data import SplicedSeries
 from bt.glossary import RULE_NAMES, dollars, metric
+from bt.rules import parse_rule_name
 
 # Categorical palette ("Engineering paper"), fixed order. Every color has at least 3:1
 # contrast on both the paper surface (#F6F9F9) and the blueprint dark surface (#10242C),
@@ -32,48 +33,35 @@ GRID = "rgba(46,134,171,0.20)"  # drafting-blue gridlines
 AXIS = "rgba(46,134,171,0.50)"
 
 RULE_KINDS = ["none", "calendar", "band", "buy_only", "hybrid"]
-RULE_LABELS = RULE_NAMES
+ANY_RULE = "any rule"  # label for single-fund variants, where every rule gives the same result
 SYMBOLS = ["circle", "square", "diamond", "triangle-up", "x", "star", "hexagon", "cross"]
 
 
-ANY_RULE = "any rule"  # label for single-fund variants, where every rule gives the same result
-
-
-def rule_kind(rule_name: str) -> str:
-    for kind in ["buy_only", "calendar", "band", "hybrid", "none"]:
-        if rule_name.startswith(kind):
-            return kind
-    return "none"
-
-
 def rule_label(rule_name: str) -> str:
-    """Readable rule name: calendar_yearly -> Calendar (yearly), band_abs0.05 -> Band (±5pp), hybrid_k1.5 -> Hybrid (k=1.5)."""
+    """Readable rule name: calendar_yearly -> Calendar (yearly), band_abs0.05 -> Band (±5pp),
+    hybrid_k1.5 -> Hybrid (k=1.5)."""
     if rule_name == ANY_RULE:
         return "Any rule (single fund)"
-    kind = rule_kind(rule_name)
-    base = RULE_LABELS[kind]
-    rest = rule_name[len(kind):].lstrip("_")
-    if not rest:
-        return base
-    if kind == "calendar":
-        return f"{base} ({rest})"
-    if kind == "hybrid":
-        return f"{base} (k={rest.removeprefix('k')})"
-    if kind == "band":
-        parts = []
-        for p in rest.split("_"):
-            if p.startswith("abs"):
-                parts.append(f"±{float(p[3:]) * 100:g}pp")
-            elif p.startswith("rel"):
-                parts.append(f"±{float(p[3:]) * 100:g}% of target")
-        return f"{base} ({', '.join(parts)})"
-    return f"{base} ({rest})"
+    kind, settings = parse_rule_name(rule_name)
+    words = {
+        "freq": lambda x: x,
+        "k": lambda x: f"k={x:g}",
+        "abs_band": lambda x: f"±{x * 100:g}pp",
+        "rel_band": lambda x: f"±{x * 100:g}% of target",
+    }
+    details = ", ".join(words[key](x) for key, x in settings.items() if x is not None)
+    return RULE_NAMES[kind] + (f" ({details})" if details else "")
+
+
+def rule_index(pairs) -> pd.MultiIndex:
+    """Row labels for tables with one row per (portfolio, rule name)."""
+    return pd.MultiIndex.from_tuples([(v, rule_label(r)) for v, r in pairs], names=["Portfolio", "Rule"])
 
 
 def rule_color(rule_name: str) -> str:
     if rule_name == ANY_RULE:
         return NEUTRAL
-    return SERIES[RULE_KINDS.index(rule_kind(rule_name))]
+    return SERIES[RULE_KINDS.index(parse_rule_name(rule_name)[0])]
 
 
 def slot_color(name: str, order: list[str]) -> str:
@@ -154,6 +142,13 @@ def _line(x, y, name, color, *, dash=None, width=2, hover="%{y:,.0f}", **kw) -> 
     )
 
 
+def _mark(fig: go.Figure, x, text: str) -> None:
+    """A dotted vertical line at `x`, labeled at the top."""
+    fig.add_vline(x=x, line=dict(color=NEUTRAL, width=1, dash="dot"))
+    fig.add_annotation(x=x, y=1, yref="paper", text=text, showarrow=False, xanchor="left", yanchor="top",
+                       font=dict(size=11))
+
+
 # ---------------------------------------------------------------------------
 # Single run
 # ---------------------------------------------------------------------------
@@ -172,9 +167,7 @@ def value_chart(frames: dict[str, pd.DataFrame], log: bool = False, real: bool =
     fig.add_trace(_line(first.index, first["contributed"], "Contributed", NEUTRAL, dash="dash", hover="$%{y:,.0f}"))
     _layout(fig, "Portfolio value, inflation-adjusted" if real else "Portfolio value", f"Value ({dollars(real)})")
     if withdraw_start is not None and withdraw_start > first.index[0]:
-        fig.add_vline(x=withdraw_start, line=dict(color=NEUTRAL, width=1, dash="dot"))
-        fig.add_annotation(x=withdraw_start, y=1, yref="paper", text="withdrawals begin", showarrow=False,
-                           xanchor="left", yanchor="top", font=dict(size=11))
+        _mark(fig, withdraw_start, "withdrawals begin")
     if log:
         _set_log_axis(fig, [f["value"] for f in frames.values()] + [first["contributed"]], _money_tick)
     else:
@@ -208,6 +201,15 @@ def weights_area(frame: pd.DataFrame, funds: list[str], fund_order: list[str], r
     return fig
 
 
+def _leverage_axis(fig: go.Figure, values) -> None:
+    """Y axis for leverage multiples. When leverage never moves (every fund has the same), the axis gets a fixed
+    range, because an automatic one zooms in on rounding differences in the last digit."""
+    fig.update_yaxes(ticksuffix="×")
+    lo, hi = float(np.nanmin(values)), float(np.nanmax(values))
+    if hi - lo < 0.01:
+        fig.update_yaxes(range=[lo - 0.5, hi + 0.5])
+
+
 def leverage_chart(frames: dict[str, pd.DataFrame], target: float, gross_target: float | None = None) -> go.Figure:
     """Net effective leverage per rule. With `gross_target` (portfolios holding an inverse fund),
     gross exposure is drawn too, dotted, on the same axis."""
@@ -227,7 +229,8 @@ def leverage_chart(frames: dict[str, pd.DataFrame], target: float, gross_target:
         title = "Net leverage (solid) and gross exposure (dotted)"
         fig.add_hline(y=0, line=dict(color=AXIS, width=1))
     _layout(fig, title, "Leverage", height=380)
-    fig.update_yaxes(ticksuffix="×")
+    columns = ["effective_leverage"] + (["gross_leverage"] if gross_target is not None else [])
+    _leverage_axis(fig, np.concatenate([f[columns].to_numpy(dtype=float).ravel() for f in frames.values()]))
     return fig
 
 
@@ -289,10 +292,12 @@ def median_vs_p5_scatter(
                 text=sub["variant"], textposition="top center", textfont=dict(size=11),
                 marker=dict(
                     size=12, color=rule_color(rule), line=dict(width=0),
-                    symbol=[SYMBOLS[variant_order.index(v) % len(SYMBOLS)] if v in variant_order else "circle" for v in sub["variant"]],
+                    symbol=[SYMBOLS[variant_order.index(v) % len(SYMBOLS)] if v in variant_order else "circle"
+                            for v in sub["variant"]],
                 ),
                 customdata=sub[["variant"]],
-                hovertemplate="%{customdata[0]}<br>median %{x:.2f}×<br>5th pct %{y:.2f}×<extra>" + rule_label(rule) + "</extra>",
+                hovertemplate="%{customdata[0]}<br>median %{x:.2f}×<br>5th pct %{y:.2f}×"
+                              f"<extra>{rule_label(rule)}</extra>",
             )
         )
     # second legend: which symbol is which portfolio
@@ -306,10 +311,11 @@ def median_vs_p5_scatter(
     _layout(fig, title + (", inflation-adjusted" if real else ""), f"5th percentile ({ratio})",
             height=500, unified=False)
     fig.update_layout(
-        legend=dict(title=dict(text="Colour = rule")),
+        legend=dict(title=dict(text="Color = rule")),
         legend2=dict(title=dict(text="Symbol = portfolio"), orientation="v", x=1.01, xanchor="left", y=0, yanchor="bottom"),
         margin=dict(r=140),
     )
+
     def padded(lo, hi, frac=0.08):
         span = (hi - lo) or abs(hi) or 1.0
         return [lo - span * frac, hi + span * frac * 1.6]  # extra headroom for the labels above points
@@ -336,7 +342,7 @@ def peak_leverage_box(results: pd.DataFrame, variant: str, metric_key: str = "pe
     _layout(fig, f"Peak {what} across rolling windows - {variant}", "Peak gross" if "gross" in metric_key
             else "Peak leverage", height=360, unified=False)
     fig.update_layout(showlegend=False)
-    fig.update_yaxes(ticksuffix="×")
+    _leverage_axis(fig, sub[metric_key].to_numpy(dtype=float))
     return fig
 
 
@@ -385,20 +391,18 @@ def success_rate_chart(sweep: pd.DataFrame, variant_order: list[str], plan_rate:
     return fig
 
 
-def value_paths_chart(result, rule: str, log: bool = True, real: bool = False, max_paths: int = 250,
-                      step: int = 3) -> go.Figure:
+def value_paths_chart(value: np.ndarray, ran_out: np.ndarray, withdraw_start: int, rule: str, log: bool = True,
+                      real: bool = False, max_paths: int = 250, step: int = 3) -> go.Figure:
     """Every window's portfolio value by years since its start: windows that lasted in gray, windows
     that ran out highlighted, and the median across windows in the rule's color.
 
-    result: a batched RunResult (one run per start date) with a withdrawal phase. For readability at
-    most `max_paths` windows of each kind are drawn (evenly spaced) at every `step`-th month; the
-    median uses every window and month.
+    value: (windows, months + 1). ran_out: True for the windows that did. withdraw_start: the month withdrawals
+    begin. For readability at most `max_paths` windows of each kind are drawn (evenly spaced) at every
+    `step`-th month; the median uses every window and month.
     """
-    value = result.value
-    n = result.n_months
+    n = value.shape[1] - 1
     years = np.arange(n + 1) / 12.0
     pts = np.unique(np.r_[np.arange(0, n + 1, step), n])
-    ran_out = result.depleted
     fig = go.Figure()
     for mask, name, color, opacity in [(~ran_out, "Lasted", NEUTRAL, 0.25), (ran_out, "Ran out", RAN_OUT, 0.55)]:
         idx = np.flatnonzero(mask)
@@ -415,11 +419,8 @@ def value_paths_chart(result, rule: str, log: bool = True, real: bool = False, m
     med = np.median(value, axis=0)
     fig.add_trace(_line(years, np.where(med > 0, med, np.nan) if log else med, f"Median, {rule_label(rule)}",
                         rule_color(rule), width=2.5, hover="$%{y:,.0f}"))
-    s = result.withdraw_start
-    if s:
-        fig.add_vline(x=s / 12, line=dict(color=NEUTRAL, width=1, dash="dot"))
-        fig.add_annotation(x=s / 12, y=1, yref="paper", text="withdrawals begin", showarrow=False,
-                           xanchor="left", yanchor="top", font=dict(size=11))
+    if withdraw_start:
+        _mark(fig, withdraw_start / 12, "withdrawals begin")
     _layout(fig, "Portfolio value in every window" + (", inflation-adjusted" if real else ""),
             f"Value ({dollars(real)})", height=460, unified=False)
     fig.update_xaxes(title="Years since the start", showgrid=True, gridcolor=GRID)
@@ -478,9 +479,7 @@ def fan_chart(fan: pd.DataFrame, title: str, color: str, log: bool = True, real:
     fig.data[-1].hovertemplate = "<br>".join(
         f"{w}: $%{{customdata[{i}]:,.0f}}" for i, w in enumerate(words.values())) + "<extra></extra>"
     if withdraw_start:
-        fig.add_vline(x=withdraw_start / 12, line=dict(color=NEUTRAL, width=1, dash="dot"))
-        fig.add_annotation(x=withdraw_start / 12, y=1, yref="paper", text="withdrawals begin", showarrow=False,
-                           xanchor="left", yanchor="top", font=dict(size=11))
+        _mark(fig, withdraw_start / 12, "withdrawals begin")
     _layout(fig, title, f"Value ({dollars(real)})", height=480)
     fig.update_xaxes(title="Years since the start", showgrid=True, gridcolor=GRID, range=[0, years[-1]],
                      unifiedhovertitle=dict(text="Year %{x:.1f}"))
@@ -498,9 +497,8 @@ def fan_chart(fan: pd.DataFrame, title: str, color: str, log: bool = True, real:
 # Data check
 # ---------------------------------------------------------------------------
 def spliced_chart(s: SplicedSeries) -> go.Figure:
-    """Price index coloured by source segment, with dashed lines at each proxy boundary."""
+    """Price index colored by source segment, with dashed lines at each proxy boundary."""
     fig = go.Figure()
-    sources = [seg[0] for seg in s.segments]
     for i, (src, start, end) in enumerate(s.segments):
         # include the previous point so segments connect visually
         seg = s.price[(s.price.index >= start) & (s.price.index <= end)]
@@ -513,21 +511,18 @@ def spliced_chart(s: SplicedSeries) -> go.Figure:
                   hover="%{y:,.2f}", width=1.5)
         )
     for b in s.boundaries:
-        fig.add_vline(x=b.real_start, line=dict(color=NEUTRAL, width=1, dash="dot"))
-        fig.add_annotation(x=b.real_start, y=1, yref="paper", text=f"{b.proxy} → {b.real}", showarrow=False,
-                           xanchor="left", yanchor="top", font=dict(size=11))
+        _mark(fig, b.real_start, f"{b.proxy} → {b.real}")
     _layout(fig, f"{s.name}: spliced price history (log scale)", "Price (real fund's units)", height=420)
     _set_log_axis(fig, [s.price], lambda v: f"{v:g}")
     return fig
 
 
-def tracking_chart(report, fund: str | None = None) -> go.Figure:
+def tracking_chart(report, fund: str) -> go.Figure:
     """Simulated vs. actual growth of $1 (log), single axis."""
     fig = go.Figure()
     fig.add_trace(_line(report.actual_level.index, report.actual_level, "Actual", SERIES[0], hover="%{y:,.2f}"))
     fig.add_trace(_line(report.sim_level.index, report.sim_level, "Simulated", SERIES[1], dash="dot", hover="%{y:,.2f}"))
-    _layout(fig, f"{fund + ' growth' if fund else 'Growth'} of $1: simulated vs. actual (log scale)", "Growth of $1",
-            height=400)
+    _layout(fig, f"{fund} growth of $1: simulated vs. actual (log scale)", "Growth of $1", height=400)
     _set_log_axis(fig, [report.actual_level, report.sim_level], lambda v: f"${v:g}")
     return fig
 

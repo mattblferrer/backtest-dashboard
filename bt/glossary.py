@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from bt.rules import parse_rule_name
+
 
 @dataclass(frozen=True)
 class Term:
@@ -164,7 +166,7 @@ TERMS: dict[str, Term] = {
     "window": Term(
         "Rolling window",
         "One run of your plan for a fixed number of years. A window starts in every month with "
-        "enough data (on its contribution day), so neighbouring windows share most of their history.",
+        "enough data (on its contribution day), so neighboring windows share most of their history.",
     ),
     "percentiles": Term(
         "p5 … p95",
@@ -230,11 +232,6 @@ TERMS: dict[str, Term] = {
         "Consumer Price Index (CPI-U, not seasonally adjusted, from FRED): the US government's measure of "
         "the prices households pay. Its monthly change is the inflation rate used here.",
     ),
-    "start_date_dollars": Term(
-        "Start-date dollars",
-        "Dollars with the buying power they had in the run's start month. $1M in start-date dollars buys "
-        "what $1M bought then.",
-    ),
     "withdrawals": Term(
         "Withdrawals",
         "After the contribution years, the plan pays you an amount every month, on the contribution day, "
@@ -278,7 +275,7 @@ TERMS: dict[str, Term] = {
         "Taxable vs. tax-deferred",
         "A tax-deferred account (like a 401(k) or IRA) pays no tax on dividends or sales while the money stays "
         "in. A taxable account pays tax on dividends as they arrive and on gains each time something is sold, so "
-        "rules that sell cost more there. Income tax on taking money out of a 401(k) isn't modelled.",
+        "rules that sell cost more there. Income tax on taking money out of a 401(k) isn't modeled.",
     ),
     "cost_basis": Term(
         "Cost basis",
@@ -314,11 +311,6 @@ TERMS: dict[str, Term] = {
         "Dividend yield",
         "Dividends a fund pays in a year as a share of its price. In a taxable account they are taxed every year "
         "even if you never sell.",
-    ),
-    "resampled_path": Term(
-        "Resampled path",
-        "One possible future, made by replaying random stretches of past months back to back. Every fund, and "
-        "inflation, uses the same month at the same time, so they still move together as they did.",
     ),
     "block_length": Term(
         "Average stretch (months)",
@@ -376,8 +368,9 @@ WITHDRAW_STRATEGY_LABELS = {"fixed_rate": "Fixed, raised with inflation", "perce
 
 ACCOUNT_LABELS = {"tax_deferred": "Tax-deferred", "taxable": "Taxable"}
 
-DOLLAR_METRICS = {"final_value", "contributed", "costs_paid", "retire_value", "lowest_value",
-                  "total_withdrawn", "taxes_paid", "final_tax", "final_after_tax"}  # amounts whose unit changes with the dollar mode
+# amounts whose unit changes with the dollar mode
+DOLLAR_METRICS = {"final_value", "contributed", "costs_paid", "retire_value", "lowest_value", "total_withdrawn",
+                  "taxes_paid", "final_tax", "final_after_tax"}
 RATE_METRICS = {"irr", "twr_cagr", "irr_after_tax"}  # rates that become real rates
 
 
@@ -417,6 +410,7 @@ def metric(key: str, real: bool = False) -> Term:
         return Term(base.label, base.help + " Both are in start-date dollars, so 1× means you only kept pace "
                                             "with inflation.")
     return base
+
 
 def withdraw_phrase(strategy: str, rate: float, years: int) -> str:
     """'4% a year, raised with inflation, for 30 years' / '4% of the value each year for 30 years'."""
@@ -479,7 +473,7 @@ def contribution_day_hint(day: int | None) -> str:
     return "The month's last trading day" if day is None else f"First trading day on or after the {ordinal(day)}"
 
 
-RULE_NAMES = {"none": "None", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}
+RULE_NAMES = {"none": "No rebalancing", "calendar": "Calendar", "band": "Band", "buy_only": "Buy-only", "hybrid": "Hybrid"}
 
 WITHDRAW_HINTS = {
     "none": "Each withdrawal is sold pro rata to what you hold, so the mix keeps drifting.",
@@ -496,7 +490,7 @@ def rule_hint(kind: str, *, freq: str = "yearly", abs_band: float | None = 0.05,
               rel_band: float | None = None, k: float = 1.5) -> str:
     """One-line plain-English description of a rebalancing rule."""
     if kind == "none":
-        return "Never rebalance. New money goes in at target weights and the mix drifts with the market."
+        return "New money goes in at target weights, and the mix drifts with the market."
     if kind == "calendar":
         return f"Reset every fund to its target {_FREQ_WORDS.get(freq, freq)}."
     if kind == "band":
@@ -515,22 +509,5 @@ def rule_hint(kind: str, *, freq: str = "yearly", abs_band: float | None = 0.05,
 
 def rule_hint_from_name(name: str) -> str:
     """Hint for a rule's repr, e.g. 'calendar_quarterly', 'band_abs0.05_rel0.25', 'hybrid_k1.5'."""
-    for kind in ["buy_only", "calendar", "band", "hybrid", "none"]:
-        if name.startswith(kind):
-            break
-    else:
-        raise ValueError(f"unknown rule name {name!r}")
-    rest = name[len(kind):].lstrip("_")
-    if kind == "calendar":
-        return rule_hint(kind, freq=rest or "yearly")
-    if kind == "hybrid":
-        return rule_hint(kind, k=float(rest.removeprefix("k") or 1.5))
-    if kind == "band":
-        abs_band = rel_band = None
-        for p in rest.split("_"):
-            if p.startswith("abs"):
-                abs_band = float(p[3:])
-            elif p.startswith("rel"):
-                rel_band = float(p[3:])
-        return rule_hint(kind, abs_band=abs_band, rel_band=rel_band)
-    return rule_hint(kind)
+    kind, settings = parse_rule_name(name)
+    return rule_hint(kind, **settings)

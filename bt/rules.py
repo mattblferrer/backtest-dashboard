@@ -295,3 +295,20 @@ def make_rule(name: str, **params) -> Rule:
     except KeyError:
         raise ValueError(f"unknown rule {name!r}; available: {sorted(RULES)}") from None
     return cls(**params)
+
+
+def parse_rule_name(name: str) -> tuple[str, dict]:
+    """The kind and settings behind a rule's name (its repr), as `make_rule` takes them:
+    'band_abs0.05_rel0.25' -> ('band', {'abs_band': 0.05, 'rel_band': 0.25})."""
+    kind = next((k for k in RULES if name.startswith(k)), None)
+    if kind is None:
+        raise ValueError(f"unknown rule name {name!r}")
+    rest = name[len(kind):].lstrip("_")
+    if kind == "calendar":
+        return kind, {"freq": rest}
+    if kind == "hybrid":
+        return kind, {"k": float(rest.removeprefix("k"))}
+    if kind == "band":
+        bands = {part[:3]: float(part[3:]) for part in rest.split("_")}
+        return kind, {"abs_band": bands.get("abs"), "rel_band": bands.get("rel")}
+    return kind, {}

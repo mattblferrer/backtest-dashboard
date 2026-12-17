@@ -9,32 +9,20 @@ S.page_header(
     "Your plan, run from every start month with enough history, so you see the range of outcomes "
     "instead of one lucky or unlucky start.",
 )
-S.broken_portfolios_note()
-ports = S.runnable()
-if not ports:
-    st.info("No portfolio is ready to run. Fix one on the Portfolios page.")
-    st.stop()
-
-if "roll_variants" not in st.session_state:
-    st.session_state["roll_variants"] = list(ports)
-else:
-    st.session_state["roll_variants"] = [v for v in st.session_state["roll_variants"] if v in ports]
-st.pills("Portfolios", list(ports), selection_mode="multi", key="roll_variants",
-         help="Pick the portfolios to compare.")
+chosen = S.pick_portfolios(S.ready_portfolios(), key="roll_variants")
 specs = S.rule_picker()
 window_years = S.window_picker()
-
-variants = [v for v in ports if v in st.session_state["roll_variants"]]
-if not variants or not specs:
+if not chosen or not specs:
     st.info("Pick at least one portfolio and one rebalancing rule above.")
     st.stop()
 
-S.check_plan()
+S.check_plan(S.held_funds(chosen))
 real = S.real_mode()
-results, overlap = S.rolling_results({v: ports[v] for v in variants}, specs, window_years, real)
+results, overlap = S.rolling_results(chosen, specs, window_years, real)
+S.short_history_note(chosen, overlap, window_years)
 if results.empty:
-    st.warning(f"None of these portfolios has {window_years} years of history.")
     st.stop()
+overlap = overlap[overlap["windows"] > 0]
 shown = S.dedupe_single_fund(results)
 order = S.variant_order()
 
@@ -42,19 +30,19 @@ S.takeaway(narrative.rolling(shown, window_years))
 
 n = window_years * 12
 st.warning(
-    f"**These windows overlap heavily.** Neighbouring start months share {n - 1} of their {n} months, so "
-    f"hundreds of windows hold only about {int(overlap['independent_windows'].min())}–"
-    f"{int(overlap['independent_windows'].max())} independent stretches of history. The spread shows how much "
+    f"**These windows overlap heavily.** Neighboring start months share {n - 1} of their {n} months, so "
+    f"hundreds of windows hold only about {narrative.independent_stretches(overlap['independent_windows'])}. "
+    "The spread shows how much "
     "*when you started* mattered within one history, not the odds of future outcomes.",
     icon=":material/warning:",
 )
 
 st.subheader("Percentiles across windows")
-S.percentile_section(shown, real, {f for v in variants for f in ports[v]}, key="roll_metrics",
+S.percentile_section(shown, real, S.held_funds(chosen), key="roll_metrics",
                      dollars_note=", each window in its own start month's dollars" if real else "")
 
 _, c2 = st.columns([4, 1])
-box_log = c2.toggle("Log scale", value=True, key="box_log", help=glossary.TERMS["log_scale"].help)
+box_log = S.log_toggle(c2, "box_log")
 outcome = "multiple_after_tax" if S.taxable() else "multiple"
 S.plot(charts.multiple_box(shown, order, log=box_log, real=real, metric_key=outcome), width="stretch")
 S.plot(charts.median_vs_p5_scatter(shown, order, outcome, real=real), width="stretch")
@@ -63,7 +51,7 @@ st.subheader("Windows per portfolio")
 ov = overlap.copy()
 crash_cols = list(S.SETTINGS["crashes"])
 for c in crash_cols:
-    ov[c] = [f"{k} ({k / w:.0%})" if w else "-" for k, w in zip(overlap[c], overlap["windows"])]
+    ov[c] = [f"{k} ({k / w:.0%})" for k, w in zip(overlap[c], overlap["windows"])]
 ov = ov.rename(columns={"windows": "Windows", "first_start": "First start", "last_start": "Last start",
                         "independent_windows": "≈ Independent"})
 config = {
@@ -71,9 +59,6 @@ config = {
     "≈ Independent": st.column_config.NumberColumn(help=glossary.TERMS["independent"].help),
 }
 config.update({c: st.column_config.TextColumn(help="Windows that include any part of this crash.") for c in crash_cols})
-st.dataframe(ov, width="stretch", height=35 * (len(ov) + 1) + 3, column_config=config)
+S.table(ov, column_config=config)
 
-with st.expander("Download all window results"):
-    st.download_button("Download CSV", results.to_csv(index=False).encode(),
-                       f"rolling_{window_years}y_{'real' if real else 'nominal'}.csv",
-                       "text/csv", icon=":material/download:")
+S.download_results("window", results, f"rolling_{window_years}y_{'real' if real else 'nominal'}.csv")

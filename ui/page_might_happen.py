@@ -13,17 +13,7 @@ S.page_header(
     "What might happen?",
     "Your plan, run through thousands of possible futures made by replaying past months in a new order.",
 )
-S.broken_portfolios_note()
-ports = S.runnable()
-if not ports:
-    st.info("No portfolio is ready to run. Fix one on the Portfolios page.")
-    st.stop()
-
-if "mc_variants" not in st.session_state:
-    st.session_state["mc_variants"] = list(ports)
-else:
-    st.session_state["mc_variants"] = [v for v in st.session_state["mc_variants"] if v in ports]
-st.pills("Portfolios", list(ports), selection_mode="multi", key="mc_variants", help="Pick the portfolios to compare.")
+chosen = S.pick_portfolios(S.ready_portfolios(), key="mc_variants")
 specs = S.rule_picker()
 t = glossary.TERMS
 c1, c2, c3, c4 = st.columns([1.6, 1, 1, 1], vertical_alignment="bottom")
@@ -37,8 +27,7 @@ with c4.popover("Sampling settings", icon=":material/shuffle:", width="stretch")
     st.number_input(t["block_length"].label, 1, 120, step=1, key="mc_block", help=t["block_length"].help)
     st.number_input(t["seed"].label, 0, 1_000_000, step=1, key="mc_seed", help=t["seed"].help)
 
-variants = [v for v in ports if v in st.session_state["mc_variants"]]
-if not variants or not specs:
+if not chosen or not specs:
     st.info("Pick at least one portfolio and one rebalancing rule above.")
     st.stop()
 
@@ -49,7 +38,7 @@ assumed = st.session_state["returns_mode"] == "assumed"
 if assumed:
     if not st.session_state["fc_source"]:
         S.fill_assumptions("start")
-    held = tuple(dict.fromkeys(f for v in variants for f in ports[v]))
+    held = tuple(dict.fromkeys(f for w in chosen.values() for f in w))
     with st.container(border=True):
         st.markdown("**Assumed yearly returns**, in actual dollars", help=t["assumed_return"].help)
         labels = {**S.GROUP_LABELS, "tbills": t["assumed_tbills"].label, "inflation": "Inflation"}
@@ -74,17 +63,16 @@ if assumed:
             col.number_input(f"{f} (%)", -20.0, 40.0, step=0.25, format="%.2f", key=f"fc_rate::{f}")
         st.caption(f"Last filled in from {st.session_state['fc_source']} You can change any number.")
 
-S.check_plan()
+S.check_plan(S.held_funds(chosen))
 real = S.real_mode()
-pools = S.montecarlo_pools({v: ports[v] for v in variants})
+pools = S.montecarlo_pools(chosen)
 empty = list(pools.index[pools["months"] == 0])
 if empty:
     st.warning(f"Left out, with no history to replay: {', '.join(empty)}.", icon=":material/event_busy:")
-variants = [v for v in variants if v not in empty]
-if not variants:
+pools = pools.drop(index=empty)
+chosen = {v: chosen[v] for v in pools.index}
+if not chosen:
     st.stop()
-pools = pools.loc[variants]
-chosen = {v: ports[v] for v in variants}
 assume = S.assume_key()
 results = S.montecarlo_results(chosen, specs, years, real, assume)
 shown = S.dedupe_single_fund(results)
@@ -98,7 +86,7 @@ if assumed:  # the same plan with returns as they were
 S.takeaway(narrative.montecarlo(shown, outcomes, years, target)
            + (narrative.assumed_note(outcomes, past, target) if assumed else ""))
 
-how = (f"about {block} months at a time" if block > 1 else "one month at a time")
+how = f"about {block} months at a time" if block > 1 else "one month at a time"
 if assumed:
     st.warning(
         f"**A forecast built on the returns you assumed.** Each path replays past months in a random order, {how}, with "
@@ -126,18 +114,12 @@ if first.nunique() > 1:
 
 st.subheader("Range of portfolio values")
 c1, c2, c3 = st.columns([1.2, 1.6, 1], vertical_alignment="bottom")
-with c1:
-    variant = S.choose("Portfolio", variants, key="mc_fan_variant")
+variant, rule, spec = S.pick_run(chosen, specs, "mc_fan", c1, c2)
 weights = chosen[variant]
-single_fund = len(weights) == 1
-names = {S.rule_name(spec): spec for spec in (specs[:1] if single_fund else specs)}
-with c2:
-    rule = S.choose("Rule", list(names), key="mc_fan_rule",
-                    format_func=lambda r: charts.rule_label(charts.ANY_RULE if single_fund else r))
-log_scale = c3.toggle("Log scale", value=True, key="mc_log", help=t["log_scale"].help)
-fan, withdraw_start = S.montecarlo_fan(weights, names[rule], years, real, assume)
+log_scale = S.log_toggle(c3, "mc_log")
+fan, withdraw_start = S.montecarlo_fan(weights, spec, years, real, assume)
 # every rule gives a single fund the same result, so its chart takes the fund's color
-color = charts.slot_color(next(iter(weights)), S.FUND_ORDER) if single_fund else charts.rule_color(rule)
+color = charts.slot_color(next(iter(weights)), S.FUND_ORDER) if rule == charts.ANY_RULE else charts.rule_color(rule)
 S.plot(
     charts.fan_chart(fan, f"{variant}: {n_paths:,} resampled paths" + (", your assumed returns" if assumed else "")
                      + (", inflation-adjusted" if real else ""), color,
@@ -152,9 +134,8 @@ st.caption(
 if assumed:
     table = S.assumed_returns(weights, assume)
     st.markdown(f"**What is assumed for {variant}**", help=t["assumed_return"].help)
-    st.dataframe(pd.DataFrame({"In its history": table["history"].map("{:.1%}".format),
-                               "Assumed": table["assumed"].map("{:.1%}".format)}), width="stretch",
-                 height=35 * (len(table) + 1) + 3)
+    S.table(pd.DataFrame({"In its history": table["history"].map("{:.1%}".format),
+                          "Assumed": table["assumed"].map("{:.1%}".format)}))
     st.caption(f"Compound return a year in actual dollars, before costs and taxes, over the "
                f"{pools.loc[variant, 'months']:,} months this portfolio replays.")
 
@@ -170,8 +151,8 @@ disp = pd.DataFrame({label: outcomes[k].map(charts.fmt_chance) for k, label in c
 if assumed:  # each chance next to the same one with history as it was
     disp = pd.DataFrame({name: frame[k].map(charts.fmt_chance) for k, label in columns.items()
                          for name, frame in ((label, outcomes), (f"{label} (as in history)", past.loc[outcomes.index]))})
-disp.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in outcomes.index], names=["Portfolio", "Rule"])
-st.dataframe(disp, width="stretch", height=35 * (len(disp) + 1) + 3, column_config={
+disp.index = charts.rule_index(outcomes.index)
+S.table(disp, column_config={
     label: st.column_config.TextColumn(help=m[k].help) for k, label in columns.items()})
 st.caption(
     f"Share of the {n_paths:,} paths after {years} years, against {money} in {glossary.dollars_phrase(real)}"
@@ -187,15 +168,15 @@ if assumed and S.holds_stocks(weights):
     for label, move in ((f"Stocks {points:g} points a year lower", -points), ("Your assumptions", 0.0),
                         (f"Stocks {points:g} points a year higher", points)):
         moved = S.move_stocks(assume, move) if move else assume
-        one = outcome_table(S.montecarlo_results({variant: weights}, (names[rule],), years, real, moved), target)
+        one = outcome_table(S.montecarlo_results({variant: weights}, (spec,), years, real, moved), target)
         rows[label] = {name: charts.fmt_chance(one[k].iloc[0]) for k, name in columns.items()}
-    st.dataframe(pd.DataFrame.from_dict(rows, orient="index"), width="stretch", height=35 * 4 + 3)
-    st.caption(f"{variant}, {charts.rule_label(charts.ANY_RULE if single_fund else rule)}. Only the stock funds' "
+    S.table(pd.DataFrame.from_dict(rows, orient="index"))
+    st.caption(f"{variant}, {charts.rule_label(rule)}. Only the stock funds' "
                "returns move" + (", and any leveraged or inverse fund tracking them moves by its multiple"
                                  if S.is_leveraged(weights) else "") + ".")
 
 st.subheader("Percentiles across paths")
-S.percentile_section(shown, real, {f for w in chosen.values() for f in w}, key="mc_metrics", unit="path")
+S.percentile_section(shown, real, S.held_funds(chosen), key="mc_metrics", unit="path")
 
 with st.expander("How the paths are made"):
     st.markdown(
@@ -220,7 +201,7 @@ if assumed:
     with st.expander("How good would this have been?"):
         st.markdown("The same kind of forecast, made from every past start with only what was known then, against what "
                     "happened next.")
-        if st.toggle("Run the check", key="fc_check"):
+        if st.toggle("Run the check", key=S.remember("fc_check", False)):
             rec = S.get_track_record(S.letf_key(), S.data_stamp())
             stocks = rec["stocks"].rename(index=lambda x: f"S&P 500: {x[0].lower()}{x[1:]}")  # none if it couldn't load
             miss = pd.concat([d for d in (rec["bonds"].assign(years=10), stocks.assign(years=20)) if len(d)])
@@ -243,7 +224,5 @@ if assumed:
                        "into it: the starts overlap, so there are only a few separate periods, all from one country "
                        "that did well.")
 
-with st.expander("Download all path results"):
-    st.download_button("Download CSV", lambda: results.to_csv(index=False).encode(),
-                       f"resampled_{years}y_{'real' if real else 'nominal'}{'_assumed' if assumed else ''}.csv", "text/csv",
-                       icon=":material/download:")
+S.download_results("path", results,
+                   f"resampled_{years}y_{'real' if real else 'nominal'}{'_assumed' if assumed else ''}.csv")

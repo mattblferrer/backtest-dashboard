@@ -19,7 +19,9 @@ if not lev_ports:
 
 c1, c2, c3 = st.columns([1.2, 1, 1.6])
 with c1:
-    variant = S.choose("Portfolio", list(lev_ports), key="lev_variant", help="Only portfolios with a leveraged or inverse fund.")
+    variant = S.choose("Portfolio", list(lev_ports), key="lev_variant",
+                       default=next((n for n, w in lev_ports.items() if len(w) > 1), None),  # a single fund can't drift
+                       help="Only portfolios with a leveraged or inverse fund.")
 start, horizon = S.start_horizon(c2, c3)
 specs = S.rule_picker()
 if not specs:
@@ -40,21 +42,21 @@ if inverse:
             f"market exposure it carries. Gross exposure is {gross_target:.2f}×. {g.help} {inv.help}",
             icon=":material/swap_vert:")
 
-S.check_plan()
+S.check_plan(weights)
 real = S.real_mode()  # leverage doesn't depend on it, but sharing the mode reuses cached runs
 out = S.single_runs(variant, weights, start, horizon, specs, real)
 if out:
-    frames, _, _ = out
+    frames = out[0]
     S.takeaway(narrative.leverage(variant, target_lev, frames, lev_fund, fund_target, gross_target))
     S.plot(charts.leverage_chart(frames, target_lev, gross_target), width="stretch")
     S.plot(charts.fund_weight_chart(frames, lev_fund, fund_target), width="stretch")
 
 st.subheader("Across every start date")
 window_years = S.window_picker()
-results, _ = S.rolling_results({variant: weights}, specs, window_years, real)
-if results.empty:
-    st.info(f"{variant} doesn't have {window_years} years of history.")
-else:
+results, overlap = S.rolling_results({variant: weights}, specs, window_years, real)
+S.short_history_note({variant: weights}, overlap, window_years)
+if not results.empty:
+    results = S.dedupe_single_fund(results)
     S.plot(charts.peak_leverage_box(results, variant), width="stretch")
     if inverse:
         S.plot(charts.peak_leverage_box(results, variant, "peak_gross_leverage"), width="stretch")

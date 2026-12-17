@@ -97,6 +97,7 @@ PERSISTED = {
     "tax_gains": round(float(_TAX["capital_gains_rate"]) * 100, 4),
     "tax_ordinary": round(float(_TAX["ordinary_rate"]) * 100, 4),  # short-term gains and interest
     "tax_interest_history": True,  # bond funds' actual payouts instead of their constant yields
+    **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
     **{f"ord_share::{f}": float(_ORDINARY.get(f, _ORDINARY.get("default", 0.0))) * 100 for f in FUND_ORDER},
     # Monte Carlo ("What might happen?")
     "mc_target": int(_MC["target_value"]),
@@ -110,7 +111,6 @@ PERSISTED = {
     "fc_own": [],  # funds that don't take their group's number
     **{f"fc_rate::{f}": round(_FC_START[g] * 100, 2) for f, g in _FC["fund_group"].items()},
     "fc_source": "",  # where the current numbers came from; "" until first use
-    **{f"div_yield::{f}": round(float(_YIELDS.get(f, _YIELDS.get("default", 0.0))) * 100, 4) for f in FUND_ORDER},
 }
 
 
@@ -180,10 +180,35 @@ def use_snapshot() -> Snapshot | None:
 
 
 def init_state() -> None:
+    """Runs before anything else on every run. Streamlit forgets a widget's value once a page without that widget
+    runs, unless it is assigned again."""
+    s = st.session_state
     for key, default in PERSISTED.items():
-        st.session_state[key] = st.session_state.get(key, default)
-    if "portfolios" not in st.session_state:
-        st.session_state["portfolios"] = copy.deepcopy(load_portfolios())
+        s[key] = s.get(key, default)
+    for key in s.get("remembered", ()):
+        if key in s:
+            s[key] = s[key]
+    if "portfolios" not in s:
+        s["portfolios"] = copy.deepcopy(load_portfolios())
+
+
+def remember(key: str, default) -> str:
+    """Start a page's own input at `default` and keep what is chosen while other pages are open. Returns the key.
+
+    For inputs that only one page has (shared ones are in `PERSISTED`). Call it where the widget is made, and give
+    the widget no value or default of its own.
+    """
+    s = st.session_state
+    s.setdefault("remembered", set()).add(key)
+    s.setdefault(key, default)
+    return key
+
+
+def remember_choice(key: str, options: list, default=None) -> str:
+    """`remember` for a choice among `options`: back to `default` (or the first one) when the chosen option is gone."""
+    if st.session_state.get(key) not in options:
+        st.session_state[key] = default if default in options else options[0]
+    return remember(key, options[0])
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +221,20 @@ def portfolios() -> dict[str, dict[str, float]]:
 def runnable() -> dict[str, dict[str, float]]:
     """Portfolios whose weights are complete and valid."""
     return {n: w for n, w in portfolios().items() if not pf.problems(w, FUND_ORDER)}
+
+
+def ready_portfolios() -> dict[str, dict[str, float]]:
+    """The `runnable` portfolios, after naming the ones that aren't. Stops the page if there are none."""
+    broken_portfolios_note()
+    ports = runnable()
+    if not ports:
+        st.info("No portfolio is ready to run. Fix one on the Portfolios page.")
+        st.stop()
+    return ports
+
+
+def held_funds(ports: dict[str, dict[str, float]]) -> set[str]:
+    return {f for w in ports.values() for f in w}
 
 
 def variant_order() -> list[str]:
@@ -255,8 +294,25 @@ def broken_portfolios_note() -> None:
         )
 
 
+def short_history_note(ports: dict[str, dict[str, float]], overlap: pd.DataFrame, years: int) -> None:
+    """Name the portfolios that rolling results leave out because their history is shorter than one window.
+
+    overlap: `bt.rolling.crash_overlap`.
+    """
+    short = {v: ports[v] for v in overlap.index[overlap["windows"] == 0]}
+    if short:
+        first = pool_table(day_market(contribution_day()), short)["first"]  # first month of returns
+        note = ", ".join(f"{v} (history from {d:%b %Y})" for v, d in first.items())
+        st.warning(f"**Left out, with less than {years} years of history:** {note}. That includes the proxies used "
+                   "before its funds existed.", icon=":material/event_busy:")
+
+
 def weights_key(weights: dict[str, float]) -> tuple:
     return tuple((f, float(w)) for f, w in weights.items())
+
+
+def ports_key(ports: dict[str, dict[str, float]]) -> tuple:
+    return tuple((name, weights_key(w)) for name, w in ports.items())
 
 
 # ---------------------------------------------------------------------------
@@ -390,12 +446,18 @@ def real_requested() -> bool:
     return st.session_state["dollars"] == "real"
 
 
-def check_plan() -> None:
-    """Stop the page with a warning when the plan can't run."""
+def check_plan(funds) -> None:
+    """Stop the page with a warning when the plan can't run, and say which of the `funds` it holds have old prices."""
     problem = plan_problem()
     if problem:
         st.warning(problem, icon=":material/edit_note:")
         st.stop()
+    stopped = day_market(contribution_day()).stopped()
+    old = [f"{f} (last price {d.day} {d:%b %Y})" for f, d in stopped.items() if f in funds]
+    if old:
+        st.warning(f"**Newer prices couldn't be downloaded for {', '.join(old)}.** Results that hold "
+                   f"{'it' if len(old) == 1 else 'one of them'} use the history up to then.",
+                   icon=":material/cloud_off:")
 
 
 def rule_specs() -> tuple:
@@ -419,6 +481,11 @@ def build_rule(spec: tuple):
 
 def rule_name(spec: tuple) -> str:
     return repr(build_rule(spec))
+
+
+def rules_by_name(weights: dict[str, float], specs: tuple) -> dict[str, tuple]:
+    """The rules worth running for a portfolio, by name: for a single fund just one, as `charts.ANY_RULE`."""
+    return {charts.ANY_RULE: specs[0]} if len(weights) == 1 else {rule_name(spec): spec for spec in specs}
 
 
 # ---------------------------------------------------------------------------
@@ -519,9 +586,9 @@ def get_single(letf: tuple, stamp: float, weights: tuple, spec: tuple, start: pd
 
 
 def rolling_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool):
-    funds = {f for w in ports.values() for f in w}
-    return get_rolling(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                       specs, int(years), schedule(), real, cost_key(funds), contribution_day(), tax_key(funds))
+    funds = held_funds(ports)
+    return get_rolling(letf_key(), data_stamp(), ports_key(ports), specs, int(years), schedule(), real,
+                       cost_key(funds), contribution_day(), tax_key(funds))
 
 
 @st.cache_data(show_spinner=waiting("Trying every withdrawal rate…"), max_entries=8)
@@ -537,17 +604,20 @@ def get_success_by_rate(letf: tuple, stamp: float, ports: tuple, specs: tuple, y
 @st.cache_data(show_spinner=waiting("Running every start date…"), max_entries=8)
 @heavy
 def get_value_paths(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, sched: tuple, real: bool,
-                    costs: tuple = (), day: int | None = None, tax: tuple = ()):
+                    costs: tuple = (), day: int | None = None, tax: tuple = ()) -> tuple:
+    """(value by month of every window, which ones ran out, first withdrawal step): what `value_paths_chart` draws.
+    The rest of the result is about ten times as big, so it isn't kept."""
     _, res = value_paths(get_market(letf, stamp).for_day(day), dict(weights), build_rule(spec), years,
                          ContributionSchedule(*sched), real=real, costs=dict(costs) or None, tax=build_tax(tax))
-    return res
+    return res.value, res.depleted, res.withdraw_start
 
 
 def sampling_key() -> tuple:
     """`Sampling` arguments from the What might happen? page; part of every Monte Carlo cache key."""
     s = st.session_state
     year = int(s["mc_from_year"])
-    return (min(int(s["mc_paths"]), max_paths()), float(s["mc_block"]), int(s["mc_seed"]), year if year > FIRST_YEAR else None)
+    return (min(int(s["mc_paths"]), max_paths()), float(s["mc_block"]), int(s["mc_seed"]),
+            year if year > FIRST_YEAR else None)
 
 
 @st.cache_data(show_spinner=waiting("Resampling history…"), max_entries=8)
@@ -573,10 +643,9 @@ def get_fan(letf: tuple, stamp: float, weights: tuple, spec: tuple, years: int, 
 
 def montecarlo_results(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool,
                        assume: tuple = ()) -> pd.DataFrame:
-    funds = {f for w in ports.values() for f in w}
-    return get_montecarlo(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()), specs,
-                          int(years), schedule(), real, sampling_key(), cost_key(funds), contribution_day(),
-                          tax_key(funds), assume)
+    funds = held_funds(ports)
+    return get_montecarlo(letf_key(), data_stamp(), ports_key(ports), specs, int(years), schedule(), real,
+                          sampling_key(), cost_key(funds), contribution_day(), tax_key(funds), assume)
 
 
 def montecarlo_fan(weights: dict[str, float], spec: tuple, years: int, real: bool, assume: tuple = ()) -> tuple:
@@ -658,15 +727,13 @@ def montecarlo_pools(ports: dict[str, dict[str, float]]) -> pd.DataFrame:
 
 
 def success_sweep(ports: dict[str, dict[str, float]], specs: tuple, years: int, real: bool) -> pd.DataFrame:
-    funds = {f for w in ports.values() for f in w}
-    rates = tuple(float(r) for r in sorted(set(DEFAULTS["withdraw"]["sweep_rates"])
-                                           | {st.session_state["withdraw_rate"] / 100}))
-    return get_success_by_rate(letf_key(), data_stamp(), tuple((n, weights_key(w)) for n, w in ports.items()),
-                               specs, int(years), schedule(), real, cost_key(funds), rates, contribution_day(),
-                               tax_key(funds))
+    funds = held_funds(ports)
+    rates = tuple(float(r) for r in sorted({*_WD["sweep_rates"], st.session_state["withdraw_rate"] / 100}))
+    return get_success_by_rate(letf_key(), data_stamp(), ports_key(ports), specs, int(years), schedule(), real,
+                               cost_key(funds), rates, contribution_day(), tax_key(funds))
 
 
-def paths(weights: dict[str, float], spec: tuple, years: int, real: bool):
+def window_paths(weights: dict[str, float], spec: tuple, years: int, real: bool) -> tuple:
     return get_value_paths(letf_key(), data_stamp(), weights_key(weights), spec, int(years), schedule(), real,
                            cost_key(weights), contribution_day(), tax_key(weights))
 
@@ -687,7 +754,9 @@ def start_problem(weights: dict[str, float], month: pd.Timestamp, horizon: int, 
 
 def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, horizon: int, specs: tuple,
                 real: bool, day="plan", warn: bool = True, frequency: str | None = None):
-    """Run every selected rule for one portfolio, starting on the step of `start`'s month.
+    """Run every selected rule for one portfolio, starting on the step of `start`'s month: (monthly frames, daily
+    paths, summaries), each by rule name. A single fund gives the same result under every rule, so it runs once,
+    as `charts.ANY_RULE`.
 
     day: "plan" (the plan's contribution day), or None / "month_end" / 1-28. frequency: None = the plan's.
     None (with a warning shown if `warn`) if the portfolio can't start then.
@@ -701,18 +770,15 @@ def single_runs(variant: str, weights: dict[str, float], start: pd.Timestamp, ho
     step = day_market(day).step_label([start])[0]
     frames, paths, sums = {}, {}, {}
     costs = cost_key(weights)
-    for spec in specs:
-        name = rule_name(spec)
+    for name, spec in rules_by_name(weights, specs).items():
         frames[name], paths[name], sums[name] = get_single(
-            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(frequency), real,
-            costs, day,
-            tax_key(weights)
-        )
+            letf_key(), data_stamp(), weights_key(weights), spec, step, horizon, schedule(frequency), real, costs, day,
+            tax_key(weights))
     return frames, paths, sums
 
 
 def dedupe_single_fund(results: pd.DataFrame) -> pd.DataFrame:
-    """Single-fund portfolios give identical results under every rule: keep one row, labelled 'any rule'."""
+    """Single-fund portfolios give identical results under every rule: keep one row, labeled 'any rule'."""
     ports = portfolios()
     single = [v for v in results["variant"].unique() if len(ports.get(v, {})) == 1]
     if not single:
@@ -734,6 +800,22 @@ def on_phone() -> bool:
 def plot(fig, **kw) -> None:
     """`st.plotly_chart`, rearranged on phones."""
     st.plotly_chart(charts.for_phone(fig) if on_phone() else fig, **kw)
+
+
+def table(df: pd.DataFrame, header_rows: int = 1, **kw) -> None:
+    """`st.dataframe`, tall enough to show every row."""
+    st.dataframe(df, width="stretch", height=35 * (len(df) + header_rows) + 3, **kw)
+
+
+def log_toggle(container, key: str) -> bool:
+    return container.toggle("Log scale", key=remember(key, True), help=glossary.TERMS["log_scale"].help)
+
+
+def download_results(what: str, results: pd.DataFrame, filename: str) -> None:
+    """The raw rows behind a page as a CSV file, built only when the button is clicked."""
+    with st.expander(f"Download all {what} results"):
+        st.download_button("Download CSV", lambda: results.to_csv(index=False).encode(), filename, "text/csv",
+                           icon=":material/download:")
 
 
 def page_header(title: str, subtitle: str) -> None:
@@ -790,10 +872,29 @@ def plan_sidebar() -> None:
 
 
 def choose(label: str, options: list[str], key: str, default: str | None = None, **kw) -> str:
-    """Selectbox whose remembered choice survives portfolios being renamed or deleted."""
-    if st.session_state.get(key) not in options:
-        st.session_state[key] = default if default in options else options[0]
-    return st.selectbox(label, options, key=key, **kw)
+    """Selectbox whose choice is remembered, also when portfolios are renamed or deleted."""
+    return st.selectbox(label, options, key=remember_choice(key, options, default), **kw)
+
+
+def pick_portfolios(ports: dict[str, dict[str, float]], key: str) -> dict[str, dict[str, float]]:
+    """Pills to pick which portfolios to compare. Everything starts picked, and so does a portfolio added later."""
+    s = st.session_state
+    picked, seen = s.get(key, ()), s.get(f"{key}_seen", ())
+    s[key] = [v for v in ports if v in picked or v not in seen]
+    s[f"{key}_seen"] = list(ports)
+    st.pills("Portfolios", list(ports), selection_mode="multi", key=remember(key, []),
+             help="Pick the portfolios to compare.")
+    return {v: w for v, w in ports.items() if v in s[key]}
+
+
+def pick_run(ports: dict[str, dict[str, float]], specs: tuple, key: str, c1, c2) -> tuple[str, str, tuple]:
+    """Pickers for one portfolio and one rule, in two columns: (portfolio, rule name, rule spec)."""
+    with c1:
+        variant = choose("Portfolio", list(ports), key=f"{key}_variant")
+    names = rules_by_name(ports[variant], specs)
+    with c2:
+        rule = choose("Rule", list(names), key=f"{key}_rule", format_func=charts.rule_label)
+    return variant, rule, names[rule]
 
 
 def _plan_length_note(container, label: str) -> None:
@@ -824,7 +925,7 @@ def window_picker(container=st) -> int:
         _plan_length_note(container, "Window length")
         return plan_years()
     container.segmented_control(
-        "Window length", DEFAULTS["window_years"], key="window_years", required=True,
+        "Window length", DEFAULTS["window_choices"], key="window_years", required=True,
         format_func=lambda n: f"{n} years", help=glossary.TERMS["window"].help,
     )
     return int(st.session_state["window_years"])
@@ -834,7 +935,7 @@ def rule_picker() -> tuple:
     """Rule toggles, a popover with each rule's settings, and a one-line hint per selected rule."""
     c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
     c1.pills("Rebalancing rules", charts.RULE_KINDS, selection_mode="multi", key="rules",
-             format_func=charts.RULE_LABELS.get,
+             format_func=glossary.RULE_NAMES.get,
              help="How the portfolio steers back toward its target mix. Each rule is run side by side.")
     with c2.popover("Rule settings", icon=":material/tune:", width="stretch"):
         st.selectbox("Calendar: how often", FREQS, key="cal_freq",
@@ -870,20 +971,20 @@ def percentile_section(shown: pd.DataFrame, real: bool, funds, *, key: str, unit
         default_metrics = [{"multiple": "multiple_after_tax", "irr": "irr_after_tax",
                             "final_value": "final_after_tax", "peak_leverage": "tax_drag",
                             "costs_paid": "taxes_paid"}.get(m, m) for m in default_metrics]
-    metrics = st.multiselect("Metrics", metric_choices, default=default_metrics,
-                             format_func=lambda m: glossary.metric(m, real).label,
-                             key=key + ("_wd" if withdrawing() else "") + ("_tax" if taxable() else ""))
+    key += ("_wd" if withdrawing() else "") + ("_tax" if taxable() else "")
+    metrics = st.multiselect("Metrics", metric_choices, key=remember(key, default_metrics),
+                             format_func=lambda m: glossary.metric(m, real).label)
     if not metrics:
         return
     tab = percentile_table(shown, metrics)
-    tab.index = pd.MultiIndex.from_tuples([(v, charts.rule_label(r)) for v, r in tab.index], names=["Portfolio", "Rule"])
+    tab.index = charts.rule_index(tab.index)
     for col in tab.columns:
         if col[0] in charts.FORMATTERS:
             tab[col] = tab[col].map(charts.FORMATTERS[col[0]])
     tab.columns = pd.MultiIndex.from_tuples(
         [(f"{unit.capitalize()}s" if m == "windows" else glossary.metric(m, real).label, p) for m, p in tab.columns]
     )
-    st.dataframe(tab, width="stretch", height=35 * (len(tab) + 2) + 3)
+    table(tab, header_rows=2)
     st.caption(f"Amounts are in {glossary.dollars_phrase(real)}{dollars_note}, {costs_phrase(bool(cost_key(funds)))}.")
     with st.expander("What these columns mean"):
         lines = [f"**{glossary.TERMS['percentiles'].label}**: {glossary.TERMS['percentiles'].help} "

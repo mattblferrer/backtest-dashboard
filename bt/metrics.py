@@ -21,10 +21,6 @@ def max_drawdown(x: np.ndarray) -> np.ndarray:
     return (x / peak - 1.0).min(axis=-1)
 
 
-def drawdown_series(x: pd.Series) -> pd.Series:
-    return x / x.cummax() - 1.0
-
-
 def irr(
     cashflows: np.ndarray,
     periods_per_year: int = 12,

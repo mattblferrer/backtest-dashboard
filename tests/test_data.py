@@ -78,9 +78,8 @@ def test_splice_records_boundaries_oldest_first(chain):
     # The proxy covers the real fund's first price date, so the anchor lands on it.
     assert s.boundaries[1].proxy_end == real_price.index[0]
     assert [seg[0] for seg in s.segments] == ["P2", "P1", "REAL"]
-    assert s.source_on("2001-06-01") == "P2"
-    assert s.source_on("2004-06-01") == "P1"
-    assert s.source_on("2008-06-02") == "REAL"
+    assert [seg[2] for seg in s.segments[:-1]] == [b.proxy_end for b in s.boundaries]
+    assert [seg[1] for seg in s.segments[1:]] == [b.real_start for b in s.boundaries]
     assert s.returns.index.is_monotonic_increasing and s.returns.index.is_unique
 
 

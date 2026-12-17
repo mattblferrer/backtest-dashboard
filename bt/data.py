@@ -20,9 +20,9 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 TRADING_DAYS = 252
 FF_MISSING = -99.99
+_failed: dict[Path, float] = {}  # cache file -> when its download last failed (`time.monotonic`)
 
 
 def month_end_label(dates) -> pd.DatetimeIndex:
@@ -69,13 +70,6 @@ class SplicedSeries:
     def end(self) -> pd.Timestamp:
         return self.returns.index[-1]
 
-    def source_on(self, date) -> str:
-        date = pd.Timestamp(date)
-        for src, start, end in self.segments:
-            if start <= date <= end:
-                return src
-        raise KeyError(f"{self.name}: no data on {date.date()}")
-
 
 # ---------------------------------------------------------------------------
 # Cache
@@ -109,12 +103,14 @@ def cached(
 ) -> pd.Series:
     """Return the cached series for `key`, re-fetching when stale or when `refresh` is set.
 
-    If the fetch fails and a cached copy exists, the stale copy is returned with a warning. When downloads
+    If the fetch fails and a cached copy exists, the stale copy is returned with a warning, and used without
+    trying again for settings `cache.retry_minutes`: one load reads some series ten times. When downloads
     are off (a published snapshot is in use), the cached copy is returned whatever its age.
     """
     settings = load_settings()
+    cfg = settings["cache"]
     directory = directory or cache_dir(settings)
-    max_age_hours = settings["cache"]["max_age_hours"] if max_age_hours is None else max_age_hours
+    max_age_hours = cfg["max_age_hours"] if max_age_hours is None else max_age_hours
     path = _cache_file(key, directory)
 
     if not downloads_allowed():
@@ -124,7 +120,8 @@ def cached(
 
     if path.exists() and not refresh:
         age_h = (time.time() - path.stat().st_mtime) / 3600
-        if age_h < max_age_hours:
+        just_failed = path in _failed and time.monotonic() - _failed[path] < cfg["retry_minutes"] * 60
+        if age_h < max_age_hours or just_failed:
             return _read_series(path)
 
     try:
@@ -132,12 +129,14 @@ def cached(
     except Exception as exc:  # network errors, rate limits, schema changes
         if path.exists():
             log.warning("fetch failed for %s (%s); using stale cache", key, exc)
+            _failed[path] = time.monotonic()
             return _read_series(path)
         raise
     if s is None or len(s) == 0:
         raise RuntimeError(f"fetch returned no data for {key}")
     s = s.sort_index()
     _write_series(s, path)
+    _failed.pop(path, None)
     return s
 
 
@@ -298,7 +297,7 @@ def cpi_to_month_end(cpi: pd.Series) -> pd.Series:
 
 
 def load_cpi(settings: dict | None = None, refresh: bool = False) -> pd.Series:
-    """Monthly CPI index level (FRED `inflation.fred_series`), labelled by calendar month-end."""
+    """Monthly CPI index level (FRED `inflation.fred_series`), labeled by calendar month-end."""
     settings = settings or load_settings()
     series_id = settings["inflation"]["fred_series"]
     raw = cached(f"cpi_{series_id}", lambda: _fetch_fred(series_id, start="1900-01-01", scale=1.0), refresh=refresh)

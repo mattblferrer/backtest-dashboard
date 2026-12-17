@@ -2,6 +2,10 @@
 # Fund keys must exist under `funds` in config/settings.yaml.
 # Quote portfolio names: YAML reads 60_40 as the integer 6040.
 
+"60_40":
+  VOO: 60
+  BND: 40
+
 "100_voo":
   VOO: 100
 
@@ -10,3 +14,7 @@
 
 "100_tqqq":
   TQQQ: 100
+
+"upro_tmf_55_45":
+  UPRO: 55
+  TMF: 45

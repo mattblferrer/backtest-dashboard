@@ -9,7 +9,7 @@ What it does that testfol.io / Portfolio Visualizer don't:
 - **Buy-only rebalancing**: new money goes to the most underweight funds, nothing is ever sold.
 - **Hybrid rule**: buy-only, plus a sell-down to target when a fund passes k × its target weight.
 - **Rising contributions**: initial lump sum, then a monthly amount that steps up every year, added monthly, twice a month, weekly or daily.
-- **Rolling windows**: every monthly start date for 20- or 30-year horizons, summarized as percentiles, across many portfolios and rules at once.
+- **Rolling windows**: every monthly start date for 10- to 30-year horizons, summarized as percentiles, across many portfolios and rules at once.
 - **Resampled history (Monte Carlo)**: thousands of possible futures made from real past months, run through the same rules, costs and taxes.
 - **Your own return assumptions**: the same futures, shifted so each fund's average return is one you choose, next to what history alone gives.
 - **Transparent leveraged- and inverse-ETF simulation**: you control each fund's expense ratio and borrowing cost, and the app shows how each simulation tracks its real fund (TQQQ, SSO, UPRO, QLD, TMF, SH, SPXU, PSQ, SQQQ).
@@ -42,7 +42,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The first launch downloads price data (Yahoo Finance, Ken French data library, FRED) into `data/cache/` and takes a little longer. After that, cached data is reused and refreshed once it is more than 24 hours old. If a download fails, the last cached copy is used.
+The first launch downloads price data (Yahoo Finance, Ken French data library, FRED) into `data/cache/` and takes a little longer. After that, cached data is reused and refreshed once it is more than 24 hours old. If a download fails, the last cached copy is used and the app tries again ten minutes later. If that leaves a fund's prices behind the others', its history ends with its last complete month, and the pages that use it say so.
 
 The first page load takes a few seconds. Each page computes only when you open it, and results are cached, so changing inputs afterwards is quick.
 
@@ -54,7 +54,7 @@ The sidebar holds **Your plan** (lump sum, monthly contribution, how often it go
 |---|---|
 | **Portfolios** | Edit one portfolio at a time: each fund with a plain description and a weight, a fund picker grouped by category (with leverage and the year real data starts), the mix as a bar, effective leverage (plus gross exposure when an inverse fund is held), and a check that weights add up to 100% (with a one-click rescale). New, Duplicate, Rename and Delete. Edits apply to every page at once; **Save to portfolios.yaml** keeps them. |
 | **What if I'd started in…?** | One portfolio from a chosen start month: a results table per rule, value (with contributions), daily drawdown, and weights over time. **Does the contribution day or schedule matter?** reruns the same plan with month-end, day-1 and day-15 contributions (plus your plan's day), then monthly, twice a month, weekly and daily. |
-| **How do all start dates compare?** | Every valid start date for 20- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
+| **How do all start dates compare?** | Every valid start date for 10-, 15-, 20-, 25- or 30-year windows: a percentile table, box plots of final value ÷ contributed, a median vs. 5th-percentile scatter, and how few of the windows are truly independent. |
 | **Will it last?** | With **Then withdraw** on: how often the money lasted from every start month (per portfolio and rule), success rate by withdrawal rate, and every window's value path with the ones that ran out highlighted. |
 | **What might happen?** | Monte Carlo: your plan run through 2,000 futures made by replaying past months in a new order. A fan chart of portfolio value, the chances of reaching a target, of ending below what you put in or (with withdrawals) of the money lasting, and the same percentile table. Choose which year's history to start from, and the sampling settings. Switch **Returns** to **My assumptions** to set the yearly return of stocks, bonds and long Treasuries yourself. |
 | **Leverage creep** | Effective leverage (Σ weight × leverage) over time for each rule, how far the leveraged or inverse fund drifts from its target, and peak leverage across rolling windows. With an inverse fund, gross exposure (Σ weight × \|leverage\|) is shown next to net. |
@@ -108,7 +108,7 @@ python -m bt.rolling --withdraw   # success rates of the withdrawal plan in sett
                                   # and --taxable (a taxable account)
 python -m bt.montecarlo           # Monte Carlo percentiles next to rolling windows (--years, --paths, --block, --seed, --from-year, --withdraw, ...)
 python -m bt.forecast             # today's starting numbers for return assumptions (--check: how good such forecasts would have been)
-pytest                            # offline tests (synthetic data, ~15 s)
+pytest                            # offline tests (synthetic data, about a minute)
 pytest -m network                 # tests on real downloaded data, including a headless run of the app
 ```
 
@@ -149,13 +149,13 @@ With the calibrated spreads every fund's tracking difference is within ±0.01%/y
 
 **Return assumptions**: `forecast` in `config/settings.yaml`: each fund's group, the fund each leveraged or inverse fund tracks, the starting numbers used when FRED can't be reached, and the CAPE ratio with the date it was looked up.
 
-**Defaults** (contributions, contribution day, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`.
+**Defaults** (contributions, contribution day, withdrawals, window lengths, rule parameters, crash dates): `defaults` and `crashes` in `config/settings.yaml`. `window_choices` is what the app offers; `window_years` is what the command-line tools run, and its first entry is the app's starting choice.
 
 ## Rules
 
-| Rule | Behaviour |
+| Rule | Behavior |
 |---|---|
-| `none` | Contributions split by target weight; never rebalances. |
+| `none` (**No rebalancing** in the app) | Contributions split by target weight; never rebalances. |
 | `calendar` | Full rebalance to target every 1, 3 or 12 months, counted from the start date. |
 | `band` | Full rebalance when any fund drifts beyond ± x percentage points, or ± y% of its own target. |
 | `buy_only` | Each contribution tops up the most underweight fund first, then shares out once funds catch up with each other. Never sells. |

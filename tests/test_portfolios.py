@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from bt import portfolios as pf
-from bt.config import load_portfolios
+from bt.config import load_portfolios, load_settings
 
 FUNDS = ["VOO", "QQQ", "QQQM", "TQQQ", "AVUV", "AVDV", "VYMI"]
 LEV = {"TQQQ": 3.0}
@@ -13,7 +13,11 @@ LEV = {"TQQQ": 3.0}
 
 def test_valid_portfolios_have_no_problems():
     for name, weights in load_portfolios().items():
-        assert pf.problems(weights, FUNDS) == [], name
+        assert pf.problems(weights, list(load_settings()["funds"])) == [], name
+
+
+def test_examples_fit_on_the_public_site():
+    assert len(load_portfolios()) <= load_settings()["public"]["max_portfolios"]
 
 
 @pytest.mark.parametrize(
