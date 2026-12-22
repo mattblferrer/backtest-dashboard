@@ -388,7 +388,7 @@ Order and reasons:
 6. **Phase 13, taxes** needs costs, withdrawals and inflation.
 7. **Phase 14, Monte Carlo** comes last so it picks up every feature above through the shared engine.
 
-Every phase starts by updating `docs/SPEC.md` for its feature and ends by updating the README's assumptions list and any `CLAUDE.md` convention it changes. Each new feature has an "off" setting that reproduces the previous results exactly, and that equivalence is tested. All new assumptions go in `config/settings.yaml`.
+Every phase starts by updating `docs/SPEC.md` for its feature and ends by updating the README's assumptions list and any `AGENTS.md` convention it changes. Each new feature has an "off" setting that reproduces the previous results exactly, and that equivalence is tested. All new assumptions go in `config/settings.yaml`.
 
 ---
 
