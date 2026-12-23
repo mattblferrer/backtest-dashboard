@@ -2,6 +2,10 @@
 
 **Try it online: [backtest-dashboard.streamlit.app](https://backtest-dashboard.streamlit.app)** (it may take a minute to wake up)
 
+![Backtest Dashboard's What might happen? page, with a fan chart of 2,000 resampled paths for a 60/40 portfolio over 20 years](.github/images/what-might-happen.png)
+
+*The **What might happen?** page: a 60/40 portfolio run through 2,000 resampled histories.*
+
 A personal Streamlit tool for comparing long-term ETF allocations, including leveraged and inverse ETFs, under a rising contribution schedule and custom rebalancing rules. It explores history, and can show what a plan would do under returns you assume; it doesn't predict markets or give advice.
 
 What it does that testfol.io / Portfolio Visualizer don't:
